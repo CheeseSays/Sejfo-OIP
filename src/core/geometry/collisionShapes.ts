@@ -61,6 +61,9 @@ export type ConveyorEntry =
 export interface ConveyorSubShape extends CollisionShape {
   /** world-space surface velocity for cargo on this facet, or null for plain collision */
   entry: ConveyorEntry | null
+  /** the direction cargo travels along this facet, part-local, where the pose does not say (a hull under an
+   *  identity pose: a curve's wedge). See {@link runningSurfaceFlow}. */
+  flow?: Vec3
 }
 
 /** max arc-segment angle when tessellating a curved deck into chord facets */
@@ -143,7 +146,6 @@ export function sdkCurvedDeckSubs(
   const sweep = sweepDeg * DEG
   const segs = Math.max(1, Math.ceil(sweepDeg / MAX_SEGMENT_DEG))
   const dt = sweep / segs
-  const chord = 2 * r * Math.sin(dt / 2)
   const entry: ConveyorEntry = { kind: 'arc', cx: worldX, cz: worldZ, omega: speed / r }
   // SDK arc point: entry at local +X (t=0), sweeping toward −Z.
   const P = (t: number): { x: number; z: number } => ({ x: r * Math.cos(t), z: -r * Math.sin(t) })
@@ -153,15 +155,26 @@ export function sdkCurvedDeckSubs(
     return { qy: Math.sin(th / 2), qw: Math.cos(th / 2) }
   }
   const subs: ConveyorSubShape[] = []
+  // Each facet is a wedge between two radial lines, so neighbouring wedges share the corners of the line between
+  // them, and the first and last share theirs with the end stubs. The engine drops the contact a carton's edge
+  // makes with an edge inside one body only where the two faces share that edge's corners (enhanced internal edge
+  // removal). As boxes laid along the chords, the facets overlapped at the inside of the turn and shared none: a
+  // carton hopped up to 1.0 mm and dipped up to 1.7 mm at each. The wedge's outer edge is a chord, inside the arc
+  // by at most its sagitta (6 mm at a 1.6 m radius).
+  const ri = r - width / 2
+  const ro = r + width / 2
   for (let i = 0; i < segs; i++) {
-    const a = P(i * dt)
-    const b = P((i + 1) * dt)
-    const q = yawFor(b.x - a.x, b.z - a.z)
-    subs.push({
-      box: { hx: chord / 2 + 0.01, hy: CONVEYOR_BODY_THICKNESS / 2, hz: width / 2 },
-      lx: (a.x + b.x) / 2, ly: -CONVEYOR_BODY_THICKNESS / 2, lz: (a.z + b.z) / 2,
-      qx: 0, qy: q.qy, qz: 0, qw: q.qw, entry,
-    })
+    const hull: Vec3[] = []
+    for (const t of [i * dt, (i + 1) * dt]) {
+      const c = Math.cos(t)
+      const sn = Math.sin(t)
+      for (const rad of [ri, ro]) {
+        hull.push({ x: rad * c, y: 0, z: -rad * sn })
+        hull.push({ x: rad * c, y: -CONVEYOR_BODY_THICKNESS, z: -rad * sn })
+      }
+    }
+    const tm = (i + 0.5) * dt
+    subs.push({ hull, lx: 0, ly: 0, lz: 0, qx: 0, qy: 0, qz: 0, qw: 1, entry, flow: { x: -Math.sin(tm), y: 0, z: -Math.cos(tm) } })
   }
   // lead-in/out collision stubs mirror the built-in curved deck (curvedDeckSubsParams): a uniform ARC_END_EXT
   // ramp on both families (belt and roller), so cargo carries smoothly onto/off the arc. (Only the snap ends
@@ -341,15 +354,16 @@ function hullTangent(sub: CollisionShape): { x: number; y: number } | null {
  * The direction cargo travels along this facet, in the same frame as {@link runningSurfaceNormal}.
  *
  * Local +X, by the same convention that makes local +Y up: a belt run box is built with its length
- * on x and rolled about z to incline, a curve's chord facets take "yaw derived from the chord
- * direction so the box's local +X follows the flow" (sdkCurvedDeckSubs), and a bend prism, whose pose is the
- * identity, gives its own tangent. Sign does not matter - every consumer compares |dot| - so a reversed belt needs nothing.
+ * on x and rolled about z to incline. A belt's bend prism and a curve's wedge are hulls under an identity
+ * pose, and give their own (the prism's tangent, the wedge's `flow`). Sign does not matter - every consumer compares |dot| - so a reversed belt needs nothing.
  *
  * Paired with the normal this tells the contact listener which face a contact is on, which is what
  * lets a deck be one body: a face perpendicular to both is a side wall, and must keep its collision
  * however shallow the contact, where the ghost gates would otherwise drop it as a leading-edge ram.
  */
 export function runningSurfaceFlow(sub: CollisionShape): Vec3 {
+  const flow = (sub as Partial<ConveyorSubShape>).flow
+  if (flow) return flow
   const tan = hullTangent(sub)
   if (tan) return { x: tan.x, y: tan.y, z: 0 }
   return rotateByQuat({ x: 1, y: 0, z: 0 }, sub.qx, sub.qy, sub.qz, sub.qw)

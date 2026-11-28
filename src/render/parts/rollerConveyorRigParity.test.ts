@@ -271,28 +271,37 @@ describe('Roller Conveyor geometry() - a skewed bed draws no plate in its end ga
         expect(found).toHaveLength(1)
         expect(found[0]!.link).toBe('roller')
         const bank = found[0]!.instances!
-        // one per cut roller (less one an end where the cut is right at the far side frame), and up to one more
-        // at each end for the tip
+        // one per cut roller (less one an end where the cut is right at the far side frame), and up to four more
+        // at each end: the tip's two wedges on one side, and on the other the wedge that fills the frame corner
+        // past a housing that reaches the side frame (with the wedge for a cut right at the side frame)
         expect(bank.length).toBeGreaterThanOrEqual(short.length - 2)
-        expect(bank.length).toBeLessThanOrEqual(short.length + 2)
+        expect(bank.length).toBeLessThanOrEqual(short.length + 6)
+        let corners = 0
         const bar = 2 - 0.02 // the cross member's inner face
         for (const b of bank) {
           const [x, y, z] = b.position
           const [sx, sy, sz] = b.scale!
           expect(sx).toBeGreaterThan(0) // turned into place, never mirrored (a mirrored wedge is lit from below)
           expect(sz).toBeGreaterThan(0)
-          expect(y).toBeCloseTo(0.024 - 0.004, 9) // top a little under the roller tops, like the side frames
+          expect(y).toBeCloseTo(0.024 - 0.004, 9) // top a little under the roller tops
           expect(sy).toBeGreaterThan(2 * 0.024) // as deep as the roller
           // the wedge's two legs in the bed's frame: its own +X and +Z, turned by the instance's yaw
           const yaw = 2 * Math.atan2(b.quaternion![1], b.quaternion![3])
           const legs = [[Math.cos(yaw) * sx, -Math.sin(yaw) * sx], [Math.sin(yaw) * sz, Math.cos(yaw) * sz]] as const
-          // one leg is square to the axle (the end face), the other along it, whichever way round
-          const axle = [Math.sin(rad), Math.cos(rad)]
-          const dots = legs.map((l) => Math.abs(l[0] * axle[0]! + l[1] * axle[1]!) / Math.hypot(l[0], l[1]))
-          expect(Math.min(...dots)).toBeCloseTo(0, 6)
-          expect(Math.max(...dots)).toBeCloseTo(1, 6)
-          expect(Math.abs(x)).toBeLessThan(bar) // the square corner is in the bed
-          expect(Math.abs(z)).toBeLessThanOrEqual(0.762 + 1e-9)
+          if (Math.abs(Math.abs(x) - bar) < 1e-9) {
+            // a corner wedge: its square corner where the cross member meets a side frame, a leg along each
+            corners++
+            expect(Math.abs(z)).toBeCloseTo(0.762, 9)
+            for (const l of legs) expect(Math.min(Math.abs(l[0]), Math.abs(l[1]))).toBeCloseTo(0, 9)
+          } else {
+            // one leg is square to the axle (the end face), the other along it, whichever way round
+            const axle = [Math.sin(rad), Math.cos(rad)]
+            const dots = legs.map((l) => Math.abs(l[0] * axle[0]! + l[1] * axle[1]!) / Math.hypot(l[0], l[1]))
+            expect(Math.min(...dots)).toBeCloseTo(0, 6)
+            expect(Math.max(...dots)).toBeCloseTo(1, 6)
+            expect(Math.abs(x)).toBeLessThan(bar) // the square corner is in the bed
+            expect(Math.abs(z)).toBeLessThanOrEqual(0.762 + 1e-9)
+          }
           for (const l of legs) {
             const ex = x + l[0], ez = z + l[1]
             expect(Math.abs(ex)).toBeLessThanOrEqual(bar + 1e-9) // neither leg passes the cross member's inner face
@@ -301,6 +310,7 @@ describe('Roller Conveyor geometry() - a skewed bed draws no plate in its end ga
             expect(Math.min(bar - Math.abs(ex), 0.762 - Math.abs(ez))).toBeLessThan(1e-6)
           }
         }
+        expect(corners).toBeLessThanOrEqual(2) // at most one frame corner an end
       }
     }
   })

@@ -204,8 +204,8 @@ definePart({
     var bed = rollerBed(g, rollers, { radius: R, y: 0, link: 'roller', stub: { radius: STUB_R, length: 0.045, protrude: 0.0095 }, bands: {}, fullAxle: axle, dropSlivers: true })
     return bed.concat(endFrames(), housings(), seamStrips())
 
-    // the end frames' top and bottom: a little under the roller tops, like the side frames, so cargo never appears
-    // to ride on them
+    // the end frames' top and bottom: the top a little under the roller tops, so cargo never appears to ride on
+    // them
     function frameY() { var top = R - 0.004, bottom = -R - 0.006; return { top: top, depth: top - bottom, mid: (top + bottom) / 2 } }
 
     // END FRAMES, on a skewed bed: a cross member across each end, in the frame's finish. The short rollers that
@@ -251,12 +251,26 @@ definePart({
         var a = (bar - px) / cx // along the end face to the cross member
         var b = (bar - px) / wx // along the roller's far side to the cross member
         var reach = wz > 0 ? (halfW - pz) / wz : (-halfW - pz) / wz // ...or to the side frame, if that comes first
-        if (reach < b) b = reach
+        var clamped = reach < b
+        if (clamped) b = reach
         if (a < 0.003 || b < 0.003) return
-        // Turn the wedge so its legs lie along the end face and the far side. A turn, never a mirror: a mirrored
-        // wedge is lit from underneath. Which leg takes which side depends on the way round the two run.
-        var swapped = Math.abs(wx + cz) > 1e-6 || Math.abs(wz - cx) > 1e-6 // the far side is not a quarter turn on from the end face
-        var lx = swapped ? wx : cx, lz = swapped ? wz : cz // where the wedge's own +X goes
+        wedge(px, pz, cx, cz, a, wx, wz, b)
+        if (!clamped) return true
+        // The far side met the side frame first, so the wedge's long side runs from the cross member to the side
+        // frame and leaves the corner between them open. A second wedge fills that corner, its square corner
+        // where the cross member meets the side frame, so the two make one housing.
+        var zWall = wz > 0 ? halfW : -halfW
+        var alongBar = Math.abs(zWall - (pz + cz * a)), alongWall = Math.abs(bar - (px + wx * b))
+        if (alongBar < 1e-4 || alongWall < 1e-4) return true
+        wedge(bar, zWall, 0, zWall > 0 ? -1 : 1, alongBar, -dir, 0, alongWall)
+        return true
+      }
+      // One wedge: its square corner at px, pz, a leg of length a along (ux, uz) and one of length b along
+      // (vx, vz), the two directions square to each other. Turned into place, never mirrored: a mirrored wedge is
+      // lit from underneath. Which leg takes the wedge's own +X depends on the way round the two run.
+      function wedge(px, pz, ux, uz, a, vx, vz, b) {
+        var swapped = Math.abs(vx + uz) > 1e-6 || Math.abs(vz - ux) > 1e-6 // v is not a quarter turn on from u
+        var lx = swapped ? vx : ux, lz = swapped ? vz : uz // where the wedge's own +X goes
         wedges.push({ position: [px, y.top, pz], quaternion: yawQuat(Math.atan2(-lz, lx)), scale: swapped ? [b, y.depth, a] : [a, y.depth, b] })
       }
       for (var i = 0; i < rollers.length; i++) {
@@ -275,7 +289,12 @@ definePart({
         var farX = dx - dir * side / Math.abs(cos) + zWall * tan // the far side's line, at the side frame
         var a = (dir * (length / 2 - END_BAR) - farX) * dir * cos // from that line to the corner, across the axle
         if (a < 0.003) return
-        housing(dir * (length / 2 - END_BAR) - dir * cos * a, zWall + dir * sin * a, dir, dir * sin > 0 ? 1 : -1)
+        var px = dir * (length / 2 - END_BAR) - dir * cos * a, pz = zWall + dir * sin * a, away = dir * sin > 0 ? 1 : -1
+        if (!housing(px, pz, dir, away)) return
+        // a second wedge carries the housing back along the roller's far side to the side frame, so it lies
+        // against the side frame as well as the cross member
+        var back = Math.abs(zWall - pz) / Math.abs(cos)
+        if (back > 1e-4) wedge(px, pz, dir * cos, -dir * sin, a, -away * sin, -away * cos, back)
       }
       tip(1, rollers[rollers.length - 1].dx + pitch)
       tip(-1, rollers[0].dx - pitch)

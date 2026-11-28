@@ -163,7 +163,7 @@ const ROW_LENGTH = 2 * CASE.length
  * it, so a turned row does not come to rest where it formed. Measured off the running cell
  * (e2e/verify-layer-palletizer.mjs prints where every case sits when the layer completes).
  */
-const PLOW_DRIFT_Z = 0.23
+const PLOW_DRIFT_Z = 0.34
 /**
  * How far a roller conveyor's side guard stands proud of its deck: the rig seats a guard's centre at
  * `width/2 + 0.0125` and it is 0.005 thick, so its inner face - the surface cargo actually touches - is half a bed
@@ -1943,11 +1943,26 @@ export function createPlcDemoScene(): SceneJSON {
   // Infeed roller conveyor: cases ride +x on powered rollers at a low surface (y = 1.0) so the pilot character
   // can reach them. The PLC commands it with a REAL speed setpoint and reads back its shaft encoder, which
   // the bump turner's distance tracking runs on. That is speed-independent, so retuning RunSpeed needs no program
-  // change. The -z guard is kept: it is the rail a bumped case turns against, and the stop that leaves it square.
-  // The +z guard is dropped so the turner's blade can reach in across the lane.
-  const infeed = placeSdk('oip.roller-conveyor', [-0.1, C.surface, C.bedZ], 0, 'Infeed', {
-    length: 4.2, width: C.bedWidth, standHeight: C.surface, leftGuard: true, rightGuard: true,
+  // change. Both guards stay up: the plow's blade reaches in over the +z one.
+  //
+  // It ends at SQUARING_TAIL_X, where the squaring bed takes over.
+  const INFEED_TAIL_X = -2.2
+  const SQUARING_TAIL_X = 0.4
+  const infeed = placeSdk('oip.roller-conveyor', [(INFEED_TAIL_X + SQUARING_TAIL_X) / 2, C.surface, C.bedZ], 0, 'Infeed', {
+    length: SQUARING_TAIL_X - INFEED_TAIL_X, width: C.bedWidth, standHeight: C.surface, leftGuard: true, rightGuard: true,
     speedTag: 'Infeed',
+  })
+  // Squaring bed: the last 1.6 m before the row former, its rollers skewed so cargo tracks toward the far (-z) rail.
+  // The plow leaves a case about 80 degrees round, because the case stops turning once its trailing corner clears
+  // the blade. This bed carries it onto the far rail, which squares it: measured at 18 degrees, a turned case is at
+  // 90 by x 1.5, half a metre before the seam. At 15 degrees it is square only at x 1.9. A straight case drifts
+  // 0.46 m toward the rail without reaching it and rides about 4 degrees off square; the row stop squares it. Where
+  // a row forms across the bed does not matter, since the layer former pushes every row against the near rail.
+  //
+  // It runs on the infeed's speed tag: one drive to the program.
+  const squaringBed = placeSdk('oip.roller-conveyor', [(SQUARING_TAIL_X + CELL_FENCE_WEST_X) / 2, C.surface, C.bedZ], 0, 'Squaring bed', {
+    length: CELL_FENCE_WEST_X - SQUARING_TAIL_X, width: C.bedWidth, standHeight: C.surface, leftGuard: true, rightGuard: true,
+    skew: 18, speedTag: 'Infeed',
   })
   // The cases come off the trailer (see "Trailer unloading" below), down a flex conveyor that runs straight onto the
   // infeed tail, on the forming lane. The layer is assembled on that lane, so this fixes where every row
@@ -1965,11 +1980,11 @@ export function createPlcDemoScene(): SceneJSON {
   //
   // No station labels: a note is added only when it says something the scene cannot show by itself.
   //
-  // Parented to the conveyor, so it follows the conveyor when the cell is rearranged.
+  // Parented to the conveyor under it, so it follows the conveyor when the cell is rearranged.
   const infeedNote = place('annotation', [0.8, C.surface + 1.15, C.bedZ], 0, 'Case count', {
     text: 'Cases', icon: 'count', tag: 'Cases', unit: '', decimals: 0,
   })
-  under(infeed, infeedNote)
+  under(squaringBed, infeedNote)
   // --- Trailer unloading ---
   // The trailer in the receiving door is unloaded onto a flex conveyor that runs out of it, across the dock apron and
   // straight onto the infeed tail, on the forming lane. The flex and the scan arch over it are the only things on the
@@ -2081,22 +2096,23 @@ export function createPlcDemoScene(): SceneJSON {
   // is not pulsed: the program extends it and holds it out for the whole turned row, so it stands in the lane as a
   // fixed obstruction. Each passing case catches it on one corner, pivots 90 degrees as the rollers keep driving,
   // and carries on past. A plow rather than a kick makes the turn repeatable without timing anything.
-  // The stroke reaches just far enough to catch a case's near edge (see divertDistance); the far rail takes the
-  // turn to square. It retracts for the straight row.
+  // The stroke reaches just far enough to catch a case's near edge (see divertDistance); the squaring bed downstream
+  // takes the turn to square. It retracts for the straight row.
   /**
-   * Where along the lane the plow stands, and so where its own stand's feet go, between the infeed's leg
-   * stations.
+   * Where along the lane the plow stands: on the infeed, just upstream of the squaring bed, so a turned case has
+   * the whole of that bed to square on.
    *
-   * The turn does not care where on the run it happens; the infeed's legs do. Its stations put foot plates over
-   * x -0.23 .. 0.23 and 1.32 .. 1.78 (LEG_TAIL_OFFSET / LEG_SPACING / FOOT_PLATE_HALF_LEN in
-   * render/parts/common.ts, on this 4.2 m bed), and the plow's feet stand 0.27 m either side of its centreline on
-   * 0.06 m plates (examples/parts/diverter), so centred in the window between those stations they clear both by
-   * about 0.2 m. That leaves the turn 1.225 m to finish before the row former at 2.0, and 2.675 m of settling from
-   * the spawner drop at -1.9, twice what a case needs.
+   * Its place is fixed from both sides. Downstream, the infeed's head legs stand 0.15 m in from its end
+   * (LEG_TAIL_OFFSET in render/parts/common.ts), at x 0.25, and the plow's feet stand 0.27 m either side of its
+   * centreline (examples/parts/diverter), so its downstream feet are 0.38 m short of them. Upstream, its guard's
+   * west flank stands 0.06 m clear of the operator station's last button. The spawner drop at -1.9 is 1.5 m back.
    */
-  const PLOW_X = (0.23 + 1.32) / 2
+  const PLOW_X = -0.4
   const PLOW_Z = 1.875
-  const PLOW_STROKE = 0.65
+  // The deeper the blade stands in the lane, the further a case turns before it clears the tip: 0.65 turns it 77
+  // degrees, 0.70 turns it 80 to 81. The row stop squares what is left. At 0.75 the tip is past the lane centreline
+  // and a case stops dead against it.
+  const PLOW_STROKE = 0.7
   const bumpTurner = placeSdk('oip.diverter', [PLOW_X, C.surface - 0.2, PLOW_Z], 0, 'Turning plow', {
     // The stroke is fast because it is a changeover: it has to be standing in the lane before the
     // first case of a turned row reaches it, and the row behind it is already moving when the phase flips.
@@ -2105,14 +2121,13 @@ export function createPlcDemoScene(): SceneJSON {
     standHeight: C.surface - 0.2 - FLOOR_SURFACE_Y,
   })
   // Plow guard. The plow stands outside the cell, on open floor a couple of metres from the operator station, and
-  // throws its paddle 0.65 m in 0.12 s, so it gets a fixed guard that returns to the infeed's near rail the way the
+  // throws its paddle 0.7 m in 0.12 s, so it gets a fixed guard that returns to the infeed's near rail the way the
   // cell's returns do. Three runs: the south one has both corner posts, the two flanks end at the rail. No interlock, since
   // nothing in it needs reaching in normal running. Full height: the plow's hood tops out near 1.46 m, so a panel
   // lower than the cell's 2 m would leave it reachable over the top.
   //
   // Spaced off the plow's footprint (examples/parts/diverter/rig.json bounds: 0.73 m long, z from local -1.103 to
-  // divertDistance - 0.501) by a post half-width plus a 50 mm reveal. Both flanks clear the infeed's foot plates
-  // (x 0.23 and 1.32, see PLOW_X) by 40 mm.
+  // divertDistance - 0.501) by a post half-width plus a 50 mm reveal.
   const PLOW_GUARD_REVEAL = FENCE_POST_HALF + 0.05
   const plowGuardWestX = PLOW_X - 0.73 / 2 - PLOW_GUARD_REVEAL
   const plowGuardEastX = PLOW_X + 0.73 / 2 + PLOW_GUARD_REVEAL
@@ -2259,7 +2274,7 @@ export function createPlcDemoScene(): SceneJSON {
   // rectangle round it doubles the cell's own lines.
   // The plow's guard is placed from the plow's stroke and blade, so it is the plow's child.
   under(bumpTurner, plowGuardSouth, plowGuardWest, plowGuardEast)
-  under(lineG, infeed, sortEye, bumpTurner, rowFormer, rowStop, chainTransfer, rowEye, layerEye)
+  under(lineG, infeed, squaringBed, sortEye, bumpTurner, rowFormer, rowStop, chainTransfer, rowEye, layerEye)
 
   // operator station: Start/Stop/E-stop on the infeed's +z frame near its -x end, and the status tower
   // The Start cap is a green illuminated pushbutton (buttonColor tints the cap unlit + lit). Its light block is

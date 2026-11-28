@@ -199,11 +199,11 @@ describe('PLC demo scene', () => {
 
   it('includes the layer-forming line: the case beds, the turning plow, a chain transfer, one stop, a 3-tier tower', () => {
     const parts = createPlcDemoScene().parts
-    // two CASE beds - the infeed and the row-former bed the chain bank sits in - and four carrying pallets: the
-    // empty-pallet infeed, the build deck, the run out of the cell, and the staging lane
+    // three CASE beds - the infeed, the squaring bed and the row-former bed the chain bank sits in - and four
+    // carrying pallets: the empty-pallet infeed, the build deck, the run out of the cell, and the staging lane
     const beds = byPkg(parts, 'oip.roller-conveyor')
-    const caseBeds = ['Infeed', 'Row former']
-    expect(beds.filter((p) => caseBeds.includes(p.name!))).toHaveLength(2)
+    const caseBeds = ['Infeed', 'Squaring bed', 'Row former']
+    expect(beds.filter((p) => caseBeds.includes(p.name!))).toHaveLength(3)
     expect(beds.filter((p) => !caseBeds.includes(p.name!))).toHaveLength(4)
     // and every one that carries a load is at the same height. The pallet line is level with the case line on
     // purpose: a load cannot step between decks, so it never changes level between being built and being carried
@@ -272,6 +272,30 @@ describe('PLC demo scene', () => {
     // geometry eats ~0.875 of the stroke) but nowhere near far enough to shove a case off the bed
     expect(reach).toBeGreaterThan(0.5)
     expect(reach).toBeLessThan(0.9)
+  })
+
+  // The plow leaves a case about 80 degrees round, and the squaring bed finishes the turn against the far rail. So
+  // it has to follow the plow, butt the infeed and the row former, skew toward the far (-z) rail, keep that rail
+  // up, and run with the infeed.
+  it('squares a turned case on a skewed bed between the plow and the row former', () => {
+    const parts = createPlcDemoScene().parts
+    const beds = byPkg(parts, 'oip.roller-conveyor')
+    const ends = (name: string): [number, number] => {
+      const b = beds.find((p) => p.name === name)!
+      const half = (paramsOf(b).length as number) / 2
+      return [b.position[0]! - half, b.position[0]! + half]
+    }
+    const bed = beds.find((p) => p.name === 'Squaring bed')!
+    const [tail, head] = ends('Squaring bed')
+    expect(tail).toBeCloseTo(ends('Infeed')[1], 9)
+    expect(head).toBeCloseTo(ends('Row former')[0], 9)
+    const plow = byPkg(parts, 'oip.diverter')[0]!
+    expect(plow.position[0]! + 0.235).toBeLessThan(tail) // the whole blade is upstream of it
+    expect(paramsOf(bed).skew as number).toBeGreaterThan(0) // positive skew tracks cargo toward -z
+    expect(paramsOf(bed).leftGuard).toBe(true)
+    expect(paramsOf(bed).rightGuard).toBe(true)
+    expect(paramsOf(bed).speedTag).toBe('Infeed')
+    expect(paramsOf(bed).width).toBe(paramsOf(beds.find((p) => p.name === 'Infeed')!).width)
   })
 
   // Both infeed rails stay up. The -z one is the datum a turning case squares against; the +z one is the side the

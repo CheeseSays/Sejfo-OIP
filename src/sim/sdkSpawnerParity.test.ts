@@ -8,6 +8,7 @@ import { CARGO_KIND_PALLET } from '../core/frame'
 import { clearPackages } from '../core/parts/partRegistry'
 import { validateScene } from '../core/scene/scene'
 import { SCENE_VERSION, DEFAULT_SIM_HZ } from '../core/types'
+import type { SceneJSON } from '../core/types'
 import { buildPackage } from './buildPackage'
 import type { PackageManifest } from './buildPackage'
 import { SimWorld } from './world'
@@ -47,6 +48,11 @@ function loadContainersPart(dir: string): { manifest: PackageManifest; behavior:
 
 /** A SimWorld with a single spawner instance placed high (cargo falls clear, nothing culls in a short run). */
 function spawnerWorld(dir: string, params: Record<string, unknown>, y = 5): SimWorld {
+  return new SimWorld(Jolt, spawnerScene(dir, params, y))
+}
+
+/** The scene of {@link spawnerWorld}, with the spawner at `x`. */
+function spawnerScene(dir: string, params: Record<string, unknown>, y = 5, x = 0): SceneJSON {
   const { manifest, behavior } = loadExample(dir)
   const pkg = buildPackage(manifest, behavior)
   // the spawners' products, handed to the world as the editor's forSim hands them to the worker
@@ -54,10 +60,10 @@ function spawnerWorld(dir: string, params: Record<string, unknown>, y = 5): SimW
   const res = validateScene({
     version: SCENE_VERSION,
     packages: [pkg, ...products],
-    parts: [{ id: 'sp', type: 'part', packageId: manifest.id, position: [0, y, 0], rotationY: 0, params }],
+    parts: [{ id: 'sp', type: 'part', packageId: manifest.id, position: [x, y, 0], rotationY: 0, params }],
   })
   if (!res.ok) throw new Error(`scene invalid: ${res.errors.join('; ')}`)
-  return new SimWorld(Jolt, res.scene)
+  return res.scene
 }
 
 /** [r,g,b] of the i-th cargo body in spawn order (frame() lists boxes oldest-first). */
@@ -84,6 +90,22 @@ describe('SDK spawner sim parity (first-tick / colours / random size / jitter / 
     expect(world.frame().count).toBe(0) // nothing before the first step
     world.step()
     expect(world.frame().count).toBe(1) // a box on tick 1, despite the 1 s period
+  })
+
+  it('keeps its pace while it is moved: a move every step drops no extra boxes', () => {
+    world = spawnerWorld('box-spawner', { boxesPerMinute: 60 })
+    world.step()
+    expect(world.frame().count).toBe(1)
+    // a drag sends the part at a new pose on every frame, and each one rebuilds it
+    for (let i = 1; i <= 30; i++) {
+      world.updateScene(spawnerScene('box-spawner', { boxesPerMinute: 60 }, 5, i * 0.01))
+      world.step()
+    }
+    expect(world.frame().count).toBe(1) // half a second into a 1 s period
+    // and the next box drops from where the spawner now is
+    for (let i = 0; i < DEFAULT_SIM_HZ; i++) world.step()
+    expect(world.frame().count).toBe(2)
+    expect(world.frame().positions[3]).toBeCloseTo(0.3, 5)
   })
 
   it('cycles boxColors one colour per box (red, blue, red, …)', () => {

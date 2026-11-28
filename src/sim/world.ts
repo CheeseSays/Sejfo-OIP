@@ -159,6 +159,10 @@ export class SimWorld implements SimCore<BoxFrame> {
   private readonly kin: KinematicScratch
   /** the attached behaviors, the tag bus, pending uses and the conveyor speeds (behaviorBus.ts) */
   private readonly bus = new BehaviorBus()
+  // The behavior instances of the part being rebuilt at a new pose, in attach order. Its build takes them instead
+  // of creating new ones, so the script keeps its state: a spawner dragged during a run would otherwise start over
+  // on every drag frame and drop its first item each time.
+  private movedBehaviors: number[] = []
   /** the bus's conveyor speeds, read-only: the frame's source, and what conveyorComms / sdkConveyorParity
    *  tests reach through a cast */
   private readonly conveyorSpeeds: ReadonlyMap<string, number> = this.bus.conveyorSpeeds
@@ -344,6 +348,36 @@ export class SimWorld implements SimCore<BoxFrame> {
     }
 
     this.system.OptimizeBroadPhase()
+  }
+
+  /** A behavior instance for the part being built: the one it had before a move, else a new one (0 = failed). */
+  private createBehavior(source: string, paramsJson: string, jointsJson?: string, arraysJson?: string): number {
+    return this.movedBehaviors.shift() ?? behavior.create(source, paramsJson, jointsJson, arraysJson)
+  }
+
+  /** Rebuild a part whose signature changed. When only its pose differs, its behavior instances carry over. */
+  private rebuildPart(group: PartGroup, part: PartInstance, ctx?: ResolvedContext): void {
+    const was = group.sigPart
+    const moved =
+      group.behaviors !== undefined &&
+      was !== undefined &&
+      was.type === part.type &&
+      (was as { packageId?: string }).packageId === (part as { packageId?: string }).packageId &&
+      group.sigRev === partPackageRev(part) &&
+      (was.params === part.params || JSON.stringify(was.params) === JSON.stringify(part.params))
+    if (moved) {
+      this.movedBehaviors = group.behaviors!.map((b) => b.handle)
+      this.bus.detach(group.behaviors!)
+      group.behaviors = undefined
+    }
+    this.destroyPart(part.id)
+    try {
+      this.buildPart(part, ctx)
+    } finally {
+      // any the new build did not take
+      for (const handle of this.movedBehaviors) behavior.destroy(handle)
+      this.movedBehaviors = []
+    }
   }
 
   /** build the physics bodies for one part, registering them under its id */
@@ -956,7 +990,7 @@ export class SimWorld implements SimCore<BoxFrame> {
     forward: [number, number, number],
     key: string | null,
   ): BehaviorRecord | null {
-    const handle = behavior.create(source, paramsJson)
+    const handle = this.createBehavior(source, paramsJson)
     if (handle <= 0) return null
     const entry: Extract<ConveyorEntry, { kind: 'linear' }> = { kind: 'linear', vx: 0, vy: 0, vz: 0 }
     // a spur prism / scripted flat deck: laid out in part-local space, so the shared deck axes apply
@@ -1015,7 +1049,7 @@ export class SimWorld implements SimCore<BoxFrame> {
     // (the deck only; the side-guard static walls are built by addSdkPart → addCustomBeltGuards, which also
     // folds in neighbour-derived openings - the one place guards are built on both the lone and clustered path.)
     const forward: [number, number, number] = [Math.cos(rotationY), 0, -Math.sin(rotationY)]
-    const handle = behavior.create(source, paramsJson)
+    const handle = this.createBehavior(source, paramsJson)
     if (handle <= 0) return 'script-failed'
     // the same entry objects addCompoundConveyor registered in the conveyors map - driving them per tick
     // mutates what the live contact listener reads (in place), exactly like a flat deck's single entry.
@@ -1039,7 +1073,7 @@ export class SimWorld implements SimCore<BoxFrame> {
     // its friction param's grip, else its declared surface's
     const friction = conveyorSurfaceFriction(part)
     const body = this.bodies.addCompoundConveyor(subs, x, y, z, part.rotationY, friction)
-    const handle = behavior.create(pkg.behavior, JSON.stringify(part.params))
+    const handle = this.createBehavior(pkg.behavior, JSON.stringify(part.params))
     if (handle <= 0) return false
     const forward: [number, number, number] = [Math.cos(part.rotationY), 0, -Math.sin(part.rotationY)]
     // drive the same entry objects addCompoundConveyor registered (in place), like the belt/flat-deck path
@@ -1344,7 +1378,7 @@ export class SimWorld implements SimCore<BoxFrame> {
 
   /** Attach a joint-only rig behavior (no deck body/conveyor entry), tracked by part id for the frame. */
   private attachJointBehavior(partId: string, source: string, paramsJson: string, position: [number, number, number], rotationY: number, jointsJson?: string, arraysJson?: string): BehaviorRecord | null {
-    const handle = behavior.create(source, paramsJson, jointsJson, arraysJson)
+    const handle = this.createBehavior(source, paramsJson, jointsJson, arraysJson)
     if (handle <= 0) return null
     const rec = behaviorRecord(handle, position, [Math.cos(rotationY), 0, -Math.sin(rotationY)], null, { partId, joints: {} })
     this.bus.add(rec)
@@ -1483,8 +1517,7 @@ export class SimWorld implements SimCore<BoxFrame> {
         if (group.sigPart === part && group.sigKey === sigKey && group.sigRev === sigRev) continue
         if (group.signature !== partSignature(part, sigKey)) {
           // signature mismatch (pose/params/neighbours/stair-cut - or a custom part's package rev) → rebuild
-          this.destroyPart(part.id)
-          this.buildPart(part, ctx)
+          this.rebuildPart(group, part, ctx)
           structural = true
         } else {
           group.sigPart = part

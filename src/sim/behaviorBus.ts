@@ -163,8 +163,13 @@ export class BehaviorBus {
 
   /** destroy these behavior instances and drop their records (their part is rebuilt or deleted) */
   remove(recs: readonly BehaviorRecord[]): void {
-    const gone = new Set(recs)
     for (const b of recs) behavior.destroy(b.handle)
+    this.detach(recs)
+  }
+
+  /** drop these records and leave their instances alive, for a part rebuilt at a new pose to take again */
+  detach(recs: readonly BehaviorRecord[]): void {
+    const gone = new Set(recs)
     let n = 0
     for (const b of this.behaviors) if (!gone.has(b)) this.behaviors[n++] = b
     this.behaviors.length = n

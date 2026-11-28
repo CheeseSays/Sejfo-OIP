@@ -20,7 +20,7 @@ import type { FlowFact } from '../../core/flow/flowFacts'
 import { cargoInZone, ProbeSampler } from '../../core/project/projectProbe'
 import type { FrameExtras } from '../../core/project/projectProbe'
 import { describeFault, faultActive, FaultInjector, probePartErrors, TestEvaluator } from '../../core/project/projectTest'
-import type { ResolvedFault, TestFault, TestResult, TestSpec, TestValue, TraceRecorder } from '../../core/project/projectTest'
+import type { ResolvedFault, SampleValue, TestFault, TestResult, TestSpec, TestValue, TraceRecorder } from '../../core/project/projectTest'
 import { packageParamSpecs } from '../../core/packageParams'
 import { getPackage } from '../../core/parts/partRegistry'
 import type { PartInstance } from '../../core/types'
@@ -146,7 +146,7 @@ export interface Lockstep {
   stProgram: string
   controller?: Controller | null
   /** after every physics step that ran a scan: the watch tables of the scene's program and of this one */
-  compare: (time: number, main: Readonly<Record<string, TestValue>>, other: Readonly<Record<string, TestValue>>) => void
+  compare: (time: number, main: Readonly<Record<string, SampleValue>>, other: Readonly<Record<string, SampleValue>>) => void
 }
 
 /** A test's verdict, plus the flow facts of its run (core/flow/flowFacts.ts): what physically happened to the cargo
@@ -228,8 +228,8 @@ export function runProjectTest(
     return [{ name, link, ctl, scheduler: new TaskScheduler(ctl, { periodSec: defaultMs / 1000, maxCatchUp: MAX_SCANS_PER_STEP }), out: {} as Record<string, TestValue> }]
   })
   /** `tags` with `name` put on every key, as the parts spell another controller's tags */
-  const named = (tags: Readonly<Record<string, unknown>>, name: string): Record<string, TestValue> =>
-    Object.fromEntries(Object.entries(tags).map(([k, v]) => [controllerTag(name, k), v as TestValue]))
+  const named = (tags: Readonly<Record<string, unknown>>, name: string): Record<string, SampleValue> =>
+    Object.fromEntries(Object.entries(tags).map(([k, v]) => [controllerTag(name, k), v as SampleValue]))
   // Output ownership: the other half of attaching a program, and required.
   //
   // Feeding tag values (setBehaviorInputTags, below) is only what the app's `setTags` does. Attaching also
@@ -325,12 +325,12 @@ export function runProjectTest(
         if (scanned) plcOut = ctl.processImage.outputs as Readonly<Record<string, TestValue>>
         for (const o of others) {
           o.ctl.setExternalInputs(tagsForController(inputs, o.name))
-          if (o.scheduler.advance(dt).scans > 0) o.out = named(o.ctl.processImage.outputs, o.name)
+          if (o.scheduler.advance(dt).scans > 0) o.out = named(o.ctl.processImage.outputs, o.name) as Record<string, TestValue>
         }
         if (ls && lsCtl && lsScheduler && plc && lsPlc) {
           lsCtl.setExternalInputs(inputs)
           lsScheduler.advance(dt)
-          if (scanned) ls.compare(time, plc.watch as Record<string, TestValue>, lsPlc.watch as Record<string, TestValue>)
+          if (scanned) ls.compare(time, plc.watch as Record<string, SampleValue>, lsPlc.watch as Record<string, SampleValue>)
         }
         simMs += performance.now() - t0
       }
@@ -373,11 +373,11 @@ export function runProjectTest(
       const probed = frame ? probes.values(frame, needsMarks ? world.cargoMarks() : undefined) : NO_FAULT
       // A faulted input reads what the PLC reads (stuck, or lost to comms) - what the device really sensed is a probe's
       // to say. A dead actuator's command reads what the PLC commanded: the program's own view, from its watch.
-      let sample: Record<string, TestValue>
+      let sample: Record<string, SampleValue>
       if (!narrow || evaluator.needsNames) {
         sample = {
           ...worldTags,
-          ...(plc ? (plc.tagView as Record<string, TestValue>) : {}),
+          ...(plc ? (plc.tagView as Record<string, SampleValue>) : {}),
           ...Object.assign({}, ...others.map((o) => named(o.link.tagView, o.name))),
           ...overlay,
           ...faultToPlc,
@@ -398,7 +398,7 @@ export function runProjectTest(
             if (v === undefined && fromPlc) v = fromPlc[k]
             if (v === undefined && Object.hasOwn(worldTags, key)) v = worldTags[key]
           }
-          if (v !== undefined) sample[key] = v as TestValue
+          if (v !== undefined) sample[key] = v as SampleValue
         }
         Object.assign(sample, probed)
       }

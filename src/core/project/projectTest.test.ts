@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { describeFault, faultActive, FaultInjector, formatTrace, operandProbeKey, probePartErrors, TestEvaluator, probeKey, TraceRecorder, validateTestSpec } from './projectTest'
-import type { ResolvedFault, TestCheck, TestValue } from './projectTest'
+import type { ResolvedFault, SampleValue, TestCheck, TestValue } from './projectTest'
 
 /** Run a check against a scripted timeline of {time → tags} samples, return its single result. */
-function evalCheck(check: TestCheck, duration: number, timeline: [number, Record<string, TestValue>][]) {
+function evalCheck(check: TestCheck, duration: number, timeline: [number, Record<string, SampleValue>][]) {
   const ev = new TestEvaluator({ duration, checks: [check] })
   for (const [t, tags] of timeline) ev.sample(t, tags)
   return ev.finalize().checks[0]!
@@ -562,6 +562,12 @@ describe('TraceRecorder', () => {
     expect(go).toBe('Go   FALSE -> 0.500s TRUE')
     expect(enc).toContain('... 15 more ...')
     expect(enc!.startsWith('Enc  0 -> 0.100s 1 -> 0.200s 2 -> ... 15 more ... -> 1.800s 18 -> 1.900s 19')).toBe(true)
+  })
+  it('formats a 64-bit integer past 2^53 (held as its digits) and a STRING as they are', () => {
+    const rec = new TraceRecorder('all')
+    rec.sample(0, { W: 0, S: '' })
+    rec.sample(0.1, { W: '117095789334888449', S: 'run' })
+    expect(formatTrace(rec.result())).toEqual(['S   -> 0.100s run', 'W  0 -> 0.100s 117095789334888449'])
   })
 })
 

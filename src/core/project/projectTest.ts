@@ -5,8 +5,12 @@
 // The runner that produces those samples by stepping SimWorld + the ST engine lives in the editor
 // layer, the only one that can import both sim and plc (editor/project/projectTestRunner.ts).
 
-/** A tag value a check can assert on. Behavior/PLC tags are booleans or numbers. */
+/** A value a spec states: an input, a fault, a literal a check compares against. */
 export type TestValue = number | boolean
+
+/** A value a sample holds for a tag. A 64-bit integer past 2^53 is its decimal digits (core/watchTable.ts
+ *  `wideValue`), and a STRING variable is its text, so a sample can hold a string where a spec cannot state one. */
+export type SampleValue = TestValue | string
 
 /** A scheduled stimulus: set `tag` to `value` at simulated time `at` (persists until re-set). */
 export interface TestInput {
@@ -814,7 +818,7 @@ function predicateOf(check: TestCheck, index: number): Predicate {
 }
 
 /** Evaluate a predicate: the observed value against the right-hand side read at the same step. */
-function predicateHolds(p: Predicate, value: TestValue, rhs: TestValue): boolean {
+function predicateHolds(p: Predicate, value: SampleValue, rhs: SampleValue): boolean {
   switch (p.op) {
     case 'equals':
       return value === rhs
@@ -832,7 +836,7 @@ function predicateHolds(p: Predicate, value: TestValue, rhs: TestValue): boolean
 }
 
 /** `= 3`, `≥ Lane1Out`, `≈ 1.2 (±0.05)`; with `rhs`, an operand's value at that moment too: `= Lane1Out (8)`. */
-function describePredicate(p: Predicate, rhs?: TestValue): string {
+function describePredicate(p: Predicate, rhs?: SampleValue): string {
   const side = p.key !== undefined && rhs !== undefined ? `${p.label} (${rhs})` : p.label
   return `${PRED_SYMBOL[p.op]} ${side}${p.op === 'near' ? ` (±${p.tolerance})` : ''}`
 }
@@ -952,7 +956,7 @@ export class TestEvaluator {
 
   /** Feed one sampled step: the sim time and the flat value table observed after that step ({@link needsNames}
    *  says how much of it). */
-  sample(time: number, tags: Readonly<Record<string, TestValue>>): void {
+  sample(time: number, tags: Readonly<Record<string, SampleValue>>): void {
     if (this.namesNeeded) {
       for (const key of Object.keys(tags)) {
         if (key.charCodeAt(0) !== 0) this.seenTags.add(key) // NUL-prefixed keys are probe bookkeeping
@@ -1106,8 +1110,8 @@ export class TestEvaluator {
 export interface TagTrace {
   tag: string
   /** the value at the start of the window (absent: the tag did not exist yet) */
-  start?: TestValue
-  changes: { t: number; v: TestValue }[]
+  start?: SampleValue
+  changes: { t: number; v: SampleValue }[]
 }
 
 /** A stretch of the run to record: [from, to] in sim seconds. */
@@ -1122,7 +1126,7 @@ export interface TraceWindow {
  * is its `start`, so a tag that did not move in the window still says what it was.
  */
 export class TraceRecorder {
-  private readonly last = new Map<string, TestValue>()
+  private readonly last = new Map<string, SampleValue>()
   private readonly traces: Map<string, TagTrace>[]
   /** The tags it keeps, or null for every one: all of a sample that it reads. */
   readonly tags: ReadonlySet<string> | null
@@ -1135,7 +1139,7 @@ export class TraceRecorder {
     this.traces = windows.map(() => new Map())
   }
 
-  sample(time: number, tags: Readonly<Record<string, TestValue>>): void {
+  sample(time: number, tags: Readonly<Record<string, SampleValue>>): void {
     for (const key of Object.keys(tags)) {
       if (key.charCodeAt(0) === 0) continue // probe bookkeeping, not a tag anyone can name
       if (this.tags && !this.tags.has(key)) continue
@@ -1166,8 +1170,9 @@ export class TraceRecorder {
 /** A trace as lines of text, for a terminal or a log: `Stop  FALSE -> 3.100s TRUE`. A tag that changes too often to
  *  read (an encoder, a position) is cut to its first and last few changes, with the count between. */
 export function formatTrace(traces: readonly TagTrace[], maxChanges = 8): string[] {
-  const show = (v: TestValue): string => (typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(6))))
-  const at = (c: { t: number; v: TestValue }): string => `${c.t.toFixed(3)}s ${show(c.v)}`
+  // a string is a 64-bit integer's digits or a STRING's text, shown as it is
+  const show = (v: SampleValue): string => (typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : typeof v === 'string' || Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(6))))
+  const at = (c: { t: number; v: SampleValue }): string => `${c.t.toFixed(3)}s ${show(c.v)}`
   const width = Math.max(0, ...traces.map((t) => t.tag.length))
   return traces.map((t) => {
     const head = t.start === undefined ? '(none)' : show(t.start)

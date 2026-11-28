@@ -571,6 +571,22 @@ describe('TraceRecorder', () => {
   })
 })
 
+describe('TestEvaluator - a 64-bit integer past 2^53, which a sample holds as its digits', () => {
+  const BIG = '9007199254740993' // 2^53 + 1, which no number holds
+  it('orders it against a literal and against another one a number cannot tell apart', () => {
+    expect(evalCheck({ tag: 'N', at: 1, min: 5 }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, max: 5 }, 1, [[1, { N: BIG }]]).ok).toBe(false)
+    expect(evalCheck({ tag: 'N', at: 1, min: 0, max: 1e19 }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, min: { tag: 'M' } }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, max: { tag: 'M' } }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(false)
+    expect(evalCheck({ tag: 'N', at: 1, near: { tag: 'M' }, tolerance: 1 }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, equals: { tag: 'M' } }, 1, [[1, { N: BIG, M: BIG }]]).ok).toBe(true)
+  })
+  it('does not order a STRING', () => {
+    expect(evalCheck({ tag: 'S', at: 1, min: 0 }, 1, [[1, { S: 'run' }]]).ok).toBe(false)
+  })
+})
+
 describe('validateTestSpec - notEquals, a tag or probe on the right, windows, passed + colour', () => {
   const errorsOf = (check: Record<string, unknown>, duration = 10): string[] => {
     const res = validateTestSpec({ duration, checks: [check] })

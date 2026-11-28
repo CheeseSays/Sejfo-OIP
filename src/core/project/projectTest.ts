@@ -5,6 +5,8 @@
 // The runner that produces those samples by stepping SimWorld + the ST engine lives in the editor
 // layer, the only one that can import both sim and plc (editor/project/projectTestRunner.ts).
 
+import { isWideDigits } from '../watchTable'
+
 /** A value a spec states: an input, a fault, a literal a check compares against. */
 export type TestValue = number | boolean
 
@@ -825,14 +827,34 @@ function predicateHolds(p: Predicate, value: SampleValue, rhs: SampleValue): boo
     case 'notEquals':
       return value !== rhs
     case 'min':
-      return typeof value === 'number' && typeof rhs === 'number' && value >= rhs
-    case 'max':
-      return typeof value === 'number' && typeof rhs === 'number' && value <= rhs
-    case 'near':
-      return typeof value === 'number' && typeof rhs === 'number' && Math.abs(value - rhs) <= p.tolerance
-    case 'range':
-      return typeof value === 'number' && value >= p.lo! && value <= p.hi!
+    case 'max': {
+      const d = difference(value, rhs)
+      return d !== undefined && (p.op === 'min' ? d >= 0 : d <= 0)
+    }
+    case 'near': {
+      const d = difference(value, rhs)
+      return d !== undefined && Math.abs(d) <= p.tolerance
+    }
+    case 'range': {
+      const lo = difference(value, p.lo!)
+      const hi = difference(value, p.hi!)
+      return lo !== undefined && hi !== undefined && lo >= 0 && hi <= 0
+    }
   }
+}
+
+/**
+ * `a - b` for two values that are numbers, or undefined when either is not one (a BOOL, a STRING's text). A 64-bit
+ * integer past 2^53 is held as its digits, and two of those can differ by less than a number resolves, so whole
+ * numbers are subtracted exactly.
+ */
+function difference(a: SampleValue, b: SampleValue): number | undefined {
+  const whole = (v: SampleValue): boolean => (typeof v === 'number' ? Number.isInteger(v) : isWideDigits(v))
+  if ((isWideDigits(a) || isWideDigits(b)) && whole(a) && whole(b)) return Number(BigInt(a) - BigInt(b))
+  const n = (v: SampleValue): number | undefined => (typeof v === 'number' ? v : isWideDigits(v) ? Number(v) : undefined)
+  const x = n(a)
+  const y = n(b)
+  return x === undefined || y === undefined ? undefined : x - y
 }
 
 /** `= 3`, `≥ Lane1Out`, `≈ 1.2 (±0.05)`; with `rhs`, an operand's value at that moment too: `= Lane1Out (8)`. */

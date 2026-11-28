@@ -94,6 +94,11 @@ Predicates: `equals` / `notEquals` (BOOL/INT exact), `min` / `max` (numeric boun
 `"equals": {"tag": "Lane1Out"}`, `"min": {"probe": {...}}`. Tag names are the scene-level names, the same
 namespace the scene's ST program sees.
 
+A 64-bit integer (`LINT`, `ULINT`, `LWORD`) past 2^53 is written as its digits in quotes:
+`"equals": "117095789334888449"`. JSON reads the bare number as the nearest one a number holds, which is a
+different value, so `equals` and `notEquals` refuse a bare whole number that large. The other predicates take the
+quoted form too, and compare such values exactly. A range takes two plain numbers.
+
 An `eventually` over a window that starts with the run, and already holds on its first sample, passes with a
 warning: nothing had to happen for it to pass. A fresh output reads false and a sensor starts clear, so
 `"eventually": true, "tag": "Ready", "equals": false` is true before the line has done anything. Check the

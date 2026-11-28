@@ -582,6 +582,28 @@ describe('TestEvaluator - a 64-bit integer past 2^53, which a sample holds as it
     expect(evalCheck({ tag: 'N', at: 1, near: { tag: 'M' }, tolerance: 1 }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(true)
     expect(evalCheck({ tag: 'N', at: 1, equals: { tag: 'M' } }, 1, [[1, { N: BIG, M: BIG }]]).ok).toBe(true)
   })
+  it('compares it with a literal written as quoted digits', () => {
+    expect(evalCheck({ tag: 'N', at: 1, equals: BIG }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, equals: '9007199254740992' }, 1, [[1, { N: BIG }]]).ok).toBe(false)
+    expect(evalCheck({ tag: 'N', at: 1, notEquals: '9007199254740992' }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, min: BIG }, 1, [[1, { N: '9007199254740992' }]]).ok).toBe(false)
+    // digits for a value a number does hold: the table has the number
+    expect(evalCheck({ tag: 'N', at: 1, equals: '1234567890123456' }, 1, [[1, { N: 1234567890123456 }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'S', at: 1, equals: BIG }, 1, [[1, { S: 'run' }]]).ok).toBe(false)
+  })
+  it('accepts quoted digits as a literal, and refuses other quoted values and a bare whole number past 2^53', () => {
+    const errs = (check: Record<string, unknown>): string[] => {
+      const res = validateTestSpec({ duration: 10, checks: [{ at: 1, tag: 'N', ...check }] })
+      return res.ok ? [] : res.errors
+    }
+    expect(errs({ equals: BIG })).toEqual([])
+    expect(errs({ min: BIG })).toEqual([])
+    expect(errs({ equals: '5' })[0]).toContain('only a 64-bit integer past 2^53 goes in quotes')
+    expect(errs({ min: 'run' })[0]).toContain('only a 64-bit integer past 2^53 goes in quotes')
+    // eslint-disable-next-line no-loss-of-precision -- the literal a spec must not hold
+    expect(errs({ equals: 117095789334888449 })[0]).toContain('in quotes')
+    expect(errs({ max: 1e19 })).toEqual([])
+  })
   it('does not order a STRING', () => {
     expect(evalCheck({ tag: 'S', at: 1, min: 0 }, 1, [[1, { S: 'run' }]]).ok).toBe(false)
   })

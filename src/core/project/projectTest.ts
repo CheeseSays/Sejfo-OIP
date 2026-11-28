@@ -14,6 +14,10 @@ export type TestValue = number | boolean
  *  `wideValue`), and a STRING variable is its text, so a sample can hold a string where a spec cannot state one. */
 export type SampleValue = TestValue | string
 
+/** A 64-bit integer past 2^53 as a check states it: its decimal digits in quotes ("117095789334888449"). JSON reads
+ *  the bare number as the nearest one a number holds, which is a different value. */
+export type WideLiteral = string
+
 /** A scheduled stimulus: set `tag` to `value` at simulated time `at` (persists until re-set). */
 export interface TestInput {
   at: number
@@ -265,11 +269,12 @@ export interface TestCheck {
   until?: number // window end for `always` / `eventually` (default: the run's end)
   within?: number // the older spelling of `until`, for `eventually` only
   // predicate (exactly one)
-  equals?: TestValue | TestOperand
-  notEquals?: TestValue | TestOperand
-  min?: number | TestOperand
-  max?: number | TestOperand
-  near?: number | TestOperand
+  // a literal may be a 64-bit integer past 2^53 as quoted digits ({@link WideLiteral})
+  equals?: TestValue | WideLiteral | TestOperand
+  notEquals?: TestValue | WideLiteral | TestOperand
+  min?: number | WideLiteral | TestOperand
+  max?: number | WideLiteral | TestOperand
+  near?: number | WideLiteral | TestOperand
   tolerance?: number // modifier for `near` (defaults to 0)
 }
 
@@ -364,6 +369,11 @@ export function describeProbe(p: TestProbe): string {
 /** Is a predicate's right-hand side another tag or a probe, rather than a literal? */
 export function isOperand(v: unknown): v is TestOperand {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/** What to add to a refused literal that came in quotes: the one thing quotes are for. */
+function quoted(v: unknown): string {
+  return typeof v === 'string' ? ' (only a 64-bit integer past 2^53 goes in quotes, as its digits: "117095789334888449")' : ''
 }
 
 function isValue(v: unknown): v is TestValue {
@@ -760,9 +770,13 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
     if (pk !== undefined) {
       const rhs = c[pk]
       if (isOperand(rhs)) operand = validateOperand(rhs, `${at}.${pk}`, errors)
-      else if (pk === 'equals' || pk === 'notEquals') {
-        if (!isValue(rhs)) errors.push(`${at}.${pk} must be a boolean, a finite number, or {"tag": ...} / {"probe": ...}`)
-      } else if (typeof rhs !== 'number' || !Number.isFinite(rhs)) errors.push(`${at}.${pk} must be a number, or {"tag": ...} / {"probe": ...}`)
+      else if (typeof rhs === 'string' && isWideDigits(rhs)) {
+        // a 64-bit integer past 2^53, as its digits
+      } else if (pk === 'equals' || pk === 'notEquals') {
+        if (!isValue(rhs)) errors.push(`${at}.${pk} must be a boolean, a finite number, or {"tag": ...} / {"probe": ...}${quoted(rhs)}`)
+        // read from JSON it is already the nearest number, so the digits the author wrote are gone
+        else if (typeof rhs === 'number' && Number.isInteger(rhs) && !Number.isSafeInteger(rhs)) errors.push(`${at}.${pk} is a whole number past 2^53, which a JSON number does not hold exactly: write a 64-bit integer as its digits in quotes ("117095789334888449"), and compare a REAL with near`)
+      } else if (typeof rhs !== 'number' || !Number.isFinite(rhs)) errors.push(`${at}.${pk} must be a number, or {"tag": ...} / {"probe": ...}${quoted(rhs)}`)
     }
     if (c?.tolerance !== undefined && (typeof c.tolerance !== 'number' || !(c.tolerance >= 0))) errors.push(`${at}.tolerance must be a number ≥ 0`)
     // A probe yields a count or a coordinate (a lamp: a BOOL), so a predicate of the other type can never hold.
@@ -793,7 +807,7 @@ interface Predicate {
   lo?: number
   hi?: number
   /** the literal right-hand side, when it is one */
-  literal?: TestValue
+  literal?: SampleValue
   /** the sample-table key of the right-hand side, when it is another tag or a probe */
   key?: string
   /** how the right-hand side reads in messages: `3`, `Lane1Out`, `passed(zone …)` */
@@ -823,9 +837,9 @@ function predicateOf(check: TestCheck, index: number): Predicate {
 function predicateHolds(p: Predicate, value: SampleValue, rhs: SampleValue): boolean {
   switch (p.op) {
     case 'equals':
-      return value === rhs
+      return sameValue(value, rhs)
     case 'notEquals':
-      return value !== rhs
+      return !sameValue(value, rhs)
     case 'min':
     case 'max': {
       const d = difference(value, rhs)
@@ -841,6 +855,12 @@ function predicateHolds(p: Predicate, value: SampleValue, rhs: SampleValue): boo
       return lo !== undefined && hi !== undefined && lo >= 0 && hi <= 0
     }
   }
+}
+
+/** Whether two values are the same. A 64-bit integer is a number up to 2^53 and its digits past it, and a check may
+ *  state either in digits, so one in digits is compared by value. */
+function sameValue(a: SampleValue, b: SampleValue): boolean {
+  return a === b || ((isWideDigits(a) || isWideDigits(b)) && difference(a, b) === 0)
 }
 
 /**

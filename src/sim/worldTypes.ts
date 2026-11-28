@@ -136,8 +136,7 @@ export interface PartGroup {
   /** a cargo part whose body went when its product became one body (AssemblyDecl.becomes): it is gone for the rest
    *  of the run, and a live edit does not build it again (updateScene) */
   spent?: boolean
-  /** the behaviors and rigs this part's build attached. A clustered deck's owner attaches every member's behavior,
-   *  so they are filed under the owner, which every member's edit rebuilds (deckClusterKey). */
+  /** the behaviors and rigs this part's build attached */
   behaviors?: BehaviorRecord[]
   rigs?: RigInstance[]
 }
@@ -385,9 +384,9 @@ export interface RigInstance {
 /**
  * Identity of a part's physics-relevant fields; a change means rebuild the
  * part's bodies. `resolvedKey` (simResolvedKey) folds in every neighbour-derived
- * input the bodies depend on - side-guard openings, spur end extents, the
- * butted-belt deck-merge cluster, and the stair→platform structure cut - so a
- * conveyor's guard colliders / merged deck / a platform's cut deck rebuild when a
+ * input the bodies depend on - side-guard openings, spur end extents, merged guard runs
+ * and the stair→platform structure cut - so a
+ * conveyor's guard colliders / a platform's cut deck rebuild when a
  * neighbour butts/leaves or a stair snaps, even though its own pose/params are unchanged.
  *
  * A custom part also folds in its package's registration rev (this registry

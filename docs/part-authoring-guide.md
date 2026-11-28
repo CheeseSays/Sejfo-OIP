@@ -393,7 +393,7 @@ definePart({
 Give every param a `desc` (see [Params](#params)); it is the Inspector's hover text.
 
 To be a conveyor to its neighbours (guard openings where another conveyor butts it, end-to-end and
-side-merge snapping, deck merging), declare it in the manifest:
+side-merge snapping), declare it in the manifest:
 
 ```jsonc
 "conveyor": { "surface": "roller", "speedParam": "speed" }

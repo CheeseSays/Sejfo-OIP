@@ -21,12 +21,11 @@ import type { GuardOpenings } from '../core/guards/guardOpenings'
 import type { GuardExtents } from '../core/guards/guardExtents'
 import type { StructureConnections } from '../core/structureConnections'
 import { structureCutGeo } from '../core/structureCuts'
-import type { DeckCluster } from '../core/deckClusters'
 import type { GuardRun } from '../core/guards/guardRuns'
 import { resolveScene, simResolvedKey } from '../core/scene/sceneResolve'
 import type { ResolvedContext } from '../core/scene/sceneResolve'
-import { beltDeckSubsLocal, conveyorDeckSubs, worldSub } from '../core/geometry/collisionShapes'
-import type { ConveyorEntry, ConveyorSubShape } from '../core/geometry/collisionShapes'
+import { beltDeckSubsLocal, conveyorDeckSubs } from '../core/geometry/collisionShapes'
+import type { ConveyorEntry } from '../core/geometry/collisionShapes'
 import type { BeltSegmentSpec } from '../core/types'
 import type { PartPackage } from '../core/parts/partPackage'
 import { isCargoPackage, rigJointsJson, subPosedLinkNames } from '../core/parts/partPackage'
@@ -53,7 +52,8 @@ import {
   toSimRate,
 } from '../core/types'
 import { BehaviorBus } from './behaviorBus'
-import { BUILDING_FRICTION, deckFriction, GROUND_FRICTION } from './bodyFactory'
+import { BUILDING_FRICTION, GROUND_FRICTION } from './bodyFactory'
+import { ConveyorSeams } from './conveyorSeams'
 import { BodyHolds } from './bodyHolds'
 import { buildingBoxes, groundHalfExtent } from './buildingColliders'
 import { CargoFlow } from './cargoFlow'
@@ -130,7 +130,7 @@ export class SimWorld implements SimCore<BoxFrame> {
    */
   private static readonly partBuilders = new Map<PartType, PartBuilder>([
     ['building', (w, p) => w.addBuilding(p as BuildingPart)],
-    ['part', (w, p, c) => w.addSdkPart(p as SdkPart, c.ctx?.cluster, c.ctx?.openings, c.ctx?.extents, c.ctx?.structConn, c.ctx?.guardRun)],
+    ['part', (w, p, c) => w.addSdkPart(p as SdkPart, c.ctx?.openings, c.ctx?.extents, c.ctx?.structConn, c.ctx?.guardRun)],
   ])
 
   private readonly J: JoltModule
@@ -139,6 +139,8 @@ export class SimWorld implements SimCore<BoxFrame> {
   private readonly bodyInterface: Jolt.BodyInterface
   /** every conveyor body's surface-velocity entries + the contact listener that reads them (conveyorFacets.ts) */
   private readonly facets: ConveyorFacets
+  /** which conveyor bodies meet at a seam, for the engine (conveyorSeams.ts) */
+  private readonly seams: ConveyorSeams
   /** the live cargo - bodies, unit loads, dressings - and the per-step caches over it (cargoRegistry.ts) */
   private readonly cargo: CargoRegistry
   /** who holds each cargo body, and the pilot's carry (bodyHolds.ts) */
@@ -297,6 +299,7 @@ export class SimWorld implements SimCore<BoxFrame> {
     this.kin = { pos: new J.RVec3(0, 0, 0), quat: new J.Quat(0, 0, 0, 1) }
     this.facets = new ConveyorFacets(J, this.system, surfaceVel, angularVel, { benchRaw, forceJsListener: opts.forceJsListener === true })
     this.bodies = new PartBodies(J, this.bodyInterface, this.axisY, this.facets)
+    this.seams = new ConveyorSeams(J, this.system)
     this.partGroups = this.bodies.groups
     // The run-time owners, wired to each other through the narrow parts they need. None makes a Jolt object as it
     // is constructed (the cargo snapshot and the pilot's capsule come on first use), so their order here is only
@@ -334,6 +337,7 @@ export class SimWorld implements SimCore<BoxFrame> {
       const resolved = resolveScene(scene.parts, 'sim')
       for (const part of scene.parts)
         this.buildPart(part, resolved.get(part.id))
+      this.seams.sync(scene.parts, this.partGroups)
     } catch (e) {
       this.dispose()
       throw e
@@ -1091,7 +1095,7 @@ export class SimWorld implements SimCore<BoxFrame> {
    * still renders as a fallback deck (createCustomVisual), it just won't simulate. Keyed hot-reload of
    * live scene instances is a later phase; this is anonymous like the other scene builders.
    */
-  private addSdkPart(part: SdkPart, cluster?: DeckCluster, openings?: GuardOpenings, extents?: GuardExtents, structConn?: StructureConnections, guardRun?: GuardRun): void {
+  private addSdkPart(part: SdkPart, openings?: GuardOpenings, extents?: GuardExtents, structConn?: StructureConnections, guardRun?: GuardRun): void {
     const pkg = getPackage(part.packageId)
     if (!pkg) {
       // The render resolves packages on the main thread, so the part still draws. Without this report a conveyor
@@ -1146,15 +1150,6 @@ export class SimWorld implements SimCore<BoxFrame> {
     }
     if (pkg.geometry.kind === 'drawn' && pkg.geometry.conveys) {
       const bed = bedOf(part)
-      if (bed?.kind === 'path' && cluster && cluster.members.length > 1) {
-        // Clustered belt (butted end-to-end with another conveyor): the merged deck + this member's conveying
-        // behavior are built by the cluster owner (addConveyorDeck: order-independent, attaches every custom
-        // member). It rides one compound so Jolt's edge removal spans the seam (no cargo snag). Guards stay per-part
-        // (they don't merge), so build this member's here (with any neighbour openings).
-        this.addConveyorDeck(part, cluster)
-        this.addCustomBeltGuards(part, openings, extents, guardRun)
-        return
-      }
       if (bed?.kind === 'arc') {
         // a curve: build the arc chord + stub deck (curvedDeckSubs, via conveyorDeckSubs) and attach its behavior,
         // so it both collides and carries cargo around the sweep (setArcSurfaceVelocity each tick). The flat-deck
@@ -1186,7 +1181,7 @@ export class SimWorld implements SimCore<BoxFrame> {
         const rec = this.bus.last()
         if (rec) rec.partId = part.id
       } else this.reportAttachFailure(part)
-      // a belt gets its path-aware side guards here (one place for both the lone + clustered path). Anything else
+      // a belt gets its path-aware side guards here. Anything else
       // gets the general AABB-box channel for its collision:'box' guards: the same coarse static colliders a
       // non-conveying function part gets, so cargo can't leave its bed.
       if (bed?.kind === 'path') this.addCustomBeltGuards(part, openings, extents, guardRun)
@@ -1242,22 +1237,7 @@ export class SimWorld implements SimCore<BoxFrame> {
     if (msg) reportPartDiagnostic({ source: 'compile', partId: part.id, packageId: part.packageId, message: msg })
   }
 
-  /** Attach a clustered SDK belt's behavior to the merged-deck entries it owns inside `body`, so a belt that
-   *  butts another conveyor still conveys + PLC-gates, driving its own facets within the shared compound. */
-  private attachClusterBeltBehavior(part: SdkPart, entries: ConveyorEntry[], body: Jolt.Body): void {
-    const pkg = getPackage(part.packageId)
-    if (!pkg) return
-    const handle = behavior.create(pkg.behavior, JSON.stringify(part.params))
-    if (handle <= 0) {
-      this.reportAttachFailure(part)
-      return
-    }
-    const fwd: [number, number, number] = [Math.cos(part.rotationY), 0, -Math.sin(part.rotationY)]
-    this.bus.add(behaviorRecord(handle, part.position, fwd, null, { conveyorEntries: entries, body, partId: part.id }))
-  }
-
-  /** Static side-guard walls for a belt-like custom part, resolved from its package params - used on the
-   *  clustered build path, where spawnScriptedBeltConveyor (which normally builds them) is bypassed. */
+  /** Static side-guard walls for a belt-like custom part, resolved from its package params. */
   private addCustomBeltGuards(part: SdkPart, neighbor?: GuardOpenings, extents?: GuardExtents, guardRun?: GuardRun): void {
     const pkg = getPackage(part.packageId)
     if (!pkg) return
@@ -1518,6 +1498,7 @@ export class SimWorld implements SimCore<BoxFrame> {
     // a static body that moved out from under a sleeping box won't wake it on its
     // own; keep cargo responsive so it follows the geometry being edited
     if (structural) {
+      this.seams.sync(scene.parts, this.partGroups)
       for (const box of this.boxes) this.bodyInterface.ActivateBody(box.body.GetID())
     }
   }
@@ -1752,55 +1733,13 @@ export class SimWorld implements SimCore<BoxFrame> {
     this.sensors.clear()
     this.loadCells.clear()
     this.loadCells.dispose()
+    this.seams.dispose()
     J.destroy(this.joltInterface)
     this.facets.dispose()
     this.cargo.dispose()
     J.destroy(this.axisY)
     J.destroy(this.kin.pos)
     J.destroy(this.kin.quat)
-  }
-
-  /**
-   * Build a conveyor's running-surface body. Belts/rollers/curves butted
-   * end-to-end (a `cluster` of >1 member) merge their decks into one compound,
-   * built once by the cluster owner with every member's facets lifted to world
-   * space (worldSub) - so Jolt's enhanced internal edge removal spans the seams
-   * between the otherwise-separate bodies and cargo can't pop/snag crossing them.
-   * A lone conveyor (or a non-owner member) builds just its own deck at its pose.
-   */
-  private addConveyorDeck(part: PartInstance, cluster?: DeckCluster): void {
-    if (cluster && cluster.members.length > 1) {
-      if (part.id !== cluster.ownerId) return
-      const subs: ConveyorSubShape[] = []
-      // a behavior-driven (SDK) belt member carries zero-velocity `tan` facets the host drives each tick; keep
-      // each such member's entries so the owner can attach its script to drive them inside the merged body.
-      const customMembers: { part: SdkPart; entries: ConveyorEntry[] }[] = []
-      // members that grip differently stamp their own friction on their facets; one body has one friction
-      const frictions = cluster.members.map(conveyorSurfaceFriction)
-      const mixed = frictions.some((f) => f !== frictions[0])
-      cluster.members.forEach((m, i) => {
-        const memberSubs = conveyorDeckSubs(m).map((s) => worldSub(s, m))
-        if (mixed) for (const s of memberSubs) if (s.entry) s.entry.friction = frictions[i]
-        for (const s of memberSubs) subs.push(s)
-        if (m.type === 'part') {
-          const entries: ConveyorEntry[] = []
-          const seen = new Set<ConveyorEntry>()
-          for (const s of memberSubs) if (s.entry && !seen.has(s.entry)) { seen.add(s.entry); entries.push(s.entry) }
-          if (entries.length > 0) customMembers.push({ part: m as SdkPart, entries })
-        }
-      })
-      if (subs.length === 0) return
-      const body = this.bodies.addCompoundConveyor(subs, 0, 0, 0, 0, deckFriction(cluster.members))
-      // the owner attaches every custom member's behavior (a non-owner member skips this branch entirely), so
-      // each SDK belt in the cluster still conveys/PLC-gates - driving its own facets inside the shared compound.
-      for (const cm of customMembers) this.attachClusterBeltBehavior(cm.part, cm.entries, body)
-      return
-    }
-    const subs = conveyorDeckSubs(part)
-    if (subs.length > 0) {
-      const [px, py, pz] = part.position
-      this.bodies.addCompoundConveyor(subs, px, py, pz, part.rotationY, deckFriction([part]))
-    }
   }
 
   /** four static perimeter walls + the interior column grid; visibility booleans are viewing aids only */

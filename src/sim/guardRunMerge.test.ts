@@ -419,7 +419,7 @@ describe('guardRuns merge conditions', () => {
     const up = roller('up', -1.5, 0, 3, -30)
     const down = roller('down', 1.5, 0, 3, -30)
     const runs = computeGuardRuns([up, down])
-    // owner = lowest part id ('down' < 'up'), deterministic and order-independent like DeckCluster.ownerId
+    // owner = lowest part id ('down' < 'up'), deterministic and order-independent
     const owner = runs.get('down')
     const member = runs.get('up')
     // walls are keyed by the builder's own enumeration - `rig:<linkName>` for a rig guard link

@@ -20,18 +20,16 @@ import type { GuardExtents } from './guardExtents'
 import { memoizeByParticipants } from '../memoParts'
 
 /**
- * Guard-run merging: the side-guard counterpart of the butted-belt deck merge (deckClusters.ts).
+ * Guard-run merging: side guards that butt end to end are built as one collider.
  *
  * A side guard is built as one collider per part per side. Two conveyors butted end-to-end therefore present
  * cargo with two separate guard bodies meeting at the seam, and Jolt's enhanced internal edge removal does not
- * span separate bodies (the same limitation deckClusters.ts works around; see the GHOST_* notes in
- * sim/world.ts). Cargo squared against the wall by roller skew rides the upstream guard, then hits the
+ * span separate bodies (see the GHOST_* notes in sim/conveyorContacts.ts). Cargo squared against the wall by roller skew rides the upstream guard, then hits the
  * downstream guard's leading edge and is kicked ~35 mm off the wall. It recovers only if something keeps pressing
  * the cargo back, so a skewed -> skewed seam hides it and a skewed -> straight seam leaves it permanent.
  *
  * So there is no seam: collinear, coplanar, equal-cross-section guard spans that touch end-to-end are emitted
- * as one longer box by a single owner part (lowest id, deterministic, the cluster-owner pattern deckClusters.ts
- * uses), and suppressed on every other member.
+ * as one longer box by a single owner part (lowest id, deterministic), and suppressed on every other member.
  *
  * Why span overrides rather than world geometry: this resolver returns spans in each part's own local
  * centreline X, the frame `openings` and `extents` already use. The builder computes the box pose, orientation,
@@ -389,7 +387,7 @@ function computeGuardRunsUncached(parts: readonly PartInstance[]): Map<string, G
 /**
  * Change signature: the spans a part will emit for each side. Folded into simResolvedKey so that a member
  * joining/leaving a run, or any member moving, rebuilds the owner (which holds the merged body) as well as
- * the member itself, exactly as deckClusterKey does for the merged deck.
+ * the member itself.
  */
 export function guardRunsKey(run: GuardRun | undefined): string {
   if (!run) return ''

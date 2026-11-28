@@ -5,25 +5,14 @@ import type Jolt from 'jolt-physics'
 import { runningSurfaceFlow, runningSurfaceNormal } from '../core/geometry/collisionShapes'
 import type { ConveyorEntry, ConveyorSubShape } from '../core/geometry/collisionShapes'
 import type { CargoPiece } from '../core/cargoBody'
-import { conveyorSurfaceFriction } from '../core/conveyor/conveyorFriction'
 import type { Quat, Vec3 } from '../core/rig/rigPose'
-import type { PartInstance } from '../core/types'
-import { BOX_RESTITUTION, CONVEYOR_FRICTION, PALLET_SIZE } from '../core/types'
+import { BOX_RESTITUTION, PALLET_SIZE } from '../core/types'
 import { palletCollider } from '../core/pallet'
 import { toteCollider } from '../core/tote'
 import { axesAgree } from './conveyorContacts'
 import type { FacetAxes } from './conveyorContacts'
 import { LAYER_MOVING, LAYER_NON_MOVING } from './layers'
 import type { JoltModule } from './worldTypes'
-
-/** A merged deck's body friction: its members' when they agree, else the lowest. A member's own grip reaches its
- *  facets through their entries' `friction` (see SimWorld.addConveyorDeck), so the body's value only serves
- *  contacts no facet conveys (a flank), and a listener build that predates per-facet friction. */
-export function deckFriction(parts: readonly PartInstance[]): number {
-  let lo = Infinity
-  for (const p of parts) lo = Math.min(lo, conveyorSurfaceFriction(p))
-  return lo === Infinity ? CONVEYOR_FRICTION : lo
-}
 
 export const GROUND_FRICTION = 0.6
 export const BUILDING_FRICTION = 0.5

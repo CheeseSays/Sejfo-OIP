@@ -192,7 +192,7 @@ describe('conveyor friction fidelity', () => {
       for (const f of [0.25, 1]) near(catchUpOnBelt(0.59, o, f), 0.59 * Math.sqrt(f / BOX_FRICTION) * G, 0.01, `cargo friction ${f}`)
     })
 
-    it(`each member of a merged deck grips at its own mu (${listener})`, () => {
+    it(`each of two butted belts grips at its own mu (${listener})`, () => {
       registerPackage(beltPkg(0, 2))
       const a = belt('a', [0, 2, 0], 0.2)
       const head = conveyorEndsOf(a).find((e) => e.outX > 0)!
@@ -201,7 +201,7 @@ describe('conveyor friction fidelity', () => {
       const w = new SimWorld(Jolt, { version: SCENE_VERSION, parts: [a, b] }, { forceJsListener: js })
       try {
         const groups = (w as unknown as { partGroups: Map<string, { bodies: unknown[] }> }).partGroups
-        expect(groups.get('b')?.bodies.length ?? 0, "b's deck is inside a's body").toBe(0)
+        expect(groups.get('b')?.bodies.length ?? 0, 'b has a deck body of its own').toBeGreaterThan(0)
         w.spawnBoxAt(0.5, 2.2, 0, 0.2, 0.15, 0.2, 0)
         w.spawnBoxAt(b.position[0] + 0.5, 2.2, 0, 0.2, 0.15, 0.2, 0)
         track(w, SETTLE)

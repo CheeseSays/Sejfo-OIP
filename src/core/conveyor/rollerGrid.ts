@@ -32,7 +32,7 @@ export interface RollerGrid {
 const DEFAULT_GRID: RollerGrid = { anchor: null, nudgeLo: true, nudgeHi: true }
 
 /** Stable string for a resolved roller grid, to detect neighbour-driven changes (positions drift
- *  continuously during a drag). The render-side twin of openingsKey/extentsKey/deckClusterKey. */
+ *  continuously during a drag). The render-side twin of openingsKey/extentsKey. */
 export function gridSignature(grid: RollerGrid | undefined): string {
   if (!grid) return ''
   const a = grid.anchor

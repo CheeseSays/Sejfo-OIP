@@ -416,6 +416,13 @@ export type BeltCollider = BeltBoxDescriptor | BeltHullDescriptor
 /**
  * Collision layout: one box per straight run (end runs extended by the pulley
  * radius for the wrap-around), and BEND_SUBDIVISIONS convex prisms per bend.
+ *
+ * Each prism's top runs between two points on the bend's arc, so neighbouring prisms share their top corners, and
+ * the first and last share theirs with the run boxes they meet. The engine removes the contact a carton's edge makes
+ * with an edge inside one body only where the two faces share that edge's corners (enhanced internal edge removal).
+ * With each prism moved out by its own sagitta to touch the arc at its middle, no corners were shared, and a carton
+ * lost 15 to 43% of its speed for a step over a 10 degree crest. The chords sit inside the arc by at most the
+ * sagitta, 0.1 mm for a 10 degree bend at a 0.5 m radius.
  */
 export function beltColliders(path: BeltPath, minLength: number): BeltCollider[] {
   const out: BeltCollider[] = []
@@ -452,8 +459,6 @@ export function beltColliders(path: BeltPath, minLength: number): BeltCollider[]
     const sign = Math.sign(jt.turning)
     const dx0 = jt.tpx - jt.cx
     const dy0 = jt.tpy - jt.cy
-    const subAngle = jt.turning / BELT_BEND_SUBDIVISIONS
-    const sagitta = jt.radius * (1 - Math.cos(subAngle * 0.5))
     // a convex bend (nose-over, sign < 0) has its centre below the surface. The underside offset stops at the centre:
     // when a short segment tightened the bend below the belt height, offsetting the full height would cross past it
     const depth = sign < 0 ? Math.min(height, jt.radius) : height
@@ -470,14 +475,11 @@ export function beltColliders(path: BeltPath, minLength: number): BeltCollider[]
       const angBack = (k / BELT_BEND_SUBDIVISIONS) * jt.turning
       const angFront = ((k + 1) / BELT_BEND_SUBDIVISIONS) * jt.turning
       const angMid = (angBack + angFront) * 0.5
-      const mid = arcPoint(angMid)
-      const sagX = sign * mid.nX * sagitta
-      const sagY = sign * mid.nY * sagitta
       const points: { x: number; y: number }[] = []
       for (const ang of [angBack, angFront]) {
         const p = arcPoint(ang)
-        points.push({ x: p.x - sagX, y: p.y - sagY })
-        points.push({ x: p.x - p.nX * depth - sagX, y: p.y - p.nY * depth - sagY })
+        points.push({ x: p.x, y: p.y })
+        points.push({ x: p.x - p.nX * depth, y: p.y - p.nY * depth })
       }
       const tanX = Math.cos(jt.angleIn + angMid)
       const tanY = Math.sin(jt.angleIn + angMid)

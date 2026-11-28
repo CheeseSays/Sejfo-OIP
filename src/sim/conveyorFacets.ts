@@ -5,7 +5,7 @@
 // live in conveyorContacts.ts.
 import type Jolt from 'jolt-physics'
 import type { ConveyorEntry } from '../core/geometry/collisionShapes'
-import { allocFacets, CONVEYOR_TAG, createConveyorContactListener, FACET_CAPACITY, FACET_STRIDE, FLANK_PROTECT_COS, freeFacets, FRICTION_COUPLING, GHOST_MIN_SEPARATION, GHOST_RAM_DEPTH, GHOST_RAM_UP_DOT, GHOST_SPEC_UP_DOT, SURFACE_GATE_COS, syncFacet, syncFacetBlock, writeFacetAxes } from './conveyorContacts'
+import { allocFacets, CONVEYOR_TAG, createConveyorContactListener, FACET_CAPACITY, FACET_STRIDE, FLANK_PROTECT_COS, freeFacets, pressureCenterOn, FRICTION_COUPLING, GHOST_MIN_SEPARATION, GHOST_RAM_DEPTH, GHOST_RAM_UP_DOT, GHOST_SPEC_UP_DOT, SEAM_EDGE_DEPTH, SEAM_EDGE_FLAT_COS, seamEdgeNormalCos, SURFACE_GATE_COS, syncFacet, syncFacetBlock, writeFacetAxes } from './conveyorContacts'
 import type { FacetAxes } from './conveyorContacts'
 import type { JoltModule } from './worldTypes'
 
@@ -64,9 +64,13 @@ export class ConveyorFacets {
       : null
     if (this.nativeConveyor) {
       this.nativeConveyor.SetFrictionCoupling(FRICTION_COUPLING)
+      // an older fork lacks this; a box sliding on two decks at once is then turned (FRICTION_AT_PRESSURE_CENTER)
+      ;(this.nativeConveyor as { SetFrictionAtPressureCenter?: (on: boolean) => void }).SetFrictionAtPressureCenter?.(pressureCenterOn())
       // older forks lack these setters; they then convey every contact and gate every flank
       this.nativeConveyor.SetSurfaceGateCos?.(SURFACE_GATE_COS)
       this.nativeConveyor.SetFlankProtectCos?.(FLANK_PROTECT_COS)
+      // an older fork lacks this; a turned box then hops a few millimetres at every seam (SEAM_EDGE_NORMAL_COS)
+      ;(this.nativeConveyor as { SetSeamEdgeGate?: (normalCos: number, flatCos: number, depth: number) => void }).SetSeamEdgeGate?.(seamEdgeNormalCos(), SEAM_EDGE_FLAT_COS, SEAM_EDGE_DEPTH)
       // an older fork lacks this too; its cargo then sleeps on a slow deck (see keepConveyedAwake)
       this.nativeConveyor.SetKeepConveyedAwake?.(system)
       const heap = (J as unknown as { HEAPF64: Float64Array }).HEAPF64

@@ -907,7 +907,7 @@ export type CargoMarkValue = number | boolean | string;
 /**
  * What kind of conveyor a part is, declared (package format 4; format 3 inferred it from drag handles). Only a
  * declared conveyor is one to its neighbours: guard openings where another conveyor butts it, end-to-end and
- * side-merge snapping, deck merging, and the host's matching of guards and roller grids where two conveyors meet.
+ * side-merge snapping, and the host's matching of guards and roller grids where two conveyors meet.
  *
  * - `bed`: the shape of the conveying bed, which decides how neighbours meet it. Each kind names the declaration
  *   that gives its geometry, and a missing one is a validation error:

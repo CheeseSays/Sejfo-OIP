@@ -238,6 +238,9 @@ const M = defineMessages('inspector.rigNode', {
   usdDetailReduced: 'reduced',
   usdTextureSize: 'Texture size',
   usdTextureSizeTip: 'The longest side of each imported texture. Larger is sharper up close and heavier to download and draw.',
+  usdMergeByMaterial: 'Merge by material',
+  usdMergeByMaterialTip:
+    "One mesh per material instead of one per part. A machine of hundreds of parts then draws as a handful of meshes.\n\nTurn it off to keep the model's own tree of parts as named nodes, for example to split moving parts into nodes of their own and give them joints.",
   convertingUsd: 'Converting {file} from USD: {pct}%, {time} so far.',
   usdImportSummary: {
     one: 'Imported {file}: {parts} parts, {count} mesh, {k}k triangles, {size} m.',
@@ -1320,6 +1323,13 @@ export function RigNodePanel({
                     </select>
                   </span>
                 </label>
+                <BoolRow
+                  label={t(M.usdMergeByMaterial)}
+                  checked={usdOptions.mergeByMaterial}
+                  disabled={false}
+                  tooltip={t(M.usdMergeByMaterialTip)}
+                  onChange={(v) => setUsdOptions({ ...usdOptions, mergeByMaterial: v })}
+                />
                 <div className="rig-script-actions">
                   <button type="button" className="array-add" data-testid="usd-convert" onClick={() => void convertUsdFile()}>
                     {t(M.convertAndImport)}

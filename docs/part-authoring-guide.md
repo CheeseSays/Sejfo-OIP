@@ -937,14 +937,20 @@ model file is checked first, and one that pulls in files that are not there asks
 folder…**) instead of converting. The folder's model file is the USD file nearest its top (a choice is offered when
 there are several). The reader composes the model as USD does (references, payloads,
 variants as selected, overrides, instancing), takes its units and up axis from the file, and the import writes
-one mesh per material, on the node's origin like STEP. The choices:
+the model on the node's origin like STEP. The choices:
 
 - **Detail**: reduced simplifies each mesh to about a quarter of its triangles. Models made for rendering are
   often far heavier than a simulation needs: a 2 m roller conveyor came in at 290k triangles (72k reduced), a
   cardboard box at 15k. Cargo spawned by the hundred needs reduced.
 - **Texture size**: the longest side of each texture, 512 to 2048 px (1024 by default).
+- **Merge by material** (on by default): one mesh per material, so a model of hundreds of parts draws in a
+  handful of calls. Turn it off to keep the model's prim tree instead: a node per prim on the way to each mesh,
+  named by the prim (a repeated name is numbered: `Geom`, `Geom_2`). A moving part is then a node like any other,
+  so **Split into pieces** gives it a node of its own and **Add joint** moves it (see "Carving in the editor"
+  below). Copies of one mesh the reader draws instanced keep the first copy's prim, the others filed beside it as
+  `<name>#2`, `<name>#3`.
 
-What it leaves out: physics values (mass, friction, colliders: give the part its own), animation, lights, and
+What it leaves out: physics values (mass, friction, colliders and joints: give the part its own), animation, lights, and
 geometry other than meshes and the basic shapes (curves, points). A model's own licence travels with it and the
 import does not record it: one that asks for credit (CC BY) still does. The reader runs only in the app (the
 browser or the desktop app), not in `import-model`; an agent uses `import_model`, which reads a `.usd` model file

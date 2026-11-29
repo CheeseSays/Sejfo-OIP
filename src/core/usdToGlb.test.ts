@@ -29,7 +29,8 @@ const webp = { bytes: new Uint8Array([0x52, 0x49, 0x46, 0x46]), mimeType: 'image
 interface Gltf {
   extensionsUsed?: string[]
   extensionsRequired?: string[]
-  nodes: { name: string; mesh: number }[]
+  scenes: { nodes: number[] }[]
+  nodes: { name: string; mesh?: number; children?: number[]; translation?: number[] }[]
   meshes: { primitives: { attributes: Record<string, number>; indices: number; material: number }[] }[]
   materials: Record<string, unknown>[]
   textures?: Record<string, unknown>[]
@@ -170,5 +171,66 @@ describe('usdToGlb', () => {
     const empty: UsdPiece = { material: 0, pos: new Float32Array(3), nrm: null, uv: null, idx: new Uint32Array(0) }
     const { stats } = usdToGlb([empty, quad(0, [0, 0], [1, 1])], [mat('a')], [])
     expect(stats).toMatchObject({ meshes: 1, triangles: 2 })
+  })
+})
+
+describe('usdToGlb with mergeByMaterial off', () => {
+  // a machine as USD draws it: a base, and an arm with a gripper on it, each an Xform over a mesh prim called Geom
+  const at = (path: string, piece: UsdPiece): UsdPiece => ({ ...piece, path })
+  const machine = (): UsdPiece[] => [
+    at('/Machine/Base/Geom', quad(0, [0, 0], [4, 1])),
+    at('/Machine/Arm/Geom', quad(0, [1, 1], [3, 2])),
+    at('/Machine/Arm/Geom', quad(1, [1, 2], [3, 2.2])), // the same mesh prim, a second material (a GeomSubset)
+    at('/Machine/Arm/Gripper/Geom', quad(1, [2, 2.2], [2.5, 3])),
+  ]
+
+  it('keeps the prim tree: a node per prim on the way to each mesh, named by the prim', () => {
+    const { glb, stats } = usdToGlb(machine(), [mat('steel'), mat('rubber')], [], { mergeByMaterial: false })
+    const { gltf } = parse(glb)
+    const name = (i: number): string => gltf.nodes[i]!.name
+    expect(gltf.scenes[0]!.nodes.map(name)).toEqual(['Machine'])
+    const machineNode = gltf.nodes[gltf.scenes[0]!.nodes[0]!]!
+    expect(machineNode.children!.map(name)).toEqual(['Base', 'Arm'])
+    const arm = gltf.nodes.find((n) => n.name === 'Arm')!
+    expect(arm.children!.map(name)).toEqual(['Geom_2', 'Gripper'])
+    // a repeated prim name is numbered, since a mesh link carves by node name
+    expect(gltf.nodes.map((n) => n.name).filter((n) => n.startsWith('Geom'))).toEqual(['Geom', 'Geom_2', 'Geom_3'])
+    // one mesh per mesh prim, a primitive per material in it; the prims above them hold no mesh
+    expect(stats.meshes).toBe(3)
+    const armGeom = gltf.nodes.find((n) => n.name === 'Geom_2')!
+    expect(gltf.meshes[armGeom.mesh!]!.primitives.length).toBe(2)
+    expect(arm.mesh).toBeUndefined()
+    expect(stats.triangles).toBe(8)
+  })
+
+  it('writes each material once, under its own name, however many prims use it', () => {
+    const { glb } = usdToGlb(machine(), [mat('steel'), mat('rubber')], [], { mergeByMaterial: false })
+    const { gltf } = parse(glb)
+    expect(gltf.materials.map((m) => m.name)).toEqual(['steel', 'rubber'])
+  })
+
+  it('gives the nodes no transform: the pieces stay in the model frame, so a carved node stays where it was drawn', () => {
+    const { glb } = usdToGlb(machine(), [mat('steel'), mat('rubber')], [], { mergeByMaterial: false })
+    const { gltf } = parse(glb)
+    expect(gltf.nodes.every((n) => n.translation === undefined)).toBe(true)
+    // ...and the model is centred and stood on the origin as a merged one is
+    const lo = [Infinity, Infinity]
+    const hi = [-Infinity, -Infinity]
+    for (const m of gltf.meshes)
+      for (const p of m.primitives) {
+        const a = gltf.accessors[p.attributes.POSITION!]!
+        lo[0] = Math.min(lo[0]!, a.min![0]!)
+        hi[0] = Math.max(hi[0]!, a.max![0]!)
+        lo[1] = Math.min(lo[1]!, a.min![1]!)
+      }
+    expect(lo[0]! + hi[0]!).toBeCloseTo(0, 6)
+    expect(lo[1]).toBeCloseTo(0, 6)
+  })
+
+  it('files a piece with no prim path under one node', () => {
+    const { glb } = usdToGlb([quad(0, [0, 0], [1, 1])], [mat('steel')], [], { mergeByMaterial: false })
+    const { gltf } = parse(glb)
+    expect(gltf.nodes.map((n) => n.name)).toEqual(['model'])
+    expect(gltf.nodes[0]!.mesh).toBe(0)
   })
 })

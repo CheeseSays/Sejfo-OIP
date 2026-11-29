@@ -21,6 +21,7 @@ import {
   AgentToolError,
   assertEditable,
   knownPackages,
+  optBool,
   optNum,
   optObj,
   optStr,
@@ -654,6 +655,7 @@ export const importModel: AgentTool = {
       minPartMm: { type: 'number', description: 'STEP only: skip solids smaller than this (default 10)' },
       detail: { type: 'string', enum: ['full', 'reduced'], description: 'USD only: reduced simplifies each mesh to about a quarter of its triangles (default full)' },
       maxTextureSize: { type: 'number', enum: [512, 1024, 2048], description: 'USD only: the longest side of an imported texture in pixels (default 1024)' },
+      mergeByMaterial: { type: 'boolean', description: "USD only: one mesh per material (default true). False keeps the model's prim tree as named nodes, so moving parts can be split into links of their own (a mesh link's keepNode) and given joints" },
     },
     required: ['id', 'link', 'path'],
     additionalProperties: false,
@@ -686,7 +688,8 @@ export const importModel: AgentTool = {
       const files = new Map<string, Blob>((file.files ?? [{ path: file.name, bytes: file.bytes }]).map((f) => [f.path, new Blob([f.bytes as Uint8Array<ArrayBuffer>])]))
       const detail = optStr(args, 'detail') === 'reduced' ? 'reduced' : DEFAULT_USD_OPTIONS.detail
       const maxTextureSize = optNum(args, 'maxTextureSize') ?? DEFAULT_USD_OPTIONS.maxTextureSize
-      const r = await importUsd(files, file.root ?? file.name, { detail, maxTextureSize })
+      const mergeByMaterial = optBool(args, 'mergeByMaterial') ?? DEFAULT_USD_OPTIONS.mergeByMaterial
+      const r = await importUsd(files, file.root ?? file.name, { detail, maxTextureSize, mergeByMaterial })
       if (r.stats.meshes === 0) throw new AgentToolError(`nothing to import: ${file.name} has no meshes this importer can read`)
       glb = r.glb
       usd = {

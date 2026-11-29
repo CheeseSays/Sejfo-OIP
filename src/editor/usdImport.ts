@@ -25,9 +25,11 @@ export interface UsdImportOptions {
   detail: UsdDetail
   /** the longest side of an imported texture, in pixels */
   maxTextureSize: number
+  /** one mesh per material, or (false) a node per prim, so moving parts can be split out and jointed */
+  mergeByMaterial: boolean
 }
 
-export const DEFAULT_USD_OPTIONS: UsdImportOptions = { detail: 'full', maxTextureSize: 1024 }
+export const DEFAULT_USD_OPTIONS: UsdImportOptions = { detail: 'full', maxTextureSize: 1024, mergeByMaterial: true }
 export const USD_TEXTURE_SIZES = [512, 1024, 2048] as const
 
 export const isUsdFile = (name: string): boolean => /\.(usd|usda|usdc|usdz)$/i.test(name)
@@ -163,6 +165,8 @@ export async function importUsd(
       }
       const instanced = (mesh as THREE.InstancedMesh).isInstancedMesh ? (mesh as THREE.InstancedMesh) : null
       const copies = instanced ? instanced.count : 1
+      // the reader names a mesh by its prim path. It draws many copies of one mesh as one instanced mesh named by the
+      // first copy's prim, so the others are filed beside it, numbered.
       for (let k = 0; k < copies; k++) {
         const world = mesh.matrixWorld.clone()
         if (instanced) world.multiply(instanceMatrix.fromArray(instanced.instanceMatrix.array, k * 16))
@@ -173,12 +177,13 @@ export async function importUsd(
           const piece = pieceOf(geometry, group, world, await materialFor(material), uvChannelOf(material))
           if (!piece) continue
           sourceTriangles += piece.idx.length / 3
-          pieces.push(simplifier ? simplify(piece, simplifier) : piece)
+          const path = copies > 1 && k > 0 ? `${mesh.name}#${k + 1}` : mesh.name
+          pieces.push({ ...(simplifier ? simplify(piece, simplifier) : piece), path })
         }
       }
     }
     onProgress?.(0.95)
-    const { glb, stats } = usdToGlb(pieces, materials, textures.images)
+    const { glb, stats } = usdToGlb(pieces, materials, textures.images, { mergeByMaterial: options.mergeByMaterial })
     onProgress?.(1)
     const warnings = loaded.info.warnings.map((w) => ({ code: w.code, message: w.message }))
     return { glb, stats: { ...stats, parts, sourceTriangles, layers: loaded.info.stats.layers, warnings } }

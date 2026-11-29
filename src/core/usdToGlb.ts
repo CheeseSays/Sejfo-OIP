@@ -6,8 +6,10 @@
 // typed arrays and both surfaces need the same answer. GLB stays the one format the rest of the app reads: nothing
 // downstream of this function knows the model was ever USD.
 //
-// Pieces that share a material are merged into one mesh. A model built from many parts with few materials (a roller
-// conveyor: 29 parts, 8 materials) then draws in a handful of calls instead of one per part.
+// By default pieces that share a material are merged into one mesh. A model built from many parts with few materials (a
+// roller conveyor: 29 parts, 8 materials) then draws in a handful of calls instead of one per part. With
+// `mergeByMaterial` off the model keeps its USD prim tree instead: a node per prim on the way to each mesh, named by
+// the prim, so the parts of a machine can be split out and given joints the way a STEP import's solids can.
 
 import { ARRAY_BUFFER, bytesOf, ELEMENT_ARRAY_BUFFER, FLOAT, GlbBin, packGlb, UNSIGNED_INT, UNSIGNED_SHORT } from './glbPack'
 
@@ -19,6 +21,13 @@ export interface UsdPiece {
   nrm: Float32Array | null
   uv: Float32Array | null
   idx: Uint32Array
+  /** the USD prim path of the mesh it came from (`/Machine/Arm/Geom`); used only with `mergeByMaterial` off */
+  path?: string
+}
+
+export interface UsdToGlbOptions {
+  /** one mesh per material (the default), or one node per prim, keeping the model's prim tree */
+  mergeByMaterial?: boolean
 }
 
 /** An encoded image: PNG, JPEG or WebP bytes. */
@@ -63,7 +72,7 @@ export interface UsdMaterial {
 const WRAP_GL: Record<UsdWrap, number> = { repeat: 10497, clamp: 33071, mirror: 33648 }
 
 export interface UsdToGlbStats {
-  /** meshes written: one per material used */
+  /** meshes written: one per material used, or one per mesh prim with `mergeByMaterial` off */
   meshes: number
   triangles: number
   /** the model's size in metres (x, y, z) */
@@ -72,10 +81,16 @@ export interface UsdToGlbStats {
 }
 
 /**
- * Write `pieces` as a GLB: merged by material, centred on the origin in X and Z with the base on Y = 0 (so it sits
- * on the node's origin the way a catalog part does), with only the materials and images the pieces use.
+ * Write `pieces` as a GLB: merged by material (or as the prim tree, `mergeByMaterial: false`), centred on the origin
+ * in X and Z with the base on Y = 0 (so it sits on the node's origin the way a catalog part does), with only the
+ * materials and images the pieces use.
  */
-export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMaterial[], images: readonly UsdImage[]): { glb: Uint8Array; stats: UsdToGlbStats } {
+export function usdToGlb(
+  pieces: readonly UsdPiece[],
+  materials: readonly UsdMaterial[],
+  images: readonly UsdImage[],
+  options: UsdToGlbOptions = {},
+): { glb: Uint8Array; stats: UsdToGlbStats } {
   const kept = pieces.filter((p) => p.idx.length >= 3 && p.pos.length >= 9)
   const lo = [Infinity, Infinity, Infinity]
   const hi = [-Infinity, -Infinity, -Infinity]
@@ -86,13 +101,6 @@ export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMat
         hi[k] = Math.max(hi[k]!, p.pos[i + k]!)
       }
   const shift = kept.length ? [-(lo[0]! + hi[0]!) / 2, -lo[1]!, -(lo[2]! + hi[2]!) / 2] : [0, 0, 0]
-
-  const byMaterial = new Map<number, UsdPiece[]>()
-  for (const p of kept) {
-    const list = byMaterial.get(p.material)
-    if (list) list.push(p)
-    else byMaterial.set(p.material, [p])
-  }
 
   const bin = new GlbBin()
   const accessors: object[] = []
@@ -154,8 +162,8 @@ export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMat
   }
 
   let triangles = 0
-  const usedNames = new Set<string>()
-  for (const [matIndex, list] of byMaterial) {
+  /** one primitive of `list`'s pieces merged, all in material `material` (a glTF material index) */
+  const primitiveOf = (list: readonly UsdPiece[], material: number): object => {
     let verts = 0
     let indices = 0
     for (const p of list) {
@@ -207,7 +215,17 @@ export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMat
     const outIdx = small ? Uint16Array.from(idx) : idx
     const indicesAccessor = accessors.length
     accessors.push({ bufferView: bin.push(bytesOf(outIdx), ELEMENT_ARRAY_BUFFER), componentType: small ? UNSIGNED_SHORT : UNSIGNED_INT, count: idx.length, type: 'SCALAR' })
+    return { attributes, indices: indicesAccessor, material }
+  }
 
+  // node names are what a mesh link carves by (keepNode, hideNodes), and material names what its `materials` remap
+  // reads, so a repeated name is numbered
+  const usedNames = new Set<string>()
+  const materialIndexOf = new Map<number, number>()
+  /** the glTF material for `matIndex`, written once */
+  const materialOf = (matIndex: number): number => {
+    const known = materialIndexOf.get(matIndex)
+    if (known !== undefined) return known
     const m = materials[matIndex] ?? DEFAULT_MATERIAL
     const pbr: Record<string, unknown> = { baseColorFactor: m.baseColor, metallicFactor: m.metallic, roughnessFactor: m.roughness }
     const base = textureInfo(m.baseColorTexture)
@@ -225,12 +243,52 @@ export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMat
     if (m.alphaMode !== 'OPAQUE') material.alphaMode = m.alphaMode
     if (m.alphaMode === 'MASK' && m.alphaCutoff !== undefined) material.alphaCutoff = m.alphaCutoff
     if (m.doubleSided) material.doubleSided = true
-    // node names are what a mesh link carves by (keepNode, hideNodes), so a repeated name is numbered
-    const name = uniqueName(m.name, usedNames)
-    material.name = name
+    material.name = uniqueName(m.name, usedNames)
     gltfMaterials.push(material)
-    meshes.push({ name, primitives: [{ attributes, indices: indicesAccessor, material: gltfMaterials.length - 1 }] })
-    nodes.push({ name, mesh: meshes.length - 1 })
+    materialIndexOf.set(matIndex, gltfMaterials.length - 1)
+    return gltfMaterials.length - 1
+  }
+
+  const roots: number[] = []
+  if (options.mergeByMaterial ?? true) {
+    const byMaterial = groupBy(kept, (p) => p.material)
+    for (const [matIndex, list] of byMaterial) {
+      // geometry before the material's images, the order the buffer has always had
+      const primitive = primitiveOf(list, -1) as { material: number }
+      const material = materialOf(matIndex)
+      primitive.material = material
+      // a merged mesh and its node take the material's name
+      const name = (gltfMaterials[material] as { name: string }).name
+      meshes.push({ name, primitives: [primitive] })
+      nodes.push({ name, mesh: meshes.length - 1 })
+      roots.push(nodes.length - 1)
+    }
+  } else {
+    // a node per prim on the way to each mesh, with no transform: the pieces are already in the model's frame, so
+    // carving a node out (keepNode) keeps it where it was drawn
+    const nodeNames = new Set<string>()
+    const nodeAt = new Map<string, number>()
+    const children = new Map<number, number[]>()
+    const nodeFor = (path: string): number => {
+      const known = nodeAt.get(path)
+      if (known !== undefined) return known
+      const cut = path.lastIndexOf('/')
+      const parent = cut > 0 ? nodeFor(path.slice(0, cut)) : -1
+      nodes.push({ name: uniqueName(path.slice(cut + 1) || 'model', nodeNames) })
+      const index = nodes.length - 1
+      nodeAt.set(path, index)
+      if (parent < 0) roots.push(index)
+      else children.set(parent, [...(children.get(parent) ?? []), index])
+      return index
+    }
+    for (const [path, list] of groupBy(kept, (p) => primPath(p.path))) {
+      const node = nodeFor(path)
+      const name = (nodes[node] as { name: string }).name
+      const primitives = [...groupBy(list, (p) => p.material)].map(([matIndex, ofMaterial]) => primitiveOf(ofMaterial, materialOf(matIndex)))
+      meshes.push({ name, primitives })
+      ;(nodes[node] as { mesh?: number }).mesh = meshes.length - 1
+    }
+    for (const [parent, list] of children) (nodes[parent] as { children?: number[] }).children = list
   }
 
   const extensionsUsed = [...(webp ? ['EXT_texture_webp'] : []), ...(transform ? ['KHR_texture_transform'] : [])]
@@ -240,7 +298,7 @@ export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMat
     // a viewer that can't read WebP can't show the model at all, so the extension is required, not optional
     ...(webp ? { extensionsRequired: ['EXT_texture_webp'] } : {}),
     scene: 0,
-    scenes: [{ nodes: nodes.map((_, j) => j) }],
+    scenes: [{ nodes: roots }],
     nodes,
     meshes,
     materials: gltfMaterials,
@@ -250,6 +308,24 @@ export function usdToGlb(pieces: readonly UsdPiece[], materials: readonly UsdMat
   }
   const size: [number, number, number] = kept.length ? [hi[0]! - lo[0]!, hi[1]! - lo[1]!, hi[2]! - lo[2]!] : [0, 0, 0]
   return { glb: packGlb(gltf, bin), stats: { meshes: meshes.length, triangles, size, images: gltfImages.length } }
+}
+
+/** `items` grouped by `key`, in the order each key first appears */
+function groupBy<T, K>(items: readonly T[], key: (item: T) => K): Map<K, T[]> {
+  const out = new Map<K, T[]>()
+  for (const item of items) {
+    const k = key(item)
+    const list = out.get(k)
+    if (list) list.push(item)
+    else out.set(k, [item])
+  }
+  return out
+}
+
+/** a piece's prim path, normalised: no trailing slash, '/model' when it has none */
+function primPath(path: string | undefined): string {
+  const p = (path ?? '').replace(/\/+$/, '')
+  return p.startsWith('/') ? p : `/${p || 'model'}`
 }
 
 /** `name`, or `name_2`, `name_3`... when it is taken */

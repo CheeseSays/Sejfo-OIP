@@ -8,7 +8,7 @@ import type { GuardHoles } from '../../core/guards/guardHoles'
 import type { StructureConnections } from '../../core/structureConnections'
 import { applyStairLift } from '../../core/structureCuts'
 import { linkFinishKey, resolveLinkFinishes } from '../../core/rig/rigFinish'
-import type { PartPackage } from '../../core/parts/partPackage'
+import type { PartAsset, PartPackage } from '../../core/parts/partPackage'
 import type { SdkPart, PartInstance } from '../../core/types'
 import type { ResolvedContext } from '../../core/scene/sceneResolve'
 import { applyPartRotation, setSelectedMaterials } from './common'
@@ -44,6 +44,9 @@ export { rigRollerSpinRadius } from './sdk/rig'
 // nudge) repositions the existing groups instead of tearing down + rebuilding the whole rig tree
 // (re-cloning GLB meshes, re-creating materials + gizmo) each frame. A true structural edit (resizing
 // a box, adding a link, changing a shape) produces a new signature and rebuilds.
+// What the links draw is part of the structure too: a model or texture replaced under the same asset id, or a
+// package material changed, rebuilds. Without the assets, a model edited on disk whose links only moved kept
+// drawing the old model while the sim ran on the new colliders.
 function geomSignature(pkg: PartPackage | undefined): string {
   const g = pkg?.geometry
   if (g?.kind === 'rig') {
@@ -54,14 +57,36 @@ function geomSignature(pkg: PartPackage | undefined): string {
       delete rest.quat
       return rest
     })
-    return `rig:${JSON.stringify(struct)}:${JSON.stringify(g.joints)}`
+    return `rig:${JSON.stringify(struct)}:${JSON.stringify(g.joints)}:${drawnFrom(pkg!)}`
   }
   // drawn geometry reflows in place per param change; only a behavior-source edit (a hot-reloaded geometry()
   // body) must rebuild the Content, so the source is part of the signature.
-  if (g?.kind === 'drawn') return `function:${g.conveys ? 'c' : ''}:${g.material ?? ''}:${pkg!.behavior}`
+  if (g?.kind === 'drawn') return `function:${g.conveys ? 'c' : ''}:${g.material ?? ''}:${pkg!.behavior}:${drawnFrom(pkg!)}`
   // cargo reflows in place per param change (box scale + tint); only the kind flips the mesh geometry
   if (g?.kind === 'cargo') return `cargo:${g.cargoKind}`
   return 'none'
+}
+
+// The assets and materials a package draws with, as a key: each asset by its content (its sha256, else the url it
+// is served at, else a hash of its inline data) and the materials as written. The signature is taken on every
+// update, a drag included, and inline data can be megabytes, so an asset's hash is kept per asset object.
+const inlineKeys = new WeakMap<PartAsset, string>()
+function assetKey(a: PartAsset): string {
+  if (a.sha256) return `${a.id}=${a.sha256}`
+  if (a.url) return `${a.id}@${a.url}`
+  let key = inlineKeys.get(a)
+  if (key === undefined) {
+    const data = a.data ?? ''
+    let h = 2166136261
+    for (let i = 0; i < data.length; i++) h = Math.imul(h ^ data.charCodeAt(i), 16777619)
+    key = `${a.id}#${(h >>> 0).toString(36)}:${data.length}`
+    inlineKeys.set(a, key)
+  }
+  return key
+}
+function drawnFrom(pkg: PartPackage): string {
+  const assets = (pkg.assets ?? []).map(assetKey).join(',')
+  return pkg.materials?.length ? `${assets}|${JSON.stringify(pkg.materials)}` : assets
 }
 
 export function createCustomVisual(part: PartInstance): PartVisual {

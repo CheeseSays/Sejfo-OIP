@@ -300,6 +300,46 @@ describe('createCustomVisual (rig geometry)', () => {
     v.dispose()
   })
 
+  it('a model replaced under the same asset id rebuilds the rig, though its links only moved', () => {
+    // a model edited on disk (a conveyor lowered) whose links only moved: the drawing must follow the new model
+    const withModel = (sha256: string, armY: number): PartPackage =>
+      rigPkg(
+        {
+          links: [
+            { name: 'base', shape: { kind: 'cylinder', radius: 0.2, height: 0.3 }, offset: [0, 0, 0] },
+            { name: 'arm', parent: 'base', shape: { kind: 'box', size: [0.1, 0.1, 0.8] }, offset: [0, armY, 0] },
+          ],
+        },
+        { assets: [{ id: 'model', mime: 'model/gltf-binary', data: '', sha256 }] },
+      )
+    registerPackage(withModel('a'.repeat(64), 0.3))
+    const v = createCustomVisual(rigPart())
+    const armBefore = findLink(v.object, 'arm')!
+
+    registerPackage(withModel('a'.repeat(64), 0.25)) // same model, a link moved: reflow in place
+    v.update(rigPart())
+    expect(findLink(v.object, 'arm')!).toBe(armBefore)
+
+    registerPackage(withModel('b'.repeat(64), 0.25)) // a new model: rebuilt
+    v.update(rigPart())
+    expect(findLink(v.object, 'arm')!).not.toBe(armBefore)
+    v.dispose()
+  })
+
+  it('an inline asset with no sha256 is told apart by its data', () => {
+    const withData = (data: string): PartPackage => rigPkg({}, { assets: [{ id: 'model', mime: 'model/gltf-binary', data }] })
+    registerPackage(withData('AAAA'))
+    const v = createCustomVisual(rigPart())
+    const armBefore = findLink(v.object, 'arm')!
+    registerPackage(withData('AAAA'))
+    v.update(rigPart())
+    expect(findLink(v.object, 'arm')!).toBe(armBefore)
+    registerPackage(withData('AAAB'))
+    v.update(rigPart())
+    expect(findLink(v.object, 'arm')!).not.toBe(armBefore)
+    v.dispose()
+  })
+
   it('applyLamps lights/darkens an emissive lamp link material (C-emissive)', () => {
     registerPackage(
       rigPkg({

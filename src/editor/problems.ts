@@ -102,6 +102,8 @@ export interface ProblemsInput {
   readonly runtimeOverflowed?: boolean
   /** part types from a collab room whose own code is held back, so a stand-in runs in their place */
   readonly heldCode?: number
+  /** a room's models are still being fetched, and a package waiting for one is not loaded yet (collab/roomAssets.ts) */
+  readonly packagesArriving?: boolean
   /** Play serves the scene to an external PLC, so the program in this app is not what runs */
   readonly externalPlc?: boolean
   /** the named controllers the scene lists (`Cell2::...`, core/scene/scenePlcs.ts) and whether Play connects each;
@@ -427,7 +429,9 @@ export function collectProblems(input: ProblemsInput, known?: ProgramFacts): Pro
       })
     }
   }
-  if (wiring.unresolvedPackages.length > 0) {
+  // while a room's models are still downloading, a package waiting for one is checked when it lands, so the gap is not
+  // worth a note. Once nothing is downloading, a package still missing is a real gap
+  if (wiring.unresolvedPackages.length > 0 && !input.packagesArriving) {
     notes.push(`Tags unknown for ${wiring.unresolvedPackages.join(', ')}: the package is not loaded, so parts using it were not checked.`)
   }
 

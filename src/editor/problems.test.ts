@@ -175,6 +175,12 @@ describe('collectProblems - the ST program', () => {
 })
 
 describe('collectProblems - wiring', () => {
+  it('says a part whose package is missing was not checked, but not while a room model is still downloading', () => {
+    const parts = [part('s1', 't.absent', { tag: 'PE' })]
+    expect(collectProblems(input({ parts })).notes).toEqual(['Tags unknown for t.absent: the package is not loaded, so parts using it were not checked.'])
+    expect(collectProblems(input({ parts, packagesArriving: true })).notes).toEqual([])
+  })
+
   it('carries a contested tag through as an error naming its parts', () => {
     registerPackage(SENSOR)
     const r = collectProblems(input({ parts: [part('s1', 't.sensor', { tag: 'PE' }), part('s2', 't.sensor', { tag: 'PE' })] }))

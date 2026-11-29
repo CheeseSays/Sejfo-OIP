@@ -59,6 +59,8 @@ let localSource: (() => Iterable<unknown>) | null = null
 // with N models would otherwise rebuild N times. A timer, not a microtask, so arrivals that land while a rebuild runs
 // join the next one.
 let notifyTimer: ReturnType<typeof setTimeout> | null = null
+const arrivingListeners = new Set<() => void>()
+let arrivingTimer: ReturnType<typeof setTimeout> | null = null
 
 function notifyArrived(): void {
   if (notifyTimer !== null) return
@@ -87,6 +89,28 @@ export function configureRoomAssets(next: RoomAssetLink | null): void {
 export function onRoomAssetsArrived(cb: () => void): () => void {
   listeners.add(cb)
   return () => listeners.delete(cb)
+}
+
+/**
+ * Is a model the room names still being fetched? A package waiting for one is left out of the room's read, so a check
+ * of the scene meanwhile finds its parts without a definition.
+ */
+export function roomAssetsArriving(): boolean {
+  return fetching.size > 0
+}
+
+/** Hear when {@link roomAssetsArriving} may have changed. Told on a timer, since a fetch starts inside a room read. */
+export function onRoomAssetsArriving(cb: () => void): () => void {
+  arrivingListeners.add(cb)
+  return () => arrivingListeners.delete(cb)
+}
+
+function notifyArriving(): void {
+  if (arrivingTimer !== null) return
+  arrivingTimer = setTimeout(() => {
+    arrivingTimer = null
+    for (const cb of arrivingListeners) cb()
+  }, 0)
 }
 
 /** Is a model this client wrote into the room still on its way to the server? Leaving now would strand its hash. */
@@ -157,6 +181,7 @@ async function upload(sha: string, bytes: Uint8Array): Promise<void> {
 async function fetchAsset(sha: string): Promise<void> {
   if (fetching.has(sha) || bytesBySha.has(sha) || !link) return
   fetching.add(sha)
+  notifyArriving()
   try {
     // an upload may still be on its way from the peer that wrote the hash: a 404 is retried for a while
     for (let attempt = 0; attempt < 12 && link; attempt++) {
@@ -185,6 +210,7 @@ async function fetchAsset(sha: string): Promise<void> {
     }
   } finally {
     fetching.delete(sha)
+    notifyArriving()
   }
 }
 
@@ -254,4 +280,7 @@ export function resetRoomAssetsForTest(): void {
   localSource = null
   if (notifyTimer !== null) clearTimeout(notifyTimer)
   notifyTimer = null
+  arrivingListeners.clear()
+  if (arrivingTimer !== null) clearTimeout(arrivingTimer)
+  arrivingTimer = null
 }

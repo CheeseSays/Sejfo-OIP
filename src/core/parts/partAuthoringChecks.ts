@@ -379,3 +379,54 @@ export function undeclaredParamReads(source: string, params: ParamSchema): Undec
   }
   return out
 }
+
+/** A beam or zone the behavior names that the rig does not have, where the script names it. */
+export interface UnknownSensingName {
+  /** the ctx member called, e.g. `sense` */
+  call: string
+  what: 'beam' | 'zone'
+  name: string
+  /** 1-based */
+  line: number
+  /** 1-based */
+  column: number
+  /** a beam or zone of the rig one or two edits away, when there is one */
+  near?: string
+  /** the rig's beams or zones */
+  known: string[]
+}
+
+const BEAM_CALLS = ['sense', 'markHit']
+const ZONE_CALLS = ['zoneAge', 'zone', 'cargoIn', 'despawn', 'marked', 'mark', 'dress', 'join']
+
+/**
+ * Every `ctx.sense('<name>')` or `ctx.zone('<name>')` (and the other calls that take a beam or a zone) whose name is
+ * not a link of the rig with a `beam` or a `zone`. The host answers such a call as a clear beam or an empty zone, so a
+ * misspelt name gives a sensor that never trips. Lexical, like {@link undeclaredParamReads}: only a call on `ctx`
+ * with the whole name as one literal is seen, so a computed name (`'e' + i`) is left alone. A part that is not a rig
+ * has no links to check against.
+ */
+export function unknownSensingNames(source: string, geometry: PartPackageGeometry): UnknownSensingName[] {
+  if (geometry.kind !== 'rig') return []
+  const beams = geometry.links.filter((l) => l.beam).map((l) => l.name)
+  const zones = geometry.links.filter((l) => l.zone).map((l) => l.name)
+  const code = blankNonCode(source)
+  const out: UnknownSensingName[] = []
+  const calls = new RegExp(String.raw`\bctx\s*\.\s*(${[...BEAM_CALLS, ...ZONE_CALLS].join('|')})\s*\(`, 'g')
+  for (const m of code.matchAll(calls)) {
+    // the literal is blanked in `code`, so it is read from the source at the same position
+    const from = m.index + m[0].length
+    const lit = /^(\s*)(['"`])([^'"`\\$\n]*)\2\s*[,)]/.exec(source.slice(from))
+    if (!lit) continue
+    const call = m[1]!
+    const what = BEAM_CALLS.includes(call) ? 'beam' : 'zone'
+    const known = what === 'beam' ? beams : zones
+    const name = lit[3]!
+    if (known.includes(name)) continue
+    const index = from + lit[1]!.length + 1
+    const before = source.slice(0, index)
+    const near = known.find((k) => editDistance(k.toLowerCase(), name.toLowerCase()) <= 2)
+    out.push({ call, what, name, line: before.split('\n').length, column: index - before.lastIndexOf('\n'), ...(near ? { near } : {}), known })
+  }
+  return out
+}

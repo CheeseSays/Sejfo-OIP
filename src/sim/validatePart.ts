@@ -16,7 +16,7 @@ import { posableArraysJson } from '../core/rig/rigPose'
 import { checkDeterminism } from '../core/determinism'
 import type { ParamSchema } from '../core/parts/partApi'
 import type { PartPackage } from '../core/parts/partPackage'
-import { checkGeometryRefs, checkParamSpecs, undeclaredParamReads } from '../core/parts/partAuthoringChecks'
+import { checkGeometryRefs, checkParamSpecs, undeclaredParamReads, unknownSensingNames } from '../core/parts/partAuthoringChecks'
 import { evalPartGeometry, geometryLampNames, resolvePartParams } from '../core/geometry/geometryEval'
 import { PACKAGE_FORMAT, rigLampNames, rigJointsJson } from '../core/parts/partPackage'
 import { ROBOT_PARAMS } from '../core/robot/robotController'
@@ -228,6 +228,16 @@ export function validatePart(manifest: PackageManifest, behaviorSource: string):
     diagnostics.push({
       kind: 'package',
       message: `ctx.params.${r.name} is not a param of this part, so it reads undefined${r.near ? ` (did you mean "${r.near}"?)` : declared.length > 0 ? ` (its params: ${declared.join(', ')})` : ' (it declares none)'}`,
+      line: r.line,
+      column: r.column,
+    })
+  }
+  // A beam or zone the script names that the rig lacks reads as a clear beam or an empty zone, with no error.
+  for (const r of unknownSensingNames(behaviorSource, manifest.geometry)) {
+    const hint = r.near ? ` (did you mean "${r.near}"?)` : r.known.length > 0 ? ` (its ${r.what}s: ${r.known.join(', ')})` : ` (no link declares a \`${r.what}\`)`
+    diagnostics.push({
+      kind: 'rig',
+      message: `ctx.${r.call}('${r.name}'): no rig link "${r.name}" has a ${r.what}, so it always reads ${r.what === 'beam' ? 'clear' : 'empty'}${hint}`,
       line: r.line,
       column: r.column,
     })

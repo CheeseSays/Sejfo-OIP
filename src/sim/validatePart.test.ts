@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { PackageManifest } from './buildPackage'
 import { validatePart } from './validatePart'
-import { undeclaredParamReads } from '../core/parts/partAuthoringChecks'
+import { undeclaredParamReads, unknownSensingNames } from '../core/parts/partAuthoringChecks'
 import { partFingerprint, storedPackageHash } from '../core/parts/partOrigin'
 import { manifestOfPackage } from '../core/parts/partPackage'
 import { newerSdkLevel, PART_SDK_LEVEL } from '../core/parts/partSdk'
@@ -46,6 +46,35 @@ describe('snap: declared in the manifest (package format 4)', () => {
     const r = validatePart({ ...rig, snap: flush }, script("{ tile: { group: 'g', lengthParam: 'l', widthParam: 'w' } }"))
     expect(r.ok).toBe(false)
     expect(r.diagnostics.map((d) => d.message).join(' ')).toMatch(/belongs in the manifest/)
+  })
+})
+
+describe('a beam or zone the script names but the rig lacks', () => {
+  const eye: PackageManifest = {
+    id: 'acme.eye',
+    name: 'Eye',
+    geometry: {
+      kind: 'rig',
+      links: [
+        { name: 'lens', shape: { kind: 'frame' }, offset: [0, 0, 0], beam: { range: 1 } },
+        { name: 'mouth', shape: { kind: 'frame' }, offset: [0, 0, 0], zone: { size: [1, 1, 1] } },
+      ],
+      joints: [],
+    },
+  }
+
+  it('is refused at its line, with the near name', () => {
+    const r = validatePart(eye, "definePart({\n  step(ctx) { ctx.sense('lense'); ctx.zone('mouth') },\n})")
+    expect(r.diagnostics).toHaveLength(1)
+    expect(r.diagnostics[0]).toMatchObject({ kind: 'rig', line: 2, column: 26 })
+    expect(r.diagnostics[0]?.message).toBe(`ctx.sense('lense'): no rig link "lense" has a beam, so it always reads clear (did you mean "lens"?)`)
+  })
+
+  it('a zone is not a beam, and a computed name, a comment and a part that is not a rig are left alone', () => {
+    expect(unknownSensingNames("ctx.sense('mouth')", eye.geometry).map((r) => r.what)).toEqual(['beam'])
+    expect(unknownSensingNames("ctx.despawn('lens')", eye.geometry).map((r) => r.known)).toEqual([['mouth']])
+    expect(unknownSensingNames("ctx.sense('e' + i)\n// ctx.sense('gone')\nctx.zoneAge('mouth', {})\nctx.sense(`e${i}`)", eye.geometry)).toEqual([])
+    expect(unknownSensingNames("ctx.sense('gone')", { kind: 'function' } as unknown as PackageManifest['geometry'])).toEqual([])
   })
 })
 

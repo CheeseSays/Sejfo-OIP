@@ -23,8 +23,8 @@ import type { LiveEditGate } from './inspector/fields'
 import { ContextMenu, menuItemsFor } from './inspector/menu'
 import type { OpenCtx, PropMenuState } from './inspector/menu'
 import { GroupSection, ParamField, buildGroupTree } from './inspector/paramField'
-import { buildSceneTagIndex, firstTagKey } from './inspector/paramLogic'
-import type { SceneTagIndex } from './inspector/paramLogic'
+import { buildSceneTagIndex, firstTagKey, sharedSpecs } from './inspector/paramLogic'
+import type { SceneTagIndex, SelectionKindSpecs } from './inspector/paramLogic'
 import { HoldsSection } from './inspector/holds'
 import { PartActions, PartInfoFields, PartStatus } from './inspector/rig'
 import { AssemblySection } from './inspector/assembly'
@@ -46,7 +46,6 @@ import { selectionSet } from '../store/selectionSet'
 
 const M = defineMessages('inspector', {
   partsSelected: { one: '{count} part selected', other: '{count} parts selected' },
-  mixedTypes: 'Select parts of a single type to edit shared properties.',
   creditByFrom: 'by {by}, from {from}',
   creditFrom: 'from {from}',
   usedBanner: 'Operated by Use. Showing its current state, not the saved one.',
@@ -100,6 +99,44 @@ function packageOf(state: EditorState, id: string): PartPackage | undefined {
   const own = state.userPackages.find((p) => p.id === id)
   // a project's untouched copy of a built-in shows as the built-in (its committed image)
   return (own && !sameAsBuiltIn(own, builtIn) ? own : undefined) ?? builtIn ?? own ?? getPackage(id)
+}
+
+/**
+ * The fields one kind of part shows, for the selected parts of that kind. partParamSpecs resolves a part's fields
+ * from its package schema (def.params is empty for the generic 'part' type); the structural types
+ * (building/group) fall through to their static PART_DEFS list. Left out:
+ * - `hidden` params, engine-owned storage (the curve's snap-set `reverse`), resolved and persisted like any other
+ *   but never a field. This is the only place they're dropped; filtering them further upstream would lose their
+ *   default and clamp (see ParamSpec.hidden).
+ * - a param that is one of two ways of saying the same thing, unless its switch says so (ParamSpec.visibleWhen),
+ *   as the first part resolves the switch.
+ * - while the package's PLC switch (package.commsParam) is off on every one of the parts, its PLC interface:
+ *   every tag field, plus the rest of the switch's own section (a conveyor's drive-feedback scaling). Those do
+ *   nothing until the switch is on, and a belt listed ten of them. The switch itself always stays.
+ * - a units switch (ParamSpec.imperialUnits): the scene's Units (core/scene/sceneUnits.ts) write it on every part.
+ */
+function kindFieldSpecs(parts: readonly PartInstance[], pkg: PartPackage | undefined): SelectionKindSpecs {
+  const part = parts[0]!
+  const all = partParamSpecs(part)
+  const switchOf = (key: string) => switchValue(all, part.params as Record<string, unknown> | undefined, key)
+  const commsKey = pkg?.commsParam
+  const commsSpec = commsKey ? all.find((s) => s.key === commsKey) : undefined
+  const commsOff =
+    commsSpec?.kind === 'boolean' &&
+    parts.every((p) => {
+      const v = (p.params as Record<string, unknown> | undefined)?.[commsSpec.key]
+      return (typeof v === 'boolean' ? v : (commsSpec.whenAbsent ?? commsSpec.default)) === false
+    })
+  const inCommsSection = (s: ParamSpec): boolean =>
+    s.kind === 'tagRef' || (!!commsSpec?.group && !!s.group && (s.group === commsSpec.group || s.group.startsWith(`${commsSpec.group}/`)))
+  const editable = all.filter(
+    (s) =>
+      !s.hidden &&
+      !(s.kind === 'boolean' && s.imperialUnits === true) &&
+      (!s.visibleWhen || visibleWhenHolds(s.visibleWhen, switchOf(s.visibleWhen.param))) &&
+      !(commsOff && s.key !== commsKey && inCommsSection(s)),
+  )
+  return { all, editable }
 }
 
 /** the header picture: the catalog card's image for a part (author thumbnail, in-browser render, then the
@@ -337,9 +374,7 @@ function InspectorBody({ store, state, controller, packageThumbnails }: Inspecto
     return <PartSceneProperties store={store} state={state} partId={state.focusedPartId} />
   if (selected.length === 0) return <SceneProperties store={store} state={state} controller={controller} />
 
-  // Every SDK part is type 'part', so the type can't tell a conveyor from a sensor; the package can. The
-  // fields come from the first part's package, and writing them into another package's part is junk at best.
-  // one type (1+ parts): edit the representative, fan edits out to the whole selection
+  // the first part is the representative, and an edit goes to the whole selection
   const targets = selected
   const part = targets[0]!
   const type: PartType = part.type
@@ -358,68 +393,30 @@ function InspectorBody({ store, state, controller, packageThumbnails }: Inspecto
     )
   }
 
+  // Every SDK part is type 'part', so its package is what tells a conveyor from a sensor. A selection of several
+  // kinds edits only the fields they share (sharedSpecs), since writing one package's field into another's part
+  // could mean something else there.
   const kindOf = (p: PartInstance): string => (p.type === 'part' ? `part:${(p as SdkPart).packageId}` : p.type)
-  if (new Set(selected.map(kindOf)).size > 1) {
-    // the params differ by kind, but every part has a pose: the Transform still edits them together
-    return (
-      <div className="inspector">
-        <InspectorHeader title={t(M.partsSelected, { count: selected.length })} />
-        <TransformSection
-          store={store}
-          committed={part}
-          ids={ids}
-          type={type}
-          disabled={false}
-          effCollapsed={collapsed}
-          toggle={toggle}
-          openCtx={openCtx}
-          update={update}
-        />
-        <p className="inspector-hint">{t(M.mixedTypes)}</p>
-        {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItemsFor(menu)} onClose={() => setMenu(null)} />}
-      </div>
-    )
+  const byKind = new Map<string, PartInstance[]>()
+  for (const p of selected) {
+    const k = kindOf(p)
+    const group = byKind.get(k)
+    if (group) group.push(p)
+    else byKind.set(k, [p])
   }
+  const mixedKinds = byKind.size > 1
+  const kindSpecs = [...byKind.values()].map((group) =>
+    kindFieldSpecs(group, group[0]!.type === 'part' ? packageOf(state, (group[0] as SdkPart).packageId) : undefined),
+  )
+  const editableSpecs = sharedSpecs(kindSpecs)
   const def = PART_DEFS[type]
   // the header names what the part is: every SDK part shares the generic 'part' type, so its package says it
-  const pkg = type === 'part' ? packageOf(state, (part as SdkPart).packageId) : undefined
+  const pkg = !mixedKinds && type === 'part' ? packageOf(state, (part as SdkPart).packageId) : undefined
   const kindLabel = pkg?.name ?? def.label
   // the Part Editor session's throwaway: its Name field names the part itself (PartInfoFields)
   const definitionCopy = !multi && type === 'part' && state.packageEdit?.partId === part.id
   const thumb = headerThumb(state, part, pkg, packageThumbnails)
   const f = filter.trim().toLowerCase()
-  // partParamSpecs resolves a part's fields from its package schema (def.params is empty for the generic
-  // 'part' type); the structural types (building/group) fall through to their static PART_DEFS list.
-  // `hidden` params are engine-owned storage (the curve's snap-set `reverse`) - resolved and persisted like
-  // any other, but never a field. This is the only place they're dropped; filtering them further upstream
-  // would lose their default + clamp (see ParamSpec.hidden).
-  // ...and a param that is one of two ways of saying the same thing shows only while its switch says so
-  // (ParamSpec.visibleWhen): the switch's own value, as the part resolves it.
-  const allSpecs = partParamSpecs(part)
-  const switchOf = (key: string) => switchValue(allSpecs, part.params as Record<string, unknown> | undefined, key)
-  // ...and while the part's declared PLC switch (package.commsParam) is off, its PLC interface is folded away:
-  // every tag field, plus the rest of the switch's own section (a conveyor's drive-feedback scaling). Those do
-  // nothing until the switch is on, and a belt listed ten of them. The switch itself always stays.
-  const commsKey = pkg?.commsParam
-  const commsSpec = commsKey ? allSpecs.find((s) => s.key === commsKey) : undefined
-  // across a multi-selection, only when it is off on every part (a tag some selected part uses stays editable)
-  const commsOff =
-    commsSpec?.kind === 'boolean' &&
-    targets.every((t) => {
-      const v = (t.params as Record<string, unknown> | undefined)?.[commsSpec.key]
-      return (typeof v === 'boolean' ? v : (commsSpec.whenAbsent ?? commsSpec.default)) === false
-    })
-  const inCommsSection = (s: ParamSpec): boolean =>
-    s.kind === 'tagRef' || (!!commsSpec?.group && !!s.group && (s.group === commsSpec.group || s.group.startsWith(`${commsSpec.group}/`)))
-  // ...and a units switch (ParamSpec.imperialUnits) is the scene's to set: its Units (Scene Properties,
-  // core/scene/sceneUnits.ts) write it on every part, so a per-part copy of that choice is never a field.
-  const editableSpecs = allSpecs.filter(
-    (s) =>
-      !s.hidden &&
-      !(s.kind === 'boolean' && s.imperialUnits === true) &&
-      (!s.visibleWhen || visibleWhenHolds(s.visibleWhen, switchOf(s.visibleWhen.param))) &&
-      !(commsOff && s.key !== commsKey && inCommsSection(s)),
-  )
   // the filter matches the property name or its enclosing group path
   const visibleSpecs = f
     ? editableSpecs.filter((s) => titleCase(s.label).toLowerCase().includes(f) || (s.group ?? '').toLowerCase().includes(f))
@@ -451,16 +448,20 @@ function InspectorBody({ store, state, controller, packageThumbnails }: Inspecto
       {/* the part type's picture + class name, and a custom part's actions at the right end. The part's id (its
           permanent key, which a rename leaves alone) is in the tooltip with the package's: wanted by agents, scripts
           and bug reports, not by someone laying out a line */}
-      <InspectorHeader
-        title={multi ? `${kindLabel} (${targets.length})` : kindLabel}
-        tooltip={multi ? (pkg ? pkg.id : type) : `${part.id} · ${pkg ? pkg.id : type}`}
-        icon={def.glyph ? { glyph: def.glyph } : { src: thumb }}
-        actions={
-          !multi && part.type === 'part' ? (
-            <PartActions part={part as SdkPart} focused={state.focusedPartId === part.id} readOnly={state.readOnly} />
-          ) : undefined
-        }
-      />
+      {mixedKinds ? (
+        <InspectorHeader title={t(M.partsSelected, { count: selected.length })} />
+      ) : (
+        <InspectorHeader
+          title={multi ? `${kindLabel} (${targets.length})` : kindLabel}
+          tooltip={multi ? (pkg ? pkg.id : type) : `${part.id} · ${pkg ? pkg.id : type}`}
+          icon={def.glyph ? { glyph: def.glyph } : { src: thumb }}
+          actions={
+            !multi && part.type === 'part' ? (
+              <PartActions part={part as SdkPart} focused={state.focusedPartId === part.id} readOnly={state.readOnly} />
+            ) : undefined
+          }
+        />
+      )}
       {/* who made it: a part from a part library credits its publisher, wherever it is used (editor/parts/partCredit.ts) */}
       {pkg?.credit &&
         (() => {

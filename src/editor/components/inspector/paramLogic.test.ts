@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import { createPart } from '../../../core/scene/scene'
-import { num, tagRef, text } from '../../../core/types'
-import type { ColorParamSpec, EnumParamSpec, NumberListParamSpec, ParamSpec, PartInstance, PartRefParamSpec } from '../../../core/types'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { createPart, createSdkPart } from '../../../core/scene/scene'
+import { clearPackages, getPackage } from '../../../core/parts/partRegistry'
+import { registerBundledPackages } from '../../parts/bundledExamples'
+import { bool, num, tagRef, text } from '../../../core/types'
+import type { ColorParamSpec, EnumParamSpec, NumberListParamSpec, NumberParamSpec, ParamSpec, PartInstance, PartRefParamSpec } from '../../../core/types'
 import {
+  anyModified,
+  defaultsDiffer,
+  ownSpec,
   buildGroupTree,
   buildParamTooltip,
   buildSceneTagIndex,
@@ -15,6 +20,7 @@ import {
   normalizeNumber,
   pasteCompatible,
   sharedParam,
+  sharedSpecs,
   shownNumber,
 } from './paramLogic'
 
@@ -137,6 +143,106 @@ describe('sharedParam', () => {
     const c = note('c', { rows: [[1, 3]] })
     expect(sharedParam([a, b], 'rows').mixed).toBe(false)
     expect(sharedParam([a, c], 'rows').mixed).toBe(true)
+  })
+})
+
+describe('sharedSpecs - a selection of different kinds edits only what means the same on all of them', () => {
+  const kind = (...editable: ParamSpec[]) => ({ all: editable, editable })
+  const keys = (specs: readonly ParamSpec[]) => specs.map((s) => s.key)
+
+  it('is the one kind\'s own list when there is one kind', () => {
+    const k = kind(num('speed', 'Speed', 1, 0, 3, 0.1, 'm/s'), text('note', 'Note', ''))
+    expect(sharedSpecs([k])).toEqual(k.editable)
+  })
+
+  it('keeps a key every kind declares alike, in the first kind\'s order, with its label and group', () => {
+    const a = kind(num('speed', 'Speed', 1, 0, 3, 0.1, 'm/s', 'Drive'), num('length', 'Length', 2, 0.5, 10, 0.1, 'm'))
+    const b = kind(num('angle', 'Angle', 90, 1, 180, 1, 'deg'), { ...num('speed', 'Belt speed', 1, 0, 3, 0.1, 'm/s'), desc: 'other words' })
+    const out = sharedSpecs([a, b])
+    expect(keys(out)).toEqual(['speed'])
+    expect(out[0]!.label).toBe('Speed')
+    expect(out[0]!.group).toBe('Drive')
+  })
+
+  it('leaves out a key whose meaning differs: kind, unit, step, options', () => {
+    const base = num('w', 'W', 1, 0, 2, 0.1, 'm')
+    expect(sharedSpecs([kind(base), kind(bool('w', 'W', true))])).toEqual([])
+    expect(sharedSpecs([kind(base), kind({ ...base, unit: 'in' })])).toEqual([])
+    expect(sharedSpecs([kind(base), kind({ ...base, step: 0.5 })])).toEqual([])
+    const en: EnumParamSpec = { kind: 'enum', key: 'm', label: 'M', default: 'a', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] }
+    expect(sharedSpecs([kind(en), kind({ ...en, options: [{ value: 'a', label: 'A' }] })])).toEqual([])
+    expect(keys(sharedSpecs([kind(en), kind({ ...en, options: en.options.map((o) => ({ label: o.label, value: o.value })) })]))).toEqual(['m'])
+  })
+
+  it('shares a key whose kinds only start from different defaults', () => {
+    const base = num('w', 'W', 1, 0, 2, 0.1, 'm')
+    expect(keys(sharedSpecs([kind(base), kind({ ...base, default: 1.2 })]))).toEqual(['w'])
+    const sw = bool('on', 'On', true)
+    expect(keys(sharedSpecs([kind(sw), kind({ ...sw, default: false, whenAbsent: true })]))).toEqual(['on'])
+  })
+
+  it('narrows a number to the overlap of the ranges, and drops it when they do not overlap', () => {
+    const a = num('h', 'H', 1, 0.2, 3, 0.1, 'm')
+    const [h] = sharedSpecs([kind(a), kind({ ...a, min: 0.5, max: 5 })])
+    expect(h).toMatchObject({ min: 0.5, max: 3 })
+    expect(sharedSpecs([kind(a), kind({ ...a, min: 4, max: 5 })])).toEqual([])
+  })
+
+  it('leaves out a field one kind hides (visibleWhen, comms off), because only the editable list counts', () => {
+    const s = num('s', 'S', 1, 0, 2, 0.1, '')
+    expect(sharedSpecs([kind(s), { all: [s], editable: [] }])).toEqual([])
+  })
+
+  it('shares a field that reads another param only when that param means the same everywhere', () => {
+    const speed = num('speed', 'Speed', 1, 0, 3, 0.1, 'm/s')
+    const speedTag: ParamSpec = { ...tagRef('speedTag', 'Speed tag', 'in'), setpointFor: 'speed' }
+    const a = { all: [speed, speedTag], editable: [speedTag] }
+    expect(keys(sharedSpecs([a, { all: [speed, speedTag], editable: [speedTag] }]))).toEqual(['speedTag'])
+    expect(sharedSpecs([a, { all: [{ ...speed, unit: 'FPM' }, speedTag], editable: [speedTag] }])).toEqual([])
+    expect(sharedSpecs([a, { all: [speedTag], editable: [speedTag] }])).toEqual([])
+  })
+})
+
+describe('per-part defaults across kinds - a belt and a roller start at different speeds', () => {
+  beforeAll(() => {
+    clearPackages()
+    registerBundledPackages()
+  })
+  const make = (id: string, pkg: string, params: Record<string, unknown> = {}): PartInstance => {
+    const p = createSdkPart(getPackage(pkg)!, id, [0, 0, 0]) as PartInstance
+    return { ...p, params: { ...p.params, ...params } } as PartInstance
+  }
+  const speedOf = (p: PartInstance) => ownSpec(p, num('speed', '', 0, 0, 0, 0, '')) as NumberParamSpec
+
+  it('the two packages really do differ, or this block proves nothing', () => {
+    const belt = make('b', 'oip.belt-conveyor')
+    const roller = make('r', 'oip.roller-conveyor')
+    expect(speedOf(belt).default).not.toBe(speedOf(roller).default)
+  })
+
+  it('each part at its own default is not modified, and the defaults differ', () => {
+    const belt = make('b', 'oip.belt-conveyor')
+    const roller = make('r', 'oip.roller-conveyor')
+    const shown = speedOf(belt)
+    expect(anyModified([belt, roller], shown)).toBe(false)
+    expect(defaultsDiffer([belt, roller], shown)).toBe(true)
+    expect(defaultsDiffer([belt, make('b2', 'oip.belt-conveyor')], shown)).toBe(false)
+  })
+
+  it('a part off its own default is modified, even when it sits on the other kind\'s default', () => {
+    const belt = make('b', 'oip.belt-conveyor')
+    const roller = make('r', 'oip.roller-conveyor', { speed: speedOf(belt).default })
+    expect(anyModified([belt, roller], speedOf(belt))).toBe(true)
+  })
+
+  it('a part with no stored value reads as its own default, not the first part\'s', () => {
+    const belt = make('b', 'oip.belt-conveyor')
+    const roller = make('r', 'oip.roller-conveyor')
+    delete (roller.params as Record<string, unknown>).speed
+    const { value, mixed } = sharedParam([belt, roller], 'speed')
+    expect(mixed).toBe(true)
+    expect(value).toBe(speedOf(belt).default)
+    expect(sharedParam([roller], 'speed').value).toBe(speedOf(roller).default)
   })
 })
 

@@ -24,11 +24,13 @@ import {
   bitCount,
   buildParamTooltip,
   coercePaste,
+  defaultsDiffer,
   displayScale,
   formatQuantity,
+  anyModified,
   isArrayKind,
-  isModified,
   knownMarks,
+  ownSpec,
   normalizeNumber,
   rowsEqual,
   sharedParam,
@@ -134,46 +136,36 @@ export function ParamField({
   const system = useContext(DisplayUnitsContext)
   const guardMode = useContext(GuardOpeningsModeContext)
   const controllerRow = useContext(ControllerRowContext)
-  const tooltip = buildParamTooltip(spec, titleCase(spec.label), spec.desc ?? paramDesc(part.type, spec.key), system)
+  const tooltip = buildParamTooltip(spec, titleCase(spec.label), spec.desc ?? paramDesc(part.type, spec.key), system, defaultsDiffer(parts, spec))
   const { value: shared, mixed } = sharedParam(parts, spec.key)
-  const setParam = (value: ParamValue) =>
-    update(
-      `Edit ${spec.label}`,
-      spec.key,
-      (p) => ({ ...p, params: { ...p.params, [spec.key]: value } }) as PartInstance,
-    )
+  const writeParam = (p: PartInstance, value: ParamValue) => ({ ...p, params: { ...p.params, [spec.key]: value } }) as PartInstance
+  const setParam = (value: ParamValue) => update(`Edit ${spec.label}`, spec.key, (p) => writeParam(p, value))
   // a declarative `stamps` enum (a shape preset) writes the chosen option's rows into its numberList target
-  const setEnum = (value: string): void => {
-    if (spec.kind !== 'enum' || !spec.stamps) {
-      setParam(value)
-      return
-    }
+  const writeEnum = (p: PartInstance, value: string): PartInstance => {
+    if (spec.kind !== 'enum' || !spec.stamps) return writeParam(p, value)
     const tgt = spec.stamps
     const opt = spec.options.find((o) => o.value === value)
-    update(`Edit ${spec.label}`, spec.key, (p) => ({
-      ...p,
-      params: { ...p.params, [spec.key]: value, ...(opt?.rows ? { [tgt]: opt.rows.map((r) => r.slice()) } : {}) },
-    }) as PartInstance)
+    return { ...p, params: { ...p.params, [spec.key]: value, ...(opt?.rows ? { [tgt]: opt.rows.map((r) => r.slice()) } : {}) } } as PartInstance
   }
+  const setEnum = (value: string): void => update(`Edit ${spec.label}`, spec.key, (p) => writeEnum(p, value))
   // A numberList write. A shape-preset enum that stamps this list drifts to the matching option (or the
   // row-less 'custom' one) whenever the list changes by any route: the grid, a paste, a revert.
-  const setRows = (next: number[][]): void =>
-    update(`Edit ${spec.label}`, spec.key, (p) => {
-      const params: Record<string, ParamValue> = { ...p.params, [spec.key]: next }
-      const en = partParamSpecs(p).find((s): s is EnumParamSpec => s.kind === 'enum' && s.stamps === spec.key)
-      if (en) {
-        const match = en.options.find((o) => o.rows && rowsEqual(o.rows, next)) ?? en.options.find((o) => !o.rows)
-        if (match) params[en.key] = match.value
-      }
-      return { ...p, params } as PartInstance
-    })
-  const setAny = (v: ParamValue): void => {
-    if (spec.kind === 'enum') setEnum(v as string)
-    else if (spec.kind === 'numberList') setRows(v as number[][])
-    else setParam(v)
+  const writeRows = (p: PartInstance, next: number[][]): PartInstance => {
+    const params: Record<string, ParamValue> = { ...p.params, [spec.key]: next }
+    const en = partParamSpecs(p).find((s): s is EnumParamSpec => s.kind === 'enum' && s.stamps === spec.key)
+    if (en) {
+      const match = en.options.find((o) => o.rows && rowsEqual(o.rows, next)) ?? en.options.find((o) => !o.rows)
+      if (match) params[en.key] = match.value
+    }
+    return { ...p, params } as PartInstance
   }
-  const showRevert = !disabled && (mixed || isModified(spec, shared))
-  const revertFn = () => setAny(spec.default as ParamValue)
+  const setRows = (next: number[][]): void => update(`Edit ${spec.label}`, spec.key, (p) => writeRows(p, next))
+  const writeAny = (p: PartInstance, v: ParamValue): PartInstance =>
+    spec.kind === 'enum' ? writeEnum(p, v as string) : spec.kind === 'numberList' ? writeRows(p, v as number[][]) : writeParam(p, v)
+  const setAny = (v: ParamValue): void => update(`Edit ${spec.label}`, spec.key, (p) => writeAny(p, v))
+  // Each part goes back to its own default: a selection of different kinds may declare different ones (sharedSpecs).
+  const showRevert = !disabled && (mixed || anyModified(parts, spec))
+  const revertFn = () => update(`Edit ${spec.label}`, spec.key, (p) => writeAny(p, ownSpec(p, spec).default as ParamValue))
   // the arrow, or its reserved space (RevertSlot): a row's control keeps one width whether or not it can revert
   const revertSlot = isArrayKind(spec.kind) ? undefined : <RevertSlot />
   const revertArrow = showRevert && !isArrayKind(spec.kind) ? <RevertButton onClick={revertFn} title={t(M.revert)} /> : revertSlot
@@ -274,7 +266,8 @@ export function ParamField({
             onToggle={(bit, on) =>
               update(`Edit ${spec.label}`, spec.key, (p) => {
                 const cur = (p.params as Record<string, unknown>)[spec.key]
-                const was = Math.max(0, Math.round(typeof cur === 'number' ? cur : spec.default))
+                const own = ownSpec(p, spec)
+                const was = Math.max(0, Math.round(typeof cur === 'number' ? cur : own.kind === 'number' ? own.default : spec.default))
                 return { ...p, params: { ...p.params, [spec.key]: normalizeNumber(spec, on ? was | (1 << bit) : was & ~(1 << bit)) } } as PartInstance
               })
             }
@@ -367,8 +360,10 @@ export function ParamField({
           .sort((a, b) => a.name.localeCompare(b.name))
         const dangling = current !== '' && !products.some((p) => p.id === current)
         // choosing another product clears the settings kept for the last one (they name its params, not this one's)
-        const setProduct = (v: string): void =>
-          update(`Edit ${spec.label}`, spec.key, (p) => ({ ...p, params: { ...p.params, [spec.key]: v, ...(spec.settings ? { [spec.settings]: '' } : {}) } }) as PartInstance)
+        const writeProduct = (p: PartInstance, v: string) =>
+          ({ ...p, params: { ...p.params, [spec.key]: v, ...(spec.settings ? { [spec.settings]: '' } : {}) } }) as PartInstance
+        const setProduct = (v: string): void => update(`Edit ${spec.label}`, spec.key, (p) => writeProduct(p, v))
+        const revertProduct = () => update(`Edit ${spec.label}`, spec.key, (p) => writeProduct(p, String(ownSpec(p, spec).default)))
         const chosen = !mixed && spec.settings ? products.find((p) => p.id === current) : undefined
         const settingsRows = chosen && spec.settings ? (
           <Suspense fallback={null}>
@@ -404,7 +399,7 @@ export function ParamField({
                       </option>
                     ))}
                   </select>
-                  {showRevert ? <RevertButton onClick={() => setProduct(spec.default)} title={t(M.revert)} /> : revertSlot}
+                  {showRevert ? <RevertButton onClick={revertProduct} title={t(M.revert)} /> : revertSlot}
                 </span>
               </label>,
             )}

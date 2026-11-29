@@ -3,7 +3,7 @@
 // each area through the controller's entry points.
 
 import { resolveKeyAction } from '../../core/keymap'
-import { keyBelongsToTarget } from '../dialogHost'
+import { isElement, keyBelongsToTarget } from '../dialogHost'
 import * as dragOps from './drag'
 import * as placementOps from './placement'
 import type { EditorController } from '../controller'
@@ -246,6 +246,21 @@ export function onKeyDown(ec: EditorController, e: KeyboardEvent): void {
       if (!ec.store.toggleSideGuardMode() && !s.sideGuardMode)
         ec.store.flashViewportHint(s.readOnly ? 'View only: guard openings cannot be edited' : 'Select one conveyor with side guards to edit its openings')
       return
+    case 'part.editor': {
+      // Tab is also how the keyboard moves between controls, so it opens the Part Editor only while no control holds
+      // the focus (a viewport click blurs whatever had it, controller/pointer.ts onPointerDown)
+      if (e.key === 'Tab' && isElement(e.target) && e.target !== e.target.ownerDocument.body && e.target.tagName !== 'CANVAS') return
+      e.preventDefault()
+      if (e.repeat) return
+      if (s.focusedPartId !== null) {
+        ec.closePartScene()
+        return
+      }
+      const one = s.selectedIds.length === 1 ? s.scene.parts.find((p) => p.id === s.selectedIds[0]) : undefined
+      if (one?.type === 'part') ec.openPartScene(one.id)
+      else ec.store.flashViewportHint('Select one custom part to open it in the Part Editor')
+      return
+    }
     case 'snap.live':
       // N: toggle live (part) snap; Shift+N: toggle just the generic face snap (boxes flushing onto
       // neighbour faces) - the declared snaps (conveyor mates, device mounts) stay on the master toggle

@@ -698,7 +698,7 @@ const COMMAND_DEFS: readonly Command[] = [
     // "Part editor", not "scene": a scene is a project's 3D world, and this is a workspace for one part
     id: 'part.openScene',
     label: 'Open Part Editor',
-    group: 'Edit',
+    group: 'Edit', keys: 'part.editor',
     enabled: (ctx) => {
       const part = targetPart(ctx)
       return part !== null && ctx.state.focusedPartId !== part.id
@@ -713,7 +713,7 @@ const COMMAND_DEFS: readonly Command[] = [
   {
     id: 'part.closeScene',
     label: 'Close Part Editor',
-    group: 'Edit',
+    group: 'Edit', keys: 'part.editor',
     enabled: (ctx) => ctx.state.focusedPartId !== null,
     run: ({ controller, store }) => (controller ? controller.closePartScene() : store.exitPartFocus()),
   },

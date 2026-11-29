@@ -103,6 +103,8 @@ export const KEY_BINDINGS = [
   { id: 'edit.paste', mode: 'editor', group: 'Edit', label: 'Paste', keys: ['ctrl+KeyV'], match: 'logical' },
   { id: 'edit.delete', mode: 'editor', group: 'Edit', label: 'Delete', keys: ['Delete', 'Backspace'] },
   { id: 'edit.sideGuards', mode: 'editor', group: 'Edit', label: 'Edit guard openings', keys: ['KeyG'], hint: 'with a conveyor selected: drag along a guard to cut an opening, Delete removes the clicked one, Esc exits' },
+  // Tab only while nothing on the page holds the focus, so Tab still walks the fields and buttons (controller/keyboard.ts)
+  { id: 'part.editor', mode: 'editor', group: 'Edit', label: 'Open / close Part Editor', keys: ['Tab'], hint: 'the selected custom part; double-clicking it in the viewport does the same' },
   { id: 'edit.rename', mode: 'editor', group: 'Edit', label: 'Rename', keys: ['F2'], hint: 'the selected part in the scene tree, or the declaration under the caret in the PLC text' },
   { id: 'edit.goToDefinition', mode: 'editor', group: 'Edit', label: 'Go to definition', keys: ['F12'], hint: 'where the name under the caret in the PLC text is declared' },
   // In the PLC text only. On a Mac Option+arrow moves the caret by a word, so the text keeps these two chords

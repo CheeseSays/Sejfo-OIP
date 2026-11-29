@@ -218,13 +218,20 @@ export function onPointerDown(pp: PointerPress, ec: EditorController, e: Pointer
   // the part being the selection: the pose gizmo on a palletizer inside a "cell" group would never
   // appear. Doubling on the drag branch below would break dragging a
   // group by its body, so the drill-in is its own gesture.
-  const picked = dblClick(pp, ec, e) && rawPick !== null && root !== rawPick ? rawPick : root
+  const dbl = dblClick(pp, ec, e)
+  const picked = dbl && rawPick !== null && root !== rawPick ? rawPick : root
   if (picked) {
     if (e.shiftKey) {
       ec.store.toggleSelect(picked)
       return
     }
     if (s.selectedIds.length === 1 && s.selectedIds[0] === picked) {
+      // a double-click on the selected custom part opens it in the Part Editor. Not while running: opening stops
+      // the run, which a double-click aimed at a part should not do. Inside the editor the part is already open.
+      if (dbl && !s.running && s.focusedPartId === null && s.scene.parts.find((p) => p.id === picked)?.type === 'part') {
+        ec.openPartScene(picked)
+        return
+      }
       // re-grabbing the already-selected part body free-translates it on the
       // camera-facing plane; axis-lock keys constrain it
       if (s.tool === 'move' || s.tool === 'transform') dragOps.beginGizmoDrag(ec, e, 'view', s)

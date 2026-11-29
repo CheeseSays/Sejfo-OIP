@@ -9,7 +9,7 @@
 // Lazy-loaded (React.lazy from the Inspector) so Monaco + its TS worker stay out of the main editor bundle and
 // only download when someone actually opens the editor.
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import * as monaco from 'monaco-editor'
 // monaco 0.54+ ships an exports map that rewrites every subpath as ./* -> ./esm/vs/*.js, so
@@ -256,11 +256,36 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
     if (!locked && current !== undefined && current !== appliedRef.current && !window.confirm(t(M.confirmClose))) return
     onClose()
   }
+  const requestCloseRef = useRef(requestClose)
+  useEffect(() => {
+    requestCloseRef.current = requestClose
+  })
+  const dialogRef = useRef<HTMLDivElement>(null)
 
+  // Escape closes the dialog. Inside it, the dialog's onKeyDown below hears the key after Monaco, which handles it
+  // first when it has a use for it (the suggest list, the find widget, a selection) and stops it there. With focus
+  // outside the dialog, this capture listener takes the key ahead of the editor controller, which would otherwise
+  // read it as "clear the selection" behind the dialog.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' || dialogRef.current?.contains(e.target as Node)) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (!e.repeat) requestCloseRef.current()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+  const onDialogKeyDown = (e: ReactKeyboardEvent): void => {
+    if (e.key !== 'Escape' || e.defaultPrevented) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!e.repeat) requestClose()
+  }
 
   return createPortal(
     <div className="behavior-backdrop" onClick={requestClose}>
-      <div className="behavior-dialog" role="dialog" aria-label={t(M.dialogLabel)} onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} className="behavior-dialog" role="dialog" aria-label={t(M.dialogLabel)} onClick={(e) => e.stopPropagation()} onKeyDown={onDialogKeyDown}>
         <div className="behavior-head">
           <h2>
             {t(M.title)} <span className="behavior-pkg">{pkgName}</span>

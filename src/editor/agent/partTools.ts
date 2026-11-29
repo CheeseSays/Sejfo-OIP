@@ -5,7 +5,7 @@
 // project's own version of it, as an in-app edit does.
 
 import { getPackage, hasPackage, registerPackage } from '../../core/parts/partRegistry'
-import { manifestOfPackage, type PackageManifest, type PartPackage } from '../../core/parts/partPackage'
+import { manifestOfPackage, type PackageManifest, type PartPackage, type PartPackageGeometry, type RigJoint, type RigLink } from '../../core/parts/partPackage'
 import { partFootprint } from '../../core/parts/partGeometry'
 import { drawnElsewhere, emptyBox, growBox, meshLinkBox, parseGlb } from '../../core/glbBox'
 import { qApply, rigWorldPoses, type RigParams } from '../../core/rig/rigPose'
@@ -37,7 +37,8 @@ const APP_OWNED = ['id', 'assets', 'origin', 'sdk'] as const
 const BLANK_BEHAVIOR = ['definePart({', '  params: {},', '  step(ctx) {', '    // ctx.setJoint(name, value), ctx.params.*, ctx.tag(...): get_part_sdk lists the ctx surface', '  },', '})', ''].join('\n')
 
 function packageOrRefuse(ctx: AgentToolContext, id: string): PartPackage {
-  const pkg = knownPackages(ctx.store).find((p) => p.id === id) ?? getPackage(id)
+  // the registry first: it holds this project's version of a built-in, which the app's own copy would hide
+  const pkg = getPackage(id) ?? knownPackages(ctx.store).find((p) => p.id === id)
   if (!pkg) throw new AgentToolError(`no part definition '${id}' (list_catalog lists them; get_scene shows which one a placed part uses)`)
   return pkg
 }
@@ -64,8 +65,14 @@ interface Checked {
 async function checkDraft(manifest: PackageManifest, behavior: string): Promise<Checked> {
   const schema = (await import('../../../packages/part-sdk/manifest.schema.json')).default as Record<string, unknown>
   const problems = checkManifestAgainst(manifest, schema)
-  const r = validatePart(manifest, behavior)
-  return { pkg: r.ok && r.package ? r.package : null, schema: problems, diagnostics: r.diagnostics }
+  try {
+    const r = validatePart(manifest, behavior)
+    return { pkg: r.ok && r.package ? r.package : null, schema: problems, diagnostics: r.diagnostics }
+  } catch (e) {
+    // the bake reads a manifest of the schema's shape, and throws on one that is not (a link with no shape)
+    const message = `the manifest could not be built${problems.length > 0 ? ' (see the schema problems)' : ''}: ${e instanceof Error ? e.message : String(e)}`
+    return { pkg: null, schema: problems, diagnostics: [{ kind: 'package', message }] }
+  }
 }
 
 function refuseUnlessClean(c: Checked, what: string): PartPackage {
@@ -119,13 +126,131 @@ function declarationOf(text: string, symbol: string): string | null {
   return lines.slice(from, end + 1).join('\n')
 }
 
+/** One member of an interface declaration: its lines in the declaration (doc comment included) and the doc's first sentence. */
+interface SdkMember {
+  name: string
+  from: number
+  to: number
+  summary: string
+}
+
+/** The members of an interface in a .d.ts declaration's text (as {@link declarationOf} returns it), in order. */
+function membersOf(decl: string): SdkMember[] {
+  const lines = decl.split('\n')
+  const head = lines.findIndex((l) => /^\s*(export\s+)?(declare\s+)?interface\s/.test(l))
+  if (head < 0) return []
+  const out: SdkMember[] = []
+  let depth = 0
+  let inComment = false
+  let doc: number | null = null
+  let open: { name: string; from: number } | null = null
+  for (let i = head; i < lines.length; i++) {
+    const t = lines[i]!.trim()
+    if (inComment) {
+      if (t.includes('*/')) inComment = false
+      continue
+    }
+    if (t.startsWith('/*')) {
+      if (depth === 1 && !open && doc === null) doc = i
+      if (!t.includes('*/')) inComment = true
+      continue
+    }
+    if (t === '' || t.startsWith('//')) continue
+    if (depth === 1 && !open) {
+      const m = /^(?:readonly\s+)?([A-Za-z_$][\w$]*)\??\s*[(:<]/.exec(t)
+      if (m) open = { name: m[1]!, from: doc ?? i }
+      doc = null
+    }
+    for (const ch of t) depth += '{(['.includes(ch) ? 1 : '})]'.includes(ch) ? -1 : 0
+    if (open && depth === 1) {
+      const comment = lines.slice(open.from, i).join(' ').replace(/\/\*\*|\*\/|^\s*\*|\s\*\s/g, ' ').replace(/\s+/g, ' ').trim()
+      const sentence = /^(.*?[.:])(\s|$)/.exec(comment)?.[1] ?? comment
+      out.push({ name: open.name, from: open.from, to: i, summary: sentence.length > 140 ? `${sentence.slice(0, 137)}...` : sentence })
+      open = null
+    }
+    if (depth <= 0 && i > head) break
+  }
+  return out
+}
+
+/** A declaration longer than this is answered with its member list, since a client cuts a longer result. */
+const SDK_DECLARATION_MAX = 12000
+
+const SDK_FILES = async (): Promise<(readonly [string, string])[]> => {
+  const [index, manifest, global] = await Promise.all([
+    import('../../../packages/part-sdk/index.d.ts?raw'),
+    import('../../../packages/part-sdk/manifest.d.ts?raw'),
+    import('../../../packages/part-sdk/global.d.ts?raw'),
+  ])
+  return [['index.d.ts', index.default], ['manifest.d.ts', manifest.default], ['global.d.ts', global.default]] as const
+}
+
+/** get_part_sdk's `symbol`: a declaration, one member of one (`PartContext.setJoint`), or a bare member name. */
+async function sdkSymbol(asked: string): Promise<string> {
+  const [owner = '', member] = asked.split('.').map((s) => s.replace(/[^A-Za-z0-9_$]/g, ''))
+  const files = await SDK_FILES()
+  const lookup = (name: string): { file: string; decl: string } | null => {
+    for (const [file, text] of files) {
+      const decl = declarationOf(text, name)
+      if (decl) return { file, decl }
+    }
+    return null
+  }
+  const memberText = (decl: string, ms: readonly SdkMember[]): string => ms.map((m) => decl.split('\n').slice(m.from, m.to + 1).join('\n')).join('\n')
+  const found = owner ? lookup(owner) : null
+  if (found && member) {
+    const all = membersOf(found.decl)
+    const hits = all.filter((m) => m.name === member)
+    if (hits.length === 0) throw new AgentToolError(`${owner} has no member '${member}' (it has: ${[...new Set(all.map((m) => m.name))].join(', ') || 'none'})`)
+    return `// @oip/part-sdk ${found.file}, ${owner}.${member}\n${memberText(found.decl, hits)}`
+  }
+  if (found) {
+    if (found.decl.length <= SDK_DECLARATION_MAX) return `// @oip/part-sdk ${found.file}\n${found.decl}`
+    const all = membersOf(found.decl)
+    if (all.length === 0) return `// @oip/part-sdk ${found.file}\n${found.decl.slice(0, SDK_DECLARATION_MAX)}\n// ... (cut at ${SDK_DECLARATION_MAX} characters)`
+    const seen = new Set<string>()
+    const rows = all.filter((m) => !seen.has(m.name) && seen.add(m.name)).map((m) => `  ${m.name}${m.summary ? `: ${m.summary}` : ''}`)
+    return [
+      `// @oip/part-sdk ${found.file}`,
+      `// ${owner} is ${found.decl.length} characters, so this is its member list. Read one with symbol '${owner}.<member>'.`,
+      ...rows,
+    ].join('\n')
+  }
+  // not a declaration: a member of some interface, asked for by its own name
+  const wanted = member ?? owner
+  const owners: string[] = []
+  for (const [file, text] of files) {
+    for (const m of text.matchAll(/^\s*(?:export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)/gm)) {
+      const decl = declarationOf(text, m[1]!)
+      const hits = decl ? membersOf(decl).filter((x) => x.name === wanted) : []
+      if (decl && hits.length > 0) owners.push(`// @oip/part-sdk ${file}, ${m[1]}.${wanted}\n${memberText(decl, hits)}`)
+    }
+  }
+  if (owners.length > 0) return owners.slice(0, 6).join('\n\n')
+  throw new AgentToolError(`no declaration or member named '${asked}' in the Part SDK (definePart, PartContext and the manifest types are the usual entry points)`)
+}
+
+/** The order to make a part in (the make-a-part skill's procedure), for a client that has no skills. */
+const PART_PROCEDURE = [
+  'A part is done when it loads, sits where it should, and a test in a scene shows it doing its job.',
+  '1. Copy before you write: get_part_source the closest built-in and start from its manifest and script.',
+  '2. check_part every draft, then create_part or edit_part_definition. Declare params in definePart; a tag param needs its direction and ST type.',
+  '3. Look at it: add_part, then capture_view from iso and top. Check the model sits inside the footprint and the part faces the flow.',
+  '4. Prove it in a scene: run_test a spec that fails without the part doing its job, confirm it fails with the input withheld, then save_test.',
+  'Read and change a large part by its pieces: get_part_source part and lines, edit_part_definition behaviorEdits, links and joints.',
+]
+
+/** The no-argument answer names a guide section longer than this with its size, so an agent asks for a part of it. */
+const SDK_SECTION_LARGE = 15000
+
 export const getPartSdk: AgentTool = {
   name: 'get_part_sdk',
   description:
     'Read the Part SDK, for writing or changing a part definition. No arguments: the authoring guide\'s table of ' +
     'contents. `section`: one section of the guide (a heading, or part of one: "Params", "Tier 1", "ctx members"). ' +
-    '`symbol`: the TypeScript declaration of one SDK name (definePart, PartContext, RigLink, SnapSpec, ParamSpec...). ' +
-    'For a worked example, get_part_source any built-in part.',
+    '`symbol`: the TypeScript declaration of one SDK name (definePart, PartDefinition, GeometryBuilder, SnapSpec, RigJoint...), ' +
+    'or one member of an interface as `PartContext.sense` or just `sense`. A declaration too long to send whole ' +
+    '(PartContext, ParamSpec, RigLink) answers with its member list. For a worked example, get_part_source any built-in part.',
   inputSchema: {
     type: 'object',
     properties: { section: { type: 'string' }, symbol: { type: 'string' } },
@@ -134,26 +259,23 @@ export const getPartSdk: AgentTool = {
   run: async (_ctx, args) => {
     const section = optStr(args, 'section')?.trim()
     const symbol = optStr(args, 'symbol')?.trim()
-    if (symbol) {
-      const [index, manifest, global] = await Promise.all([
-        import('../../../packages/part-sdk/index.d.ts?raw'),
-        import('../../../packages/part-sdk/manifest.d.ts?raw'),
-        import('../../../packages/part-sdk/global.d.ts?raw'),
-      ])
-      for (const [file, text] of [['index.d.ts', index.default], ['manifest.d.ts', manifest.default], ['global.d.ts', global.default]] as const) {
-        const decl = declarationOf(text, symbol)
-        if (decl) return `// @oip/part-sdk ${file}\n${decl.length > 12000 ? `${decl.slice(0, 12000)}\n// ... (cut at 12000 characters)` : decl}`
-      }
-      throw new AgentToolError(`no declaration named '${symbol}' in the Part SDK (definePart, PartContext and the manifest types are the usual entry points)`)
-    }
+    if (symbol) return sdkSymbol(symbol)
     const guide = (await import('../../../docs/part-authoring-guide.md?raw')).default
     const lines = guide.split('\n')
     const heads = headings(lines)
+    const sizeOf = (i: number): number => {
+      const end = heads.slice(i + 1).find((n) => n.depth <= heads[i]!.depth)
+      return lines.slice(heads[i]!.at, end ? end.at : lines.length).join('\n').length
+    }
     if (!section) {
+      const large = Object.fromEntries(heads.map((h, i) => [h.title, sizeOf(i)] as const).filter(([, n]) => n > SDK_SECTION_LARGE))
       return {
         guide: 'docs/part-authoring-guide.md',
         sections: heads.map((h) => `${h.depth === 3 ? '  ' : ''}${h.title}`),
+        // characters: one of these is better read a sub-section at a time
+        large,
         next: 'get_part_sdk({ section }) reads one; get_part_source shows any built-in part as an example.',
+        procedure: PART_PROCEDURE,
       }
     }
     const q = section.toLowerCase().replace(/^#+\s*/, '')
@@ -175,31 +297,148 @@ export const getPartSource: AgentTool = {
     'are summarized by size), the behavior script, the params the script declares, its footprint at default params, ' +
     'whether it is a built-in, this project\'s own, or this project\'s version of a built-in, and which placed parts use it. ' +
     "When the project folder builds the part from a part.js, `partJs` holds that source and the command that builds it: " +
-    'the manifest and behavior are then its output.',
+    'the manifest and behavior are then its output. A large definition (a conveyor is 50 to 100 thousand characters) ' +
+    'answers with its outline instead: the manifest less its geometry, the rig\'s link and joint names, and the ' +
+    "script's length. `part` reads one piece: 'behavior' is the script as plain text (all of it, or `lines: [from, to]`, " +
+    "1-based), 'manifest' the whole manifest, 'outline' the outline, 'all' everything whatever its size.",
   inputSchema: {
     type: 'object',
-    properties: { id: { type: 'string', description: 'package id, from list_catalog or a placed part\'s package' } },
+    properties: {
+      id: { type: 'string', description: 'package id, from list_catalog or a placed part\'s package' },
+      part: { type: 'string', enum: ['outline', 'manifest', 'behavior', 'all'] },
+      lines: { type: 'array', items: { type: 'integer', minimum: 1 }, minItems: 2, maxItems: 2, description: "with part 'behavior': the first and last line to read" },
+    },
     required: ['id'],
     additionalProperties: false,
   },
   run: (ctx, args) => {
     const pkg = packageOrRefuse(ctx, str(args, 'id'))
+    const which = optStr(args, 'part')
+    if (which !== undefined && !['outline', 'manifest', 'behavior', 'all'].includes(which)) throw new AgentToolError("'part' must be one of: outline, manifest, behavior, all")
+    if (args.lines !== undefined && which !== 'behavior') throw new AgentToolError("'lines' goes with part: 'behavior'")
+    if (which === 'behavior') return behaviorLines(pkg.behavior, args.lines)
+    const manifest = readableManifest(pkg)
+    if (which === 'manifest') return manifest
     const s = ctx.store.getState()
     const builtIn = s.bundledPackages.some((p) => p.id === pkg.id)
     const inLibrary = s.userPackages.some((p) => p.id === pkg.id)
+    const size = pkg.behavior.length + JSON.stringify(manifest.geometry ?? null).length
+    const outline = which === 'outline' || (which === undefined && size > SOURCE_WHOLE_MAX)
     return {
       id: pkg.id,
       name: pkg.name,
       kind: builtIn ? (inLibrary ? "this project's version of a built-in" : 'built-in (an edit makes this project\'s own version)') : inLibrary ? "this project's part" : 'embedded in the scene',
-      manifest: readableManifest(pkg),
-      behavior: pkg.behavior,
-      params: pkg.params,
+      ...(outline
+        ? {
+            outline: `the geometry and the script are ${size} characters, so they are outlined here. part: 'behavior' reads the script (lines: [from, to] for a piece of it), part: 'manifest' the whole manifest.`,
+            manifest: { ...manifest, geometry: geometryOutline(pkg) },
+            behavior: { lines: pkg.behavior.split('\n').length, characters: pkg.behavior.length },
+          }
+        : { manifest, behavior: pkg.behavior }),
+      // the outline names the params; get_package has each one in full
+      params: outline ? Object.keys(pkg.params) : pkg.params,
       footprint: footprintOf(pkg),
       placed: s.scene.parts.filter((p) => p.type === 'part' && (p as SdkPart).packageId === pkg.id).map((p) => p.id),
       ...partJsOf(pkg.id),
     }
   },
 }
+
+/** get_part_source answers with an outline when the geometry and the script together are longer than this (characters). */
+const SOURCE_WHOLE_MAX = 24000
+
+/** The script, or its lines `from` to `to` (1-based, inclusive), as plain text. */
+function behaviorLines(behavior: string, range: unknown): string {
+  if (range === undefined) return behavior
+  if (!Array.isArray(range) || range.length !== 2 || !range.every((n) => Number.isInteger(n) && n >= 1) || range[1] < range[0]) {
+    throw new AgentToolError("'lines' must be [from, to], whole numbers from 1 with to >= from")
+  }
+  const lines = behavior.split('\n')
+  if (range[0] > lines.length) throw new AgentToolError(`the script has ${lines.length} lines`)
+  return lines.slice(range[0] - 1, range[1]).join('\n')
+}
+
+/** A geometry by its names: what an agent needs to pick the link or joint to read or change. */
+function geometryOutline(pkg: PartPackage): Record<string, unknown> {
+  const g = pkg.geometry
+  if (g.kind !== 'rig') return { kind: g.kind }
+  const marks = (l: RigLink): string => [l.shape.kind, l.parent ? `under ${l.parent}` : '', l.beam ? 'beam' : '', l.zone ? 'zone' : ''].filter(Boolean).join(', ')
+  return {
+    kind: 'rig',
+    links: g.links.map((l) => `${l.name} (${marks(l)})`),
+    joints: g.joints.map((j) => `${j.name} (${j.type}, drives ${j.link})`),
+    ...(g.bounds ? { bounds: g.bounds } : {}),
+  }
+}
+
+// ── a change given as its pieces ───────────────────────────────────────────────────────────────────
+
+/**
+ * `behaviorEdits` applied to `text`: each `{ old, new }` replaces the one place `old` occurs. A big script changes by
+ * the lines that differ, where `behavior` would send all of it back. Undefined when the call gives none.
+ */
+function editedBehavior(text: string | undefined, args: Record<string, unknown>): string | undefined {
+  const edits = args.behaviorEdits
+  if (edits === undefined) return undefined
+  if (args.behavior !== undefined) throw new AgentToolError("give 'behavior' (the whole script) or 'behaviorEdits' (changes to it), not both")
+  if (text === undefined) throw new AgentToolError("'behaviorEdits' changes an existing part's script: give its 'id'")
+  if (!Array.isArray(edits) || edits.length === 0) throw new AgentToolError("'behaviorEdits' must be a non-empty array of { old, new }")
+  let out = text
+  edits.forEach((e: unknown, i) => {
+    const { old, new: next } = (typeof e === 'object' && e !== null ? e : {}) as { old?: unknown; new?: unknown }
+    if (typeof old !== 'string' || old === '' || typeof next !== 'string') throw new AgentToolError(`behaviorEdits[${i}] needs 'old' (text of the script, not empty) and 'new'`)
+    // a script saved on Windows may hold CRLF, which an `old` copied through a client rarely does
+    const find = out.includes(old) || !out.includes('\r\n') ? old : old.replace(/\r?\n/g, '\r\n')
+    const count = out.split(find).length - 1
+    if (count === 0) throw new AgentToolError(`behaviorEdits[${i}].old is not in the script: copy it exactly, with its indentation (get_part_source part: 'behavior')`)
+    if (count > 1) throw new AgentToolError(`behaviorEdits[${i}].old occurs ${count} times in the script: include more of the text around it, so it names one place`)
+    out = out.replace(find, () => (find === old ? next : next.replace(/\r?\n/g, '\r\n')))
+  })
+  return out
+}
+
+/**
+ * `links` and `joints` merged into a rig by name: a field given replaces that field of the link or joint, null drops
+ * it, and a name the rig lacks adds a new one. A rig of many links changes by the link that differs. Undefined when
+ * the call gives neither.
+ */
+function patchedGeometry(geometry: PartPackageGeometry | undefined, args: Record<string, unknown>, manifestGiven: Partial<PackageManifest>): PartPackageGeometry | undefined {
+  if (args.links === undefined && args.joints === undefined) return undefined
+  if ('geometry' in manifestGiven) throw new AgentToolError("give 'manifest.geometry' (the whole geometry) or 'links' / 'joints' (changes to it), not both")
+  if (!geometry) throw new AgentToolError("'links' and 'joints' change an existing part's rig: give its 'id'")
+  if (geometry.kind !== 'rig') throw new AgentToolError("this part builds its geometry in code (geometry()), so it has no links or joints to change")
+  const merge = <T extends { name: string }>(key: 'links' | 'joints', have: readonly T[], needs: string): T[] => {
+    const given = args[key]
+    if (given === undefined) return [...have]
+    if (!Array.isArray(given) || given.length === 0) throw new AgentToolError(`'${key}' must be a non-empty array of objects, each with a 'name'`)
+    const out = [...have]
+    given.forEach((g: unknown, i) => {
+      const patch = (typeof g === 'object' && g !== null && !Array.isArray(g) ? g : {}) as Record<string, unknown>
+      if (typeof patch.name !== 'string' || patch.name === '') throw new AgentToolError(`${key}[${i}] needs a 'name'`)
+      const at = out.findIndex((x) => x.name === patch.name)
+      if (at < 0 && !(needs in patch)) {
+        throw new AgentToolError(`the rig has no ${key.slice(0, -1)} '${patch.name}' (it has: ${out.map((x) => x.name).join(', ') || 'none'}); a new one needs '${needs}' and the rest of its fields`)
+      }
+      const next = { ...(at >= 0 ? out[at] : {}), ...patch } as Record<string, unknown>
+      for (const k of Object.keys(next)) if (next[k] === null) delete next[k]
+      if (at >= 0) out[at] = next as unknown as T
+      else out.push(next as unknown as T)
+    })
+    return out
+  }
+  return { ...geometry, links: merge<RigLink>('links', geometry.links, 'shape'), joints: merge<RigJoint>('joints', geometry.joints, 'link') }
+}
+
+/** The properties check_part and edit_part_definition share for a change given as its pieces. */
+const PIECE_PROPERTIES = {
+  behaviorEdits: {
+    type: 'array',
+    description: 'changes to the script, in place of `behavior`: each `old` is text that occurs once in it, replaced by `new`',
+    items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'], additionalProperties: false },
+  },
+  links: { type: 'array', description: "rig links to change, by `name`: a field given replaces that link's field, null drops it; a new name adds a link", items: { type: 'object' } },
+  joints: { type: 'array', description: 'rig joints to change, by `name`, as `links`', items: { type: 'object' } },
+} as const
 
 /**
  * get_part_source's `partJs` for a part the project folder builds from a part.js: its text, and how to build it. The
@@ -228,14 +467,16 @@ export const checkPart: AgentTool = {
     'Check a part definition draft without keeping it: the manifest against the SDK schema (a misspelt field the ' +
     'app would silently IGNORE), then the app\'s own bake (the behavior runs once in the determinism sandbox; the ' +
     'rig, params and snap references are checked). Give `id` to start from an existing part and override its ' +
-    '`behavior` and/or `manifest` fields; or give a whole new `manifest` and `behavior`. Returns the problems with ' +
-    'line numbers, and on success the params the script declares.',
+    '`behavior` and/or `manifest` fields, or change it by its pieces as edit_part_definition does (`behaviorEdits`, ' +
+    '`links`, `joints`); or give a whole new `manifest` and `behavior`. Returns the problems with line numbers, and ' +
+    'on success the names of the params the script declares (get_package has each in full).',
   inputSchema: {
     type: 'object',
     properties: {
       id: { type: 'string', description: 'an existing part to start from' },
       manifest: { type: 'object', description: 'manifest fields: name, category, geometry, snap, conveyor, commsParam, holds, materials' },
       behavior: { type: 'string', description: 'the behavior script: a definePart({...}) call' },
+      ...PIECE_PROPERTIES,
     },
     additionalProperties: false,
   },
@@ -243,16 +484,17 @@ export const checkPart: AgentTool = {
     const id = optStr(args, 'id')
     const base = id ? packageOrRefuse(ctx, id) : null
     const patch = optObj(args, 'manifest') ?? {}
-    const behavior = optStr(args, 'behavior') ?? base?.behavior
+    const behavior = editedBehavior(base?.behavior, args) ?? optStr(args, 'behavior') ?? base?.behavior
     if (behavior === undefined) throw new AgentToolError("give 'behavior' (or an 'id' to start from)")
-    const manifest = { id: 'user.draft', name: 'Draft', ...(base ? manifestOfPackage(base) : {}), ...patch } as PackageManifest
-    if (!manifest.geometry) throw new AgentToolError("a new part's manifest needs 'geometry' (get_part_sdk 'Geometry, tier by tier')")
+    const geometry = patchedGeometry(base?.geometry, args, patch)
+    const manifest = { id: 'user.draft', name: 'Draft', ...(base ? manifestOfPackage(base) : {}), ...patch, ...(geometry ? { geometry } : {}) } as PackageManifest
+    if (!manifest.geometry) throw new AgentToolError("a new part's manifest needs 'geometry' (get_part_sdk section 'Code or a model? Decide first')")
     const c = await checkDraft(manifest, behavior)
     return {
       ok: c.pkg !== null && c.schema.length === 0,
       ...(c.schema.length > 0 ? { schema: c.schema } : {}),
       ...(c.diagnostics.length > 0 ? { diagnostics: c.diagnostics } : {}),
-      ...(c.pkg ? { params: c.pkg.params } : {}),
+      ...(c.pkg ? { params: Object.keys(c.pkg.params) } : {}),
     }
   },
 }
@@ -301,7 +543,7 @@ export const createPart: AgentTool = {
     const pkg = refuseUnlessClean(await checkDraft(manifest, optStr(args, 'behavior') ?? BLANK_BEHAVIOR), `'${name}'`)
     registerPackage(pkg, true)
     ctx.store.addUserPackage(pkg)
-    return { id: pkg.id, name: pkg.name, params: pkg.params, footprint: footprintOf(pkg) }
+    return { id: pkg.id, name: pkg.name, params: Object.keys(pkg.params), footprint: footprintOf(pkg) }
   },
 }
 
@@ -309,13 +551,15 @@ export const editPartDefinition: AgentTool = {
   name: 'edit_part_definition',
   description:
     'Change a part definition: its `behavior` script and/or `manifest` fields (name, category, geometry, snap, ' +
-    'conveyor, commsParam, holds, materials; a field given replaces that field whole). Checked as check_part checks ' +
+    'conveyor, commsParam, holds, materials; a field given replaces that field whole). A large script or rig is ' +
+    'changed by its pieces instead: `behaviorEdits` replaces text in the script, and `links` / `joints` change rig ' +
+    'links and joints by name. Checked as check_part checks ' +
     'it and refused with the problems otherwise. Every placed part of this definition follows. One undo step. ' +
     "Changing a built-in makes this project's own version of it; other projects keep the app's. A part built from a " +
     'part.js (get_part_source says) is edited in its part.js instead: this tool changes only the build output, and says so.',
   inputSchema: {
     type: 'object',
-    properties: { id: { type: 'string' }, behavior: { type: 'string' }, manifest: { type: 'object' } },
+    properties: { id: { type: 'string' }, behavior: { type: 'string' }, manifest: { type: 'object' }, ...PIECE_PROPERTIES },
     required: ['id'],
     additionalProperties: false,
   },
@@ -323,9 +567,10 @@ export const editPartDefinition: AgentTool = {
     assertEditable(ctx.store)
     const pkg = packageOrRefuse(ctx, str(args, 'id'))
     const patch = manifestPatch(args)
-    const behavior = optStr(args, 'behavior')
-    if (behavior === undefined && Object.keys(patch).length === 0) throw new AgentToolError("give 'behavior', 'manifest' or both")
-    const next = refuseUnlessClean(await checkDraft({ ...manifestOfPackage(pkg), ...patch }, behavior ?? pkg.behavior), `the change to '${pkg.name}'`)
+    const behavior = editedBehavior(pkg.behavior, args) ?? optStr(args, 'behavior')
+    const geometry = patchedGeometry(pkg.geometry, args, patch)
+    if (behavior === undefined && Object.keys(patch).length === 0 && !geometry) throw new AgentToolError("give a change: 'behavior' or 'behaviorEdits', 'manifest', 'links' or 'joints'")
+    const next = refuseUnlessClean(await checkDraft({ ...manifestOfPackage(pkg), ...patch, ...(geometry ? { geometry } : {}) }, behavior ?? pkg.behavior), `the change to '${pkg.name}'`)
     const wasLibrary = ctx.store.getState().userPackages.some((p) => p.id === pkg.id)
     ctx.store.commitPackage(`${AGENT_LABEL}: edit part ${next.name}`, next)
     const error = ctx.store.getState().packageBuildErrors[pkg.id]
@@ -333,7 +578,8 @@ export const editPartDefinition: AgentTool = {
     const source = partSourceInFolder(next.id)
     return {
       id: next.id,
-      params: next.params,
+      // by name: a conveyor's declarations are 18,000 characters, and get_package has them
+      params: Object.keys(next.params),
       footprint: footprintOf(next),
       placed: ctx.store.getState().scene.parts.filter((p) => p.type === 'part' && (p as SdkPart).packageId === next.id).length,
       ...(wasLibrary ? {} : { note: "this project now has its own version of this part" }),

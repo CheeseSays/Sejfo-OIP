@@ -90,8 +90,10 @@ export function packageMaterialColor(pkgId: string | null, material: string): [n
 }
 
 // The web of a dressing this tick: from the roll (the named link's pose as the rig was last posed, so the web
-// leaves the roll where it is drawn) to the corner of the dressing it trails back to. Null on the first tick a
-// roll is seen, before there is a direction of travel to trail.
+// leaves the roll where it is drawn) to the corner of the dressing it trails back to. The roll's travel is taken in
+// the load's frame, so the web trails the same way whether the roll goes round a standing load (a rotary arm) or
+// the load turns in front of a standing roll (a turntable). Null on the first tick a roll is seen, and while
+// neither moves, when there is no direction of travel to trail.
 export function filmWeb(
   rigs: readonly RigInstance[],
   webRollPrev: WeakMap<BehaviorRecord, [number, number]>,
@@ -108,17 +110,13 @@ export function filmWeb(
   const d = qApply([p[o + 3]!, p[o + 4]!, p[o + 5]!, p[o + 6]!], web.offset)
   const roll: [number, number] = [p[o]! + d[0], p[o + 2]! + d[2]]
   const y0 = p[o + 1]! + d[1]
-  const prev = webRollPrev.get(b)
-  webRollPrev.set(b, roll)
-  if (!prev || (prev[0] === roll[0] && prev[1] === roll[1])) return null
   // into the anchor's frame to find the corner, and back out to draw it
   const inv = qConjugate(anchor.quat)
-  const local = (x: number, z: number): [number, number] => {
-    const v = qApply(inv, [x - anchor.pos[0], 0, z - anchor.pos[2]])
-    return [v[0], v[2]]
-  }
-  const r = local(roll[0], roll[1])
-  const q = local(prev[0], prev[1])
+  const v = qApply(inv, [roll[0] - anchor.pos[0], 0, roll[1] - anchor.pos[2]])
+  const r: [number, number] = [v[0], v[2]]
+  const q = webRollPrev.get(b)
+  webRollPrev.set(b, r)
+  if (!q || (q[0] === r[0] && q[1] === r[1])) return null
   const corner = webCorner(film, r, [r[0] - q[0], r[1] - q[1]])
   const w = qApply(anchor.quat, [corner[0], 0, corner[1]])
   return { from: roll, to: [anchor.pos[0] + w[0], anchor.pos[2] + w[2]], y0, y1: y0 + web.height }

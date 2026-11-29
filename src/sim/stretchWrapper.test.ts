@@ -319,3 +319,66 @@ describe('stretch wrapper', () => {
     w.dispose()
   })
 })
+
+// A turntable wrapper turns the load in front of a roll that stands still. The web is found from the roll's travel in
+// the load's frame, so it has to show here too, where the roll never moves in the world.
+describe('film web on a turntable', () => {
+  it('runs from the standing roll to a corner of the turning load', () => {
+    const pallet = loadExample('pallet')
+    const box = loadExample('box')
+    const turntable = buildPackage(
+      {
+        id: 'acme.turntable-wrapper',
+        name: 'Turntable Wrapper',
+        geometry: {
+          kind: 'rig',
+          links: [
+            { name: 'top', shape: { kind: 'box', size: [1.6, 0.1, 1.6] }, offset: [0, -0.05, 0] },
+            { name: 'turn', shape: { kind: 'frame' }, offset: [0, 0, 0], grip: { zone: { size: [1.6, 2, 1.6], offset: [0, 1, 0] } } },
+            { name: 'roll', shape: { kind: 'frame' }, offset: [1.2, 0.1, 0] },
+            { name: 'station', hidden: true, collision: 'none', shape: { kind: 'box', size: [1.4, 1.8, 1.4] }, offset: [0, 0.9, 0], zone: { size: [1.4, 1.8, 1.4] } },
+          ],
+          joints: [{ name: 'turn', link: 'turn', type: 'revolute', axis: [0, 1, 0], min: -Math.PI, max: Math.PI }],
+          bounds: { length: 1.6, width: 1.6, top: 2 },
+        },
+        materials: [{ id: 'film', color: [0.7, 0.8, 0.9] }],
+      },
+      `let a = 0
+       definePart({
+         grippers: ['turn'],
+         step(ctx) {
+           if (ctx.zone('station') === 0) return
+           ctx.grips.turn = true
+           a += ctx.dt
+           if (a > Math.PI) a -= 2 * Math.PI
+           ctx.setJoint('turn', a)
+           ctx.dress('station', { id: 'film', material: 'film', upTo: 1, web: { link: 'roll', offset: [0, 0, 0], height: 0.5 } })
+         },
+       })`,
+    )
+    const res = validateScene({
+      version: SCENE_VERSION,
+      packages: [turntable, buildPackage(pallet.manifest, pallet.behavior), buildPackage(box.manifest, box.behavior)],
+      parts: [{ id: 'wrap', type: 'part', packageId: 'acme.turntable-wrapper', position: [0, DECK_Y, 0], rotationY: 0, params: {} }, ...load(0)],
+    })
+    if (!res.ok) throw new Error(`scene invalid: ${res.errors.join('; ')}`)
+    const w = new SimWorld(Jolt, res.scene)
+    const webs: NonNullable<FrameDressing['web']>[] = []
+    for (let s = 0; s < 10 * 60; s++) {
+      w.step()
+      const web = palletWrap(w)?.web
+      if (web) webs.push(web)
+    }
+    const film = palletWrap(w)
+    expect(film).toBeDefined()
+    expect(webs.length).toBeGreaterThan(60 * 8)
+    const corner = Math.hypot(film!.max[0], film!.max[2])
+    for (const web of webs) {
+      // from the roll, which stands 1.2 m out on +X, to a corner of the film, which turns with the load
+      expect(web.from[0]).toBeCloseTo(1.2, 3)
+      expect(web.from[1]).toBeCloseTo(0, 3)
+      expect(Math.hypot(web.to[0], web.to[1])).toBeCloseTo(corner, 1)
+    }
+    w.dispose()
+  })
+})

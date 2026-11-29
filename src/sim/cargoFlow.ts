@@ -46,7 +46,8 @@ export class CargoFlow {
   private unitsPending = true
   /** unit loads rebuilt mid-run (an edit while running), to be seeded again at the next step */
   private readonly unitsRebuilt = new Set<string>()
-  /** where each wrapping behavior's film roll stood last tick (world x/z), which says which way it is travelling.
+  /** where each wrapping behavior's film roll stood last tick (x/z in its load's frame), which says which way it is
+   *  passing the load.
    *  Weak, so a record a rebuild replaced is not kept for the rest of the run. */
   private readonly webRollPrev = new WeakMap<BehaviorRecord, [number, number]>()
   /** line completions (items removed by a despawner) and their summed cycle time, for measurements() */

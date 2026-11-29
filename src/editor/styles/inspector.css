@@ -188,8 +188,8 @@
   text-overflow: ellipsis;
 }
 
-/* what can be done with the selection itself (a custom part's Open as Scene, Edit behavior, ...): icon buttons at
-   the band's right end, the same glyphs as the part's Scene dock row (inspector/header.tsx) */
+/* what can be done with the selection itself (a custom part's Open Part Editor, Edit Behavior, ...): icon buttons at
+   the band's right end (inspector/header.tsx, inspector/rig.tsx PartActions) */
 .inspector-head-actions {
   display: flex;
   flex: none;
@@ -216,7 +216,7 @@
   background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));
 }
 
-/* Open as Scene while the part is the open scene: pressed, and a click closes it */
+/* Open Part Editor while this part is open in it: pressed, and a click closes it */
 .inspector-head-action[aria-pressed='true'] {
   color: var(--accent);
   border-color: var(--line);

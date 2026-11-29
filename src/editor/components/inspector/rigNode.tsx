@@ -742,7 +742,7 @@ export function RigNodePanel({
       <InspectorHeader
         title={link.name}
         tooltip={t(M.nodeOf, { part: partDisplayName(part, [part]) })}
-        actions={<PartActions part={part} focused={focused} />}
+        actions={<PartActions part={part} focused={focused} readOnly={store.getState().readOnly} />}
       />
       {/* the part's own state, as on the part's Inspector: the node is an edit of the same definition */}
       <PartStatus part={part} store={store} controller={controller} buildError={buildError} />

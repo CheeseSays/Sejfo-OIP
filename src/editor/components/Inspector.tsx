@@ -457,7 +457,7 @@ function InspectorBody({ store, state, controller, packageThumbnails }: Inspecto
         icon={def.glyph ? { glyph: def.glyph } : { src: thumb }}
         actions={
           !multi && part.type === 'part' ? (
-            <PartActions part={part as SdkPart} focused={state.focusedPartId === part.id} />
+            <PartActions part={part as SdkPart} focused={state.focusedPartId === part.id} readOnly={state.readOnly} />
           ) : undefined
         }
       />

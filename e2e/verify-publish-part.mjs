@@ -101,11 +101,28 @@ await page.route('https://api.github.com/**', github)
 await page.route('https://signin.openindustryproject.org/**', signin)
 
 const dialog = page.locator('[data-testid="publish-part"]')
-const publishButton = page.getByRole('button', { name: 'Publish to Part Library…' })
+// Publish is in the Inspector header's "⋯" menu (inspector/rig.tsx PartActions)
+const moreButton = page.locator('[data-testid="part-actions-more"]')
+const publishItem = page.locator('[data-testid="part-action-part.publish"]')
+/** How many Publish items the selected part's "⋯" menu holds, retried while the Inspector catches up. Leaves the menu closed. */
+const publishOffered = async (want) => {
+  let n = -1
+  for (let i = 0; i < 10 && n !== want; i++) {
+    if (i > 0) await page.waitForTimeout(300)
+    await moreButton.waitFor({ timeout: 10000 })
+    await moreButton.click()
+    await page.locator('.ctx-menu').waitFor({ timeout: 5000 })
+    n = await publishItem.count()
+    await page.keyboard.press('Escape')
+    await page.locator('.ctx-menu').waitFor({ state: 'detached', timeout: 5000 })
+  }
+  return n
+}
 const openFor = async (partId) => {
   await page.evaluate((id) => window.__oip.store.select(id), partId)
-  await publishButton.waitFor({ timeout: 10000 })
-  await publishButton.click()
+  await moreButton.waitFor({ timeout: 10000 })
+  await moreButton.click()
+  await publishItem.click({ timeout: 10000 })
   await dialog.waitFor({ timeout: 10000 })
 }
 
@@ -145,10 +162,9 @@ try {
   // ── 1. on the project's own parts only ─────────────────────────────────────────────────────────
   await page.evaluate(() => window.__oip.store.select('builtin_1'))
   await page.locator('.inspector-head-action').first().waitFor({ timeout: 10000 })
-  check('a built-in part has no Publish command', (await publishButton.count()) === 0)
+  check('a built-in part has no Publish command', (await publishOffered(0)) === 0)
   await page.evaluate(() => window.__oip.store.select('mine_1'))
-  await publishButton.waitFor({ timeout: 10000 }).catch(() => {})
-  check("the project's own part has it", (await publishButton.count()) === 1)
+  check("the project's own part has it", (await publishOffered(1)) === 1)
 
   // ── 2. the local checks, and what Submit waits for ─────────────────────────────────────────────
   await openFor('mine_1')
@@ -190,7 +206,8 @@ try {
   // ── 5. reopened, it reads where the submission stands ───────────────────────────────────────────
   await page.keyboard.press('Escape')
   await dialog.waitFor({ state: 'detached', timeout: 10000 })
-  await publishButton.click()
+  await moreButton.click()
+  await publishItem.click({ timeout: 10000 })
   await dialog.waitFor({ timeout: 10000 })
   await dialog.locator('[data-testid="publish-state"][data-state="inReview"]').waitFor({ timeout: 10000 }).catch(() => {})
   check('reopened, it reads the pull request and what the checks said', (await dialog.locator('[data-testid="publish-status"]').innerText()).includes('The checks passed'))

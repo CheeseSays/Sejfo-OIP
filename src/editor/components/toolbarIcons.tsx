@@ -87,10 +87,10 @@ export function SettingsIcon() {
 }
 
 // ── menus ─────────────────────────────────────────────────────────────────────────────────────────
-export function OverflowIcon() {
+export function OverflowIcon({ size = 16 }: IconSize) {
   // three dots - the "more actions" overflow menu
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <svg {...dims(size)} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
       <circle cx="3" cy="8" r="1.5" />
       <circle cx="8" cy="8" r="1.5" />
       <circle cx="13" cy="8" r="1.5" />
@@ -352,6 +352,19 @@ export function ScriptIcon() {
   return (
     <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false">
       <path d="M5.3 4.2 1.5 8l3.8 3.8 1.1-1.1L3.7 8l2.7-2.7zm5.4 0L14.5 8l-3.8 3.8-1.1-1.1L12.3 8 9.6 5.3z" />
+    </svg>
+  )
+}
+
+/**
+ * "Open in External Editor": a page with a pencil. Not the box-and-arrow ExternalLinkIcon, which in a panel's header
+ * reads as popping that panel out.
+ */
+export function EditFileIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false">
+      <path d="M3 1h6.2L13 4.8V8h-1.5V5.5h-3v-3h-4v11H7V15H3z" />
+      <path d="M8 15v-2.2l5-5 2.2 2.2-5 5z" />
     </svg>
   )
 }

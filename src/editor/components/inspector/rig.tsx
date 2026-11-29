@@ -7,11 +7,14 @@ import { partDiagnosticsFor, partDiagnosticsRev, subscribePartDiagnostics } from
 import { getPackage, listPackages } from '../../../core/parts/partRegistry'
 import { categoryOrder, packageCategory, PART_CATEGORIES } from '../../../core/parts/partCategory'
 import { TextField } from './fields'
-import { commandEnabledOn, getCommand, runCommandOn } from '../../commands'
+import { commandChord, commandDisabledReason, commandEnabledOn, getCommand, runCommandOn } from '../../commands'
+import { partCommandIds } from '../../partCommands'
+import { DESKTOP_SHELL } from '../../desktop/desktopMenuBridge'
 import { preloadBehaviorEditor } from '../behaviorEditorChunk'
 import type { EditorStore } from '../../store/store'
 import type { EditorController } from '../../controller'
-import { CopyIcon, ExportIcon, ExternalLinkIcon, FolderIcon, SceneIcon, ScriptIcon, ShareIcon } from '../toolbarIcons'
+import { EditFileIcon, OverflowIcon, SceneIcon, ScriptIcon } from '../toolbarIcons'
+import { ContextMenu, type MenuItem } from './menu'
 import { builtInsUpdated } from '../../store/storePackages'
 import { builtInUpdateChoices, builtInUpdatedText } from '../builtInUpdate'
 import { editedSinceCopied, variantBase } from '../../../core/builtInVersion'
@@ -32,7 +35,11 @@ const M = defineMessages('inspector.rig', {
   closeScene: 'Close Part Editor: back to the full scene',
   openScene: 'Open Part Editor',
   openSceneRig: 'Open Part Editor: its {links} nodes and {joints} joints become rows in the Scene dock',
-  editBehavior: "Edit Behavior: the part's script, run every simulation step (ctx.setJoint, params, sensors…)",
+  editBehavior: "Edit Behavior: the part's script, which drives it while the simulation runs (ctx.setJoint, params, sensors…)",
+  partEditor: 'Part Editor',
+  more: 'More part actions',
+  viewOnly: 'View only: editing is disabled on this link',
+  withChord: '{tip} ({chord})',
   saveAsNew: 'Save as New Part: a copy of this part under its own name, to change beside the original. Placed parts are unchanged',
   openExternal: "Open in External Editor: this part's behavior.js from the project folder, in your own editor. What you save there comes back into the app",
   reveal: 'Reveal in Folder: behavior.js in the file manager',
@@ -164,47 +171,98 @@ export function PartStatus({ part, store, controller, buildError }: { part: SdkP
   )
 }
 
+/** The commands used often enough to be icons in the header row. The rest go in its "⋯" menu. */
+const ROW_ICONS: Record<string, () => ReactNode> = {
+  'part.openScene': () => <SceneIcon />,
+  'part.closeScene': () => <SceneIcon />,
+  'part.editBehavior': () => <ScriptIcon />,
+  'part.openExternal': () => <EditFileIcon />,
+}
+
+/** The commands that stay, greyed, when they cannot run. The rest are left out where they cannot apply. */
+const ALWAYS_SHOWN = new Set(['part.openScene', 'part.closeScene', 'part.editBehavior', 'part.saveAsNew'])
+
 /**
- * What can be done with a custom part, as icon buttons for the Inspector header's right end (InspectorHeader
- * `actions`), the same glyphs as its Scene dock row. Each is a command (commands.ts part.*), aimed at this part:
- * Open Part Editor (pressed, and closing it, while the part is open in it), Edit Behavior, and on the desktop Open
- * in External Editor and, for a part whose files are in the project folder, Reveal in Folder - the last two left out
- * where they cannot apply rather than greyed. A failure flashes over the viewport, as from every surface.
+ * What can be done with a custom part, for the Inspector header's right end (InspectorHeader `actions`): the commands
+ * of partCommandIds, in its order, aimed at this part. The ones used most are icons (Part Editor, Edit Behavior, and
+ * on the desktop Open in External Editor). The rest are in a "⋯" menu, so the row stays short in a narrow dock. The
+ * Part Editor button is a toggle with one name, pressed while this part is open in it. A greyed button or item says
+ * why in its tooltip, and a tooltip names the command's key when it has one. A failure flashes over the viewport, as
+ * from every surface.
  */
-export function PartActions({ part, focused }: { part: SdkPart; focused: boolean }) {
+export function PartActions({ part, focused, readOnly }: { part: SdkPart; focused: boolean; readOnly: boolean }) {
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null)
   const target = { partId: part.id }
   const geometry = getPackage(part.packageId)?.geometry
   const openTitle = geometry?.kind === 'rig' ? t(M.openSceneRig, { links: geometry.links.length, joints: geometry.joints.length }) : t(M.openScene)
-  const action = (id: string, icon: ReactNode, title: string, extra?: { pressed?: boolean; onPointerEnter?: () => void }) => (
-    <button
-      key={id}
-      type="button"
-      className="inspector-head-action"
-      aria-label={getCommand(id)?.label ?? id}
-      aria-pressed={extra?.pressed}
-      title={title}
-      disabled={!commandEnabledOn(id, target)}
-      onPointerEnter={extra?.onPointerEnter}
-      onClick={() => runCommandOn(id, target)}
-    >
-      {icon}
-    </button>
-  )
+  const titles: Record<string, string> = {
+    'part.openScene': openTitle,
+    'part.closeScene': t(M.closeScene),
+    'part.editBehavior': t(M.editBehavior),
+    'part.saveAsNew': t(M.saveAsNew),
+    'part.openExternal': t(M.openExternal),
+    'part.reveal': t(M.reveal),
+    'part.publish': t(M.publish),
+    'part.putOnShelf': t(M.putOnShelf),
+  }
+  const shown = partCommandIds(focused)
+    .filter((id) => DESKTOP_SHELL || !getCommand(id)?.shellOnly)
+    .map((id) => ({ id, enabled: commandEnabledOn(id, target) }))
+    .filter((c) => c.enabled || ALWAYS_SHOWN.has(c.id))
+  const titleOf = (id: string, enabled: boolean): string => {
+    if (!enabled) return commandDisabledReason(id) ?? (readOnly ? t(M.viewOnly) : titles[id] ?? id)
+    const cmd = getCommand(id)
+    const chord = cmd ? commandChord(cmd) : ''
+    return chord ? t(M.withChord, { tip: titles[id] ?? id, chord }) : (titles[id] ?? id)
+  }
+  const inMenu = shown.filter((c) => !ROW_ICONS[c.id])
+  const menuItems: MenuItem[] = inMenu.map(({ id, enabled }) => ({
+    label: getCommand(id)?.label ?? id,
+    disabled: !enabled,
+    title: titleOf(id, enabled),
+    testid: `part-action-${id}`,
+    onClick: () => runCommandOn(id, target),
+  }))
   return (
     <>
-      {focused
-        ? action('part.closeScene', <SceneIcon />, t(M.closeScene), { pressed: true })
-        : action('part.openScene', <SceneIcon />, openTitle, { pressed: false })}
-      {action('part.editBehavior', <ScriptIcon />, t(M.editBehavior), {
-        onPointerEnter: () => preloadBehaviorEditor(),
-      })}
-      {action('part.saveAsNew', <CopyIcon />, t(M.saveAsNew))}
-      {commandEnabledOn('part.openExternal', target) &&
-        action('part.openExternal', <ExternalLinkIcon />, t(M.openExternal))}
-      {commandEnabledOn('part.reveal', target) && action('part.reveal', <FolderIcon />, t(M.reveal))}
-      {commandEnabledOn('part.publish', target) &&
-        action('part.publish', <ExportIcon />, t(M.publish))}
-      {commandEnabledOn('part.putOnShelf', target) && action('part.putOnShelf', <ShareIcon />, t(M.putOnShelf))}
+      {shown
+        .filter((c) => ROW_ICONS[c.id])
+        .map(({ id, enabled }) => {
+          const editorToggle = id === 'part.openScene' || id === 'part.closeScene'
+          return (
+            <button
+              key={id}
+              type="button"
+              className="inspector-head-action"
+              aria-label={editorToggle ? t(M.partEditor) : (getCommand(id)?.label ?? id)}
+              aria-pressed={editorToggle ? focused : undefined}
+              title={titleOf(id, enabled)}
+              disabled={!enabled}
+              onPointerEnter={id === 'part.editBehavior' ? () => preloadBehaviorEditor() : undefined}
+              onClick={() => runCommandOn(id, target)}
+            >
+              {ROW_ICONS[id]!()}
+            </button>
+          )
+        })}
+      {inMenu.length > 0 && (
+        <button
+          type="button"
+          className="inspector-head-action"
+          aria-label={t(M.more)}
+          aria-haspopup="menu"
+          aria-expanded={menuAt !== null}
+          title={t(M.more)}
+          data-testid="part-actions-more"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect()
+            setMenuAt(menuAt ? null : { x: r.left, y: r.bottom + 2 })
+          }}
+        >
+          <OverflowIcon size={12} />
+        </button>
+      )}
+      {menuAt && <ContextMenu x={menuAt.x} y={menuAt.y} items={menuItems} onClose={() => setMenuAt(null)} />}
     </>
   )
 }

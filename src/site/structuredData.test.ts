@@ -25,6 +25,19 @@ function blocks(html: string): Array<Record<string, unknown>> {
   return out
 }
 
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+
+// Page text as a reader sees it: tags dropped, entities decoded, every run of spacing one space.
+function plain(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h: string) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
+    .replace(/&([a-z]+);/gi, (e, name: string) => ENTITIES[name] ?? e)
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 function types(node: unknown, into: string[] = []): string[] {
   if (Array.isArray(node)) node.forEach((n) => types(n, into))
   else if (node && typeof node === 'object') {
@@ -73,6 +86,23 @@ describe('structured data', () => {
           expect(n.publisher).toEqual(org)
           expect(String(n.image)).toMatch(/^https:\/\/www\.openindustryproject\.org\/.+\.(jpg|png|webp)$/)
         }
+      })
+
+      // The JSON-LD repeats the page's own words, so an edit to the heading or the meta description has to
+      // carry into it.
+      it('repeats the page heading and meta description word for word', () => {
+        const graph = found[0]!['@graph'] as Array<Record<string, unknown>>
+        const main = graph.find((n) => n.url === canonical && typeof n.description === 'string')
+        const meta = html.match(/<meta\s+name="description"\s+content="([^"]*)"/)?.[1]
+        expect(meta, 'a meta description').toBeDefined()
+        expect(plain(String(main!.description))).toBe(plain(meta!))
+        // The landing's nodes are named after the product, not its h1.
+        if (page === 'index.html') return
+        const h1 = plain(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/)![1]!)
+        // A TechArticle has a headline; a WebPage has only a name.
+        expect(plain(String(main!.headline ?? main!.name))).toBe(h1)
+        const crumbs = graph.find((n) => n['@type'] === 'BreadcrumbList')!.itemListElement as Array<{ name: string }>
+        expect(plain(crumbs.at(-1)!.name)).toBe(h1)
       })
 
       it('uses no banned type', () => {

@@ -892,6 +892,7 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
    * and cycle time). A machine that stores cargo and gives it back (a magazine, a buffer, a rack) must hold the
    * real items instead, with grippers ({@link setGrip}), so each keeps its identity, tint, mass and marks and is
    * not counted as finished. The pallet dispenser example part shows the pattern: one gripper per storage position.
+   * A machine that changes an item (labels it, bags it) uses {@link become} instead.
    */
   despawn(zone: string): void
   /**
@@ -936,6 +937,14 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
   dress(zone: string, spec: { id: string; material: string; opacity?: number; upTo?: number; web?: { link: string; offset?: [number, number, number]; height: number } }): void
   /** Make the load in a zone one unit load (see {@link mark}). A load already joined is left as it is. */
   join(zone: string): void
+  /**
+   * Turn every item in a zone into the product `part` names (a labeller makes a jar a labelled jar), after this tick
+   * in call order with {@link mark}. It stays the same item: centred and turned where it was, moving as it was, its
+   * marks over the new product's attributes, its age running on, and not counted as finished. Left as they are: an
+   * item already that product, a piece of a unit load or of a product being built, and one a gripper or hand holds.
+   * A `part` that is not cargo changes nothing and is reported. Many items into one is an `assembly`, not this.
+   */
+  become(zone: string, part: string): void
   /**
    * True for the single tick after the user "used" this part (a pilot-mode interact / click) - the
    * interaction primitive (push buttons, switches). Requires `definePart({ interactive: true })` so the editor

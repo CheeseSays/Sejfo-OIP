@@ -391,6 +391,27 @@ describe('a finished product that becomes one body (AssemblyDecl.becomes)', () =
     w.dispose()
   })
 
+  it('keeps the age of the product it was: its cycle time counts the time it spent being built', () => {
+    const w = world([piece('bot', 'acme.bottom2', [0, DECK_Y + SHELL_H / 2, 0]), piece('pcb', 'acme.pcb', [-0.4, DECK_Y + 0.02, 0.3]), piece('top', 'acme.top', [-0.2, DECK_Y + 0.02, 0.3])])
+    const born = row(w, 'bot').spawnTime
+    steps(w, 20)
+    for (const [id, y] of [
+      ['pcb', PCB_Y],
+      ['top', TOP_Y],
+    ] as const) {
+      const b = row(w, id)
+      w.grabBody(b.id)
+      w.setGrabbedPose(b.id, [0.002, DECK_Y + SHELL_H / 2 + y + 0.002, 0], [0, 0, 0, 1])
+      steps(w, 2)
+      w.releaseBody(b.id)
+      steps(w, 2)
+    }
+    const phone = inner(w).boxes[0]!
+    expect(phone.product).toBe('acme.phone')
+    expect(phone.spawnTime).toBe(born)
+    w.dispose()
+  })
+
   it('leaves the pieces gone when the running scene is edited afterwards', () => {
     // the editor moves a piece by hand mid-run by editing its part, and adds a part when a body is picked: either
     // sends the scene again, and the swapped pieces, whose parts now stand elsewhere, must not be built a second time

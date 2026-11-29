@@ -1454,6 +1454,12 @@ inside its footprint.
   `web: { link, offset, height }` draws the sheet paying out from a roll on that link.
 - `join(zone)` makes the load one unit load: a single rigid body, every piece still drawn, counted and sensed
   where it stands; a gripper closing on any piece lifts the whole unit.
+- `become(zone, part)` turns each item in the zone into another product where it stands: a labeller makes a jar a
+  labelled jar, a sealer a tray a bagged tray. It stays the same item, moving as it was, with its marks and its age,
+  and is not counted as finished, so a line's cycle time covers the whole trip. Give the two products the same size
+  where they meet the machine, since the new one stands with its centre where the old one's was. Use it instead of
+  `despawn` and `spawn`, which count the item as finished and start a new one. Many items into one (jars into a
+  tray) is an assembly, below.
 - **Product attributes**: a param flagged `attribute: true` on a cargo part (or a unit load) is authored and saved
   like any param, starts the run as that mark, is type-checked when a machine marks it, and reads out live in
   the Inspector.

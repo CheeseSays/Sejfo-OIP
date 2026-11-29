@@ -5,6 +5,7 @@
 import { CARGO_CAP_LOAD_BASE, CARGO_KIND_BOX, CARGO_KIND_PALLET, CARGO_KIND_TOTE, DEFAULT_DRESS_OPACITY, cargoRefKey, kindSpawnRef, cargoFriction, cargoView, partChildren, unitMembers, unitStart } from '../core/frame'
 import type { FrameDressing } from '../core/frame'
 import { aabbOverlap, assemblyMarks, becomesLocal, bodyAabb, composePose, isAssembled, openSlots, reachesSlot, slotLocal, slotTarget, slotWorld } from '../core/cargoAssembly'
+import type { Pose } from '../core/cargoAssembly'
 import { fitLoad, wrapAnchor } from '../core/cargoWrap'
 import type { WrapBody } from '../core/cargoWrap'
 import type { AssemblySlot, CargoMarkValue } from '../core/parts/partPackage'
@@ -456,20 +457,57 @@ export class CargoFlow {
     if (nested && !this.liftSeated(base)) return
     const marks: Record<string, CargoMarkValue> = { ...(base.marks ?? {}), ...(base.unit?.marks ?? {}) }
     Object.assign(marks, assemblyMarks(decl, new Set(decl.slots.map((s) => s.name))))
-    const bp = base.body.GetPosition()
-    const bq = base.body.GetRotation()
-    const to = composePose({ p: [bp.GetX(), bp.GetY(), bp.GetZ()], q: [bq.GetX(), bq.GetY(), bq.GetZ(), bq.GetW()] }, becomesLocal(decl))
-    const velocity = this.cargo.rowVelocity(this.boxes.indexOf(base))
-    for (const m of [...riders, base]) {
+    const to = composePose(poseOf(base), becomesLocal(decl))
+    this.swapBody(base, riders, pkg.id, to, marks, seat ? { base: seat.base, slot: seat.slot.name, local: composePose(slotLocal(seat.slot), becomesLocal(decl)) } : null)
+  }
+
+  /**
+   * Swap `old`, and `also` (the bodies that go with it), for one body of part `pkgId` standing at `to`: moving as `old`
+   * did, with `marks` over the new part's starting attributes, in the fixture slot `seat` names if it was held in one,
+   * and as old as `old`. An item's age runs from when it first entered the line, whatever it becomes, so a cycle time
+   * covers the whole trip. The old bodies go as spent (their part is not built again by an edit of this run) and not
+   * as finished: nothing here counts a completion. Undefined when the new body could not be made.
+   */
+  private swapBody(
+    old: LiveBox,
+    also: readonly LiveBox[],
+    pkgId: string,
+    to: Pose,
+    marks: Record<string, CargoMarkValue>,
+    seat: { base: LiveBox; slot: string; local: Pose } | null,
+  ): LiveBox | undefined {
+    const velocity = this.cargo.rowVelocity(this.boxes.indexOf(old))
+    for (const m of [...also, old]) {
       const i = this.boxes.indexOf(m)
       if (i >= 0) this.cargo.removeBox(i, true)
     }
-    const born = this.spawnBody(pkg.id, to.p, to.q)
-    if (!born) return
+    const born = this.spawnBody(pkgId, to.p, to.q)
+    if (!born) return undefined
+    born.spawnTime = old.spawnTime
     born.marks = { ...(born.marks ?? {}), ...marks }
     const row = this.boxes.indexOf(born)
     if (!seat) this.cargo.putRow(row, to.p, to.q, velocity)
-    else if (this.cargo.seatRow(this.boxes.indexOf(seat.base), row, seat.slot.name, composePose(slotLocal(seat.slot), becomesLocal(decl))) && born.unit) Object.assign(born.unit.marks, born.marks)
+    else if (this.cargo.seatRow(this.boxes.indexOf(seat.base), row, seat.slot, seat.local) && born.unit) Object.assign(born.unit.marks, born.marks)
+    return born
+  }
+
+  // ctx.become: every item in the zone turns into product `part` where it stands (swapBody). Left as it is: an item
+  // that already is that product, a piece of a unit load or of a product being built (not one item on its own), and
+  // one a gripper or a hand holds, whose holder's record names its body.
+  private becomeInZone(b: BehaviorRecord, z: ZoneBox, part: string, bodies: WrapBody[]): void {
+    const pkg = getPackage(part)
+    const refuse = (why: string): void => {
+      if (b.partId) reportPartDiagnostic({ source: 'step', partId: b.partId, message: `become '${part}' skipped: ${why}`, simTime: this.clock.step / this.hz })
+    }
+    if (!pkg) return refuse('no such part in this project')
+    if (pkg.unit) return refuse('a unit load is not one item')
+    if (!isCargoPackage(pkg)) return refuse('it is not cargo')
+    // the bodies first: each swap below removes and adds rows
+    const items = rowsInZone(z, bodies).map((i) => this.boxes[i]!)
+    for (const item of items) {
+      if (item.product === pkg.id || item.unit || this.holds.holders.has(item.id) || this.holds.personHeld(item)) continue
+      this.swapBody(item, [], pkg.id, poseOf(item), { ...(item.marks ?? {}) }, null)
+    }
   }
 
   /** a cargo body of part `packageId` as it would be if placed at this pose, with its authored attributes as marks */
@@ -509,6 +547,8 @@ export class CargoFlow {
       } else if (op.op === 'join') {
         const load = loadInZone(z, bodies, this.boxes)
         if (load && load.rows.length > 1) this.cargo.joinRows(load.rows)
+      } else if (op.op === 'become') {
+        this.becomeInZone(b, z, op.part, bodies)
       }
     }
   }
@@ -623,6 +663,14 @@ export class CargoFlow {
       if (Object.keys(view.attributes).length) born.marks = { ...view.attributes }
     }
   }
+}
+
+/** where a body stands now, copied out of Jolt's reused temporaries */
+function poseOf(box: LiveBox): Pose {
+  const p = box.body.GetPosition()
+  const at: Vec3 = [p.GetX(), p.GetY(), p.GetZ()]
+  const q = box.body.GetRotation()
+  return { p: at, q: [q.GetX(), q.GetY(), q.GetZ(), q.GetW()] }
 }
 
 /** what a kind-only spawn is, as createDynamicBox's `own` (core/frame.ts kindSpawnRef) */

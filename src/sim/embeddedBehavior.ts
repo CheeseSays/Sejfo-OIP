@@ -135,12 +135,13 @@ type SpawnReq = { part?: string; params?: Record<string, number | boolean | stri
 /** one ctx.wrap request: stretch-wrap the load in `zone` up to `upTo` m above the part origin */
 /** a mark a machine leaves on cargo (ctx.mark) */
 type CargoMark = number | boolean | string
-/** One product-state request (ctx.mark / dress / join / split), applied by the host in call order after the tick. */
+/** One product-state request (ctx.mark / dress / join / become), applied by the host in call order after the tick. */
 export type CargoOp =
   | { op: 'mark'; zone: string; key: string; value: CargoMark }
   | { op: 'markHit'; beam: string; key: string; value: CargoMark }
   | { op: 'dress'; zone: string; id: string; material: string; opacity?: number; upTo?: number; web?: { link: string; offset: [number, number, number]; height: number } }
   | { op: 'join'; zone: string }
+  | { op: 'become'; zone: string; part: string }
 const MAX_SPAWNS_PER_TICK = 8 // a buggy behavior can't flood the world in one tick
 // Values a part hands to ctx are read once into locals and validated there. Checking a field and then reading it
 // again lets a getter (or a Proxy, or the part's own `.every`) pass the check and hand back NaN or an object on the
@@ -708,6 +709,9 @@ export function create(source: string, paramsJson = '{}', jointsJson?: string, a
         })
       },
       join: (zone: string) => { if (typeof zone === 'string' && zone) out.cargo.push({ op: 'join', zone }) },
+      become: (zone: string, part: string) => {
+        if (typeof zone === 'string' && zone && typeof part === 'string' && part) out.cargo.push({ op: 'become', zone, part })
+      },
       readTag: (name: string) => {
         const v = tagsBox.cur[tagKey(name)]
         return typeof v === 'number' ? v !== 0 : (v ?? false)

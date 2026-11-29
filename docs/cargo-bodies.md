@@ -154,8 +154,9 @@ A product put together from cargo, one piece a station. A cargo part declares `a
   and a photoeye with **Only marked targets** set to one gives a PLC a BOOL for it with no part code.
 - **`becomes`** swaps a finished product for one body: `"becomes": { "part": "phone.finished", "at": [0, 0.003, 0] }`.
   The step the last piece goes on a fixed assembly, the base and its pieces are removed and one body of that part
-  stands where they were (`at`: its centre in the base's frame), with the product's marks, and in the same fixture
-  slot if the product was held (`finishProduct`). A hold slot for a part also takes what that part's product has
+  stands where they were (`at`: its centre in the base's frame), with the product's marks and the base's age, and in
+  the same fixture slot if the product was held (`finishProduct`). A machine's `ctx.become` uses the same swap
+  (`swapBody`): an item's age runs from when it first entered the line, whatever it becomes. A hold slot for a part also takes what that part's product has
   become. It is one-way, and what it saves is drawing: a fixed product is already one physics body. The pieces'
   parts stay in the scene and are back on the next run; for the rest of this one they are gone, and an edit of the
   running scene does not build them again (`PartGroup.spent`).

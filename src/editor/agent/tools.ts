@@ -280,7 +280,8 @@ const getPackageTool: AgentTool = {
   },
   run: ({ store }, args) => {
     const id = str(args, 'id')
-    const pkg = knownPackages(store).find((p) => p.id === id) ?? getPackage(id)
+    // the registry first: it holds this project's version of a built-in, which add_part places
+    const pkg = getPackage(id) ?? knownPackages(store).find((p) => p.id === id)
     if (!pkg) throw new AgentToolError(`no package '${id}' (list_catalog lists them)`)
     let frame: Record<string, unknown>
     try {
@@ -297,7 +298,10 @@ const addPart: AgentTool = {
   description:
     'Place a part from the catalog. position is [x, y, z] in metres with +Y up; for a conveyor, y is its belt ' +
     'height and a legged stand is sized to reach the floor. rotationY is radians about +Y. params are checked ' +
-    'against the package (list_catalog). One undo step. Returns the new part id. package "building" places the ' +
+    'against the package (list_catalog). One undo step. Returns the new part id. `onto` (a host part id) places ' +
+    'and seats it in the same step, as snap_part would: `position` is then where it is dropped (default: the ' +
+    "host's top centre), and the answer carries the seated pose and what the snap fitted. Nothing is placed when " +
+    'nothing engages. package "building" places the ' +
     'warehouse shell (at most one per scene; position is its floor centre); its params are lengthSections, ' +
     'widthSections, heightSections, columnSpacing, rules (wall rules) and openDoors (dock door keys, from get_part).',
   inputSchema: {
@@ -309,8 +313,9 @@ const addPart: AgentTool = {
       name: { type: 'string' },
       parent: { type: 'string', description: 'id of a part to soft-parent under' },
       params: { type: 'object', description: 'param values to set, by key' },
+      onto: { type: 'string', description: 'id of a host part to seat it on, as snap_part does' },
     },
-    required: ['package', 'position'],
+    required: ['package'],
     additionalProperties: false,
   },
   run: ({ store }, args) => {
@@ -319,9 +324,12 @@ const addPart: AgentTool = {
     if (id === 'building') return addBuilding(store, args)
     const pkg = getPackage(id)
     if (!pkg) throw new AgentToolError(`no package '${id}' (list_catalog lists them)`)
-    const position = optVec3(args, 'position')!
-    const params = checkedParams(pkg, optObj(args, 'params') ?? {})
     const scene = store.getState().scene
+    const ontoId = optStr(args, 'onto')
+    const host = ontoId !== undefined ? findPart(scene, ontoId) : null
+    const position = optVec3(args, 'position') ?? (host ? topCentre(host) : undefined)
+    if (!position) throw new AgentToolError("'position' must be [x, y, z] in metres (or give 'onto', a host to seat it on)")
+    const params = checkedParams(pkg, optObj(args, 'params') ?? {})
     const parent = optStr(args, 'parent')
     if (parent !== undefined) findPart(scene, parent)
     const part = createSdkPart(pkg, nextId(scene, 'part'), position, optNum(args, 'rotationY') ?? 0, { placed: true, units: scene.units })
@@ -336,13 +344,15 @@ const addPart: AgentTool = {
     const placed: SdkPart = { ...part, ...(name ? { name } : {}), ...(parent ? { parent } : {}) }
     // a scene carries the packages it places (self-contained save and share), as the viewport's drop does
     const packages = scene.packages ?? []
+    // seated on a host in the same step: the drop a person makes, where add_part then snap_part was two steps
+    const seated = host ? seat([...scene.parts, placed], placed, host, position, placed.rotationY) : null
     const next: SceneJSON = {
       ...scene,
-      parts: [...scene.parts, placed],
+      parts: seated ? seated.parts : [...scene.parts, placed],
       ...(packages.some((p) => p.id === pkg.id) ? {} : { packages: [...packages, pkg] }),
     }
-    store.commit(`${AGENT_LABEL}: place ${pkg.name}`, next)
-    return { id: placed.id }
+    store.commit(`${AGENT_LABEL}: place ${pkg.name}${seated ? ` on ${seated.targetName}` : ''}`, next)
+    return seated ? seated.report : { id: placed.id }
   },
 }
 
@@ -420,7 +430,10 @@ function addBuilding(store: EditorStore, args: Record<string, unknown>): { id: s
   if (has) throw new AgentToolError(`the scene already has a building ('${has.id}'); change it with update_part`)
   if (optStr(args, 'parent') !== undefined) throw new AgentToolError('the building cannot be parented')
   const part = defaultBuilding(nextId(scene, 'building'))
-  part.position = optVec3(args, 'position')!
+  if (optStr(args, 'onto') !== undefined) throw new AgentToolError('the building is not seated on a part')
+  const at = optVec3(args, 'position')
+  if (!at) throw new AgentToolError("'position' must be [x, y, z] in metres")
+  part.position = at
   part.rotationY = optNum(args, 'rotationY') ?? 0
   const { params, notes } = buildingParams(part, optObj(args, 'params') ?? {})
   const name = optStr(args, 'name')?.trim()
@@ -434,6 +447,50 @@ function topCentre(part: PartInstance): [number, number, number] {
   const fp = partFootprint(part)
   const w = toWorldXZ(part, fp.cx ?? 0, fp.cz ?? 0)
   return [w.x, part.position[1] + fp.y1, w.z]
+}
+
+/**
+ * `part` (one of `parts`) seated where the snap engine puts it when dropped at `position`: the parts with the pose,
+ * the fits and a mount's parenting applied (core/snap/snapCommit, what the editor's drop writes), and what to
+ * report. Refuses when nothing engages. snap_part and add_part's `onto` share it.
+ */
+function seat(
+  parts: readonly PartInstance[],
+  part: PartInstance,
+  host: PartInstance | null,
+  position: [number, number, number],
+  rotationY: number,
+): { parts: PartInstance[]; report: Record<string, unknown>; targetName: string } {
+  // everything but the part and what hangs under it: a part never seats on its own child
+  const own = new Set(subtreeIds(parts, [part.id]))
+  const others = host ? [host] : parts.filter((p) => !own.has(p.id))
+  const moving = { ...part, position, rotationY } as PartInstance
+  const c = findSnap(moving, { position, rotationY }, others)
+  if (!c) {
+    // usually a facing gate fails: say which quarter turn would seat it from the same spot (npm run snap-part)
+    const turn = [1, 2, 3].map((k) => rotationY + (k * Math.PI) / 2).find((r) => findSnap({ ...moving, rotationY: r } as PartInstance, { position, rotationY: r }, others))
+    const hint = turn !== undefined ? ` It would seat with rotationY ${round(turn)} (a quarter turn: the mount faces the other way).` : ' Try a drop point closer to where it should mount, or another host.'
+    throw new AgentToolError(`nothing ${host ? `on '${host.id}' ` : ''}engages '${part.id}' from [${position.map(round).join(', ')}].${hint}`)
+  }
+  const parent = snapAttaches(parts, part.id, c) ? c.targetId : undefined
+  const next = [...commitSnap(parts, part.id, c)]
+  const seated = next.find((p) => p.id === part.id)!
+  const target = parts.find((p) => p.id === c.targetId)
+  return {
+    parts: next,
+    targetName: target?.name ?? c.targetId,
+    report: {
+      id: part.id,
+      onto: c.targetId,
+      ...(c.via ? { via: c.via } : {}),
+      ...(c.join ? { join: c.join } : {}),
+      position: seated.position.map(round),
+      rotationY: round(seated.rotationY),
+      ...(c.paramOverrides ? { fits: c.paramOverrides } : {}),
+      ...(c.targetParamOverrides ? { hostFits: c.targetParamOverrides } : {}),
+      ...(parent ? { parent } : {}),
+    },
+  }
 }
 
 const snapPart: AgentTool = {
@@ -464,34 +521,9 @@ const snapPart: AgentTool = {
     if (host?.id === part.id) throw new AgentToolError('a part cannot snap onto itself')
     const position = optVec3(args, 'near') ?? (host ? topCentre(host) : part.position)
     const rotationY = optNum(args, 'rotationY') ?? part.rotationY
-    // everything but the part and what hangs under it: a part never seats on its own child
-    const own = new Set(subtreeIds(scene.parts, [part.id]))
-    const others = host ? [host] : scene.parts.filter((p) => !own.has(p.id))
-    const moving = { ...part, position, rotationY } as PartInstance
-    const c = findSnap(moving, { position, rotationY }, others)
-    if (!c) {
-      // usually a facing gate fails: say which quarter turn would seat it from the same spot (npm run snap-part)
-      const turn = [1, 2, 3].map((k) => rotationY + (k * Math.PI) / 2).find((r) => findSnap({ ...moving, rotationY: r } as PartInstance, { position, rotationY: r }, others))
-      const hint = turn !== undefined ? ` It would seat with rotationY ${round(turn)} (a quarter turn: the mount faces the other way).` : ' Try `near` closer to where it should mount, or another host.'
-      throw new AgentToolError(`nothing ${host ? `on '${host.id}' ` : ''}engages '${part.id}' from [${position.map(round).join(', ')}].${hint}`)
-    }
-    // what the editor's drop writes: pose, fits, host fits, attach (core/snap/snapCommit)
-    const parent = snapAttaches(scene.parts, part.id, c) ? c.targetId : undefined
-    const parts = [...commitSnap(scene.parts, part.id, c)]
-    const seated = parts.find((p) => p.id === part.id)!
-    const target = scene.parts.find((p) => p.id === c.targetId)
-    store.commit(`${AGENT_LABEL}: snap ${part.name ?? part.id} onto ${target?.name ?? c.targetId}`, { ...scene, parts })
-    return {
-      id: part.id,
-      onto: c.targetId,
-      ...(c.via ? { via: c.via } : {}),
-      ...(c.join ? { join: c.join } : {}),
-      position: seated.position.map(round),
-      rotationY: round(seated.rotationY),
-      ...(c.paramOverrides ? { fits: c.paramOverrides } : {}),
-      ...(c.targetParamOverrides ? { hostFits: c.targetParamOverrides } : {}),
-      ...(parent ? { parent } : {}),
-    }
+    const seated = seat(scene.parts, part, host, position, rotationY)
+    store.commit(`${AGENT_LABEL}: snap ${part.name ?? part.id} onto ${seated.targetName}`, { ...scene, parts: seated.parts })
+    return seated.report
   },
 }
 
@@ -1055,6 +1087,52 @@ export const AGENT_TOOLS: readonly AgentTool[] = [
   undoTool,
 ]
 
+/**
+ * Tools that change nothing: not the document, not the run, not the project's parts or tests. A client may run these
+ * without asking the person each time. capture_view moves the camera and puts it back, and run_test steps a copy.
+ */
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'get_guide',
+  'get_context',
+  'get_scene',
+  'get_part',
+  'list_catalog',
+  'get_package',
+  'get_part_sdk',
+  'get_part_source',
+  'check_part',
+  'solve_robot_pose',
+  'get_robot_pose',
+  'list_library_parts',
+  'list_shelf_parts',
+  'get_program',
+  'list_pous',
+  'get_pou',
+  'check_program',
+  'get_io_list',
+  'list_controllers',
+  'get_problems',
+  'capture_view',
+  'get_tags',
+  'trace_tags',
+  'get_cargo',
+  'run_test',
+  'list_tests',
+])
+
+/**
+ * Why a call names an argument the tool does not take, or ''. A handler reads only the keys it knows, so a misspelt
+ * one (`rotation` for `rotationY`) was dropped and the call reported success.
+ */
+function unknownArguments(tool: AgentTool, args: Record<string, unknown>): string {
+  const properties = tool.inputSchema.properties
+  if (tool.inputSchema.additionalProperties !== false || typeof properties !== 'object' || properties === null) return ''
+  const known = Object.keys(properties)
+  const extra = Object.keys(args).filter((k) => !known.includes(k))
+  if (extra.length === 0) return ''
+  return `'${tool.name}' takes no argument ${extra.map((k) => `'${k}'`).join(', ')} (it takes: ${known.join(', ') || 'none'})`
+}
+
 /** The result of one call: the value to report, or the error the agent should read. */
 export type AgentCallResult = { ok: true; value: unknown } | { ok: false; error: string }
 
@@ -1064,6 +1142,8 @@ export async function callAgentTool(ctx: AgentToolContext, name: string, args: u
   if (!tool) return { ok: false, error: `no tool '${name}'` }
   const a = args === undefined || args === null ? {} : args
   if (typeof a !== 'object' || Array.isArray(a)) return { ok: false, error: 'arguments must be an object' }
+  const unknown = unknownArguments(tool, a as Record<string, unknown>)
+  if (unknown) return { ok: false, error: unknown }
   let failed = false
   try {
     // A definition session (the Catalog ✎) puts a scene of its own on screen and parks the document's. Every tool
@@ -1082,7 +1162,7 @@ export async function callAgentTool(ctx: AgentToolContext, name: string, args: u
   }
 }
 
-/** The list as a client sees it: name, description, input schema. */
-export function agentToolDefinitions(): { name: string; description: string; inputSchema: JsonSchema }[] {
-  return AGENT_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+/** The list as a client sees it: name, description, input schema, and MCP's read-only hint on a tool that changes nothing. */
+export function agentToolDefinitions(): { name: string; description: string; inputSchema: JsonSchema; annotations?: { readOnlyHint: true } }[] {
+  return AGENT_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema, ...(READ_ONLY_TOOLS.has(name) ? { annotations: { readOnlyHint: true } } : {}) }))
 }

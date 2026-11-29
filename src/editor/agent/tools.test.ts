@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AGENT_TOOLS, agentResultText, agentToolDefinitions, callAgentTool, type AgentController, type AgentToolContext } from './tools'
+import { AGENT_TOOLS, READ_ONLY_TOOLS, agentResultText, agentToolDefinitions, callAgentTool, type AgentController, type AgentToolContext } from './tools'
 import { EditorStore } from '../store/store'
 import { registerPackage, unregisterPackage } from '../../core/parts/partRegistry'
 import type { PartPackage } from '../../core/parts/partPackage'
@@ -76,6 +76,21 @@ describe('agent tools: the list', () => {
       expect(d.description.length).toBeGreaterThan(20)
       expect(d.inputSchema.type).toBe('object')
     }
+  })
+
+  it('a tool that changes nothing carries the read-only hint, and every name in that list is a tool', () => {
+    const defs = new Map(agentToolDefinitions().map((d) => [d.name, d]))
+    for (const name of READ_ONLY_TOOLS) expect(defs.has(name), name).toBe(true)
+    expect(defs.get('get_scene')?.annotations).toEqual({ readOnlyHint: true })
+    expect(defs.get('add_part')?.annotations).toBeUndefined()
+    expect(defs.get('run')?.annotations).toBeUndefined()
+  })
+
+  it('an argument the tool does not take is refused by name, not dropped', async () => {
+    const c = ctx()
+    expect(await refused(c, 'add_part', { package: 'agent.belt', position: [0, 0, 0], rotation: 1.57 })).toBe("'add_part' takes no argument 'rotation' (it takes: package, position, rotationY, name, parent, params, onto)")
+    expect(c.store.getState().scene.parts).toHaveLength(0)
+    expect(await refused(c, 'get_guide', { verbose: true })).toMatch(/it takes: none/)
   })
 
   it('an unknown tool and non-object arguments come back as errors, never a throw', async () => {
@@ -298,6 +313,28 @@ describe('agent tools: snap_part seats a part through the real snap engine', () 
     expect(placed.params.maxRange).toBeCloseTo(0.84, 2)
     expect(c.store.getEditHistory().events.length).toBe(steps + 1)
     expect(c.store.getEditHistory().events.at(-1)?.label).toMatch(/^Agent: snap /)
+  })
+
+  it('add_part with `onto` places and seats in one step, to the seat snap_part gives, and places nothing when nothing engages', async () => {
+    const c = lineCtx()
+    const belt = ((await ok(c, 'add_part', { package: 'oip.belt-conveyor', position: [0, 0.8, 0], params: { shapePreset: 'custom', segments: [[5, 0]], width: 0.8 } })) as { id: string }).id
+    const steps = c.store.getEditHistory().events.length
+    const r = (await ok(c, 'add_part', { package: 'oip.diffuse-sensor', position: [3, 0.8, -0.5], onto: belt, params: { tag: 'Eye' } })) as { id: string; onto: string; position: number[]; fits?: Record<string, number> }
+    expect(r.onto).toBe(belt)
+    expect(r.position[1]).toBeCloseTo(0.78, 3)
+    expect(r.position[2]).toBeCloseTo(-0.457, 2)
+    const placed = c.store.getState().scene.parts.find((p) => p.id === r.id) as SdkPart
+    expect(placed.params).toMatchObject({ tag: 'Eye' })
+    expect(placed.params.maxRange).toBeCloseTo(0.84, 2)
+    expect(c.store.getEditHistory().events.length).toBe(steps + 1)
+    expect(c.store.getEditHistory().events.at(-1)?.label).toMatch(/^Agent: place .* on /)
+    // without a position the drop is the host's top centre
+    expect(((await ok(c, 'add_part', { package: 'oip.diffuse-sensor', onto: belt })) as { onto: string }).onto).toBe(belt)
+    const box = ((await ok(c, 'add_part', { package: 'oip.box', position: [9, 0.15, 9] })) as { id: string }).id
+    const before = c.store.getState().scene
+    expect(await refused(c, 'add_part', { package: 'oip.diffuse-sensor', onto: box })).toMatch(new RegExp(`nothing on '${box}' engages`))
+    expect(await refused(c, 'add_part', { package: 'oip.diffuse-sensor' })).toMatch(/'position' must be/)
+    expect(c.store.getState().scene).toBe(before)
   })
 
   it('says why nothing seats, and changes nothing', async () => {

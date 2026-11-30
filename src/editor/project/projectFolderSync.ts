@@ -101,6 +101,8 @@ interface Link {
   dirty: boolean
   /** what was last handed to the registry, so an unchanged baseline is not re-sent every second */
   remembered: string
+  /** what the registry was last told about edits the folder does not have (null: nothing yet) */
+  unwritten: boolean | null
 }
 
 let link: Link | null = null
@@ -331,12 +333,31 @@ async function round(reason: 'poll' | 'write'): Promise<void> {
   s.setFolderLink(l.name, error, loaded !== null || plan.take.length > 0 ? noteFor(diskNow) : s.getState().folderNote, 'retry')
 }
 
+/**
+ * Record whether the project holds edits a stuck sync has not given its folder. Opening the project again later
+ * would otherwise rebuild it from the folder and lose them (desktopProjectBridge.ts). A poll does not render the
+ * project again while stuck: an edit made meanwhile brings a write round of its own.
+ */
+function noteUnwritten(reason: 'poll' | 'write'): void {
+  const l = link
+  const s = store
+  if (!l || !s || !mayWrite(s)) return
+  const { folderError, folderConflict, folderHeldWhileShared } = s.getState()
+  const stuck = folderError !== null || folderConflict !== null || folderHeldWhileShared !== null
+  if (stuck && reason === 'poll' && l.unwritten !== null) return
+  const unwritten = stuck && !l.trustDisk && hasUnwrittenEdits()
+  if (unwritten === l.unwritten) return
+  l.unwritten = unwritten
+  void l.api.remember(l.docId, { unwritten })
+}
+
 function kick(reason: 'poll' | 'write'): Promise<void> {
   if (running) {
     if (rerun !== 'write') rerun = reason
     return running
   }
   const current = round(reason)
+    .then(() => noteUnwritten(reason))
     .catch((e: unknown) => {
       // never an unhandled rejection from a timer: the banner is where a sync failure is read
       if (link && store) store.setFolderLink(link.name, `The project folder sync failed: ${e instanceof Error ? e.message : String(e)}`, null, 'retry')
@@ -372,6 +393,15 @@ function onPersist(): void {
  * pointless. A path the folder changed is left for the next launch to reconcile, not taken as seen.
  */
 export function flushFolderSyncNow(): void {
+  flushWrites()
+  // an edit from the last moment, which no round has seen: noteUnwritten, synchronously
+  const l = link
+  if (!l?.dirty || !l.api.rememberSync || !store || !mayWrite(store) || l.trustDisk) return
+  l.unwritten = hasUnwrittenEdits()
+  l.api.rememberSync(l.docId, { unwritten: l.unwritten })
+}
+
+function flushWrites(): void {
   const l = link
   const s = store
   if (!l || !s || !l.dirty || l.baseline === null || l.theirs === null || !mayWrite(s) || s.getState().folderConflict) return
@@ -443,6 +473,7 @@ async function begin(api: FolderApi, docId: string, root: string, baseline: Fold
     heldAt: null,
     dirty: true,
     remembered: '',
+    unwritten: null,
   }
   api.attach?.(root)
   s.setFolderPath(root)

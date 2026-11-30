@@ -302,6 +302,10 @@ How a round works:
   written. A file changed only on disk is loaded. A file changed in both, differently, is a **conflict**, and
   nothing moves until the user picks "Use folder version" or "Keep my version" (`FolderLinkBanner`). Loading and
   writing can happen in the same round when they touch different files.
+- **A stuck sync moves nothing**, at a close either: a conflict, a folder that does not load, or a folder changed while
+  the project is shared. The document's registry row is marked `unwritten` while it holds edits the folder was never
+  given, and a marked document opens from its own copy with its baseline kept, so the sync asks again. Opened from the
+  folder, the edits would be lost. An unmarked one opens from the folder.
 - **There are two baselines**: what the disk held and what the app rendered, the last time they agreed. The
   store's rendering of a file is not always byte-identical to the file (defaults it fills in, an agent's JSON
   formatting). With one baseline that difference would read as an edit. Opening an agent's folder would rewrite

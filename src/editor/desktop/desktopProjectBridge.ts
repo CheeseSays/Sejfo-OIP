@@ -127,6 +127,14 @@ async function openElsewhere(read: FolderRead): Promise<boolean> {
 }
 
 /**
+ * Does the document hold edits its folder was never given (projectFolderSync noteUnwritten)? It then opens from its own
+ * copy with the sync's baseline kept, as a restart opens it, so the sync sees both sides and asks.
+ */
+async function hasKeptEdits(docId: string): Promise<boolean> {
+  return (await getOipProjectApi()?.recall(docId))?.unwritten === true
+}
+
+/**
  * Make a folder's project the open document and reload into it. `docId` null mints one. Returns an
  * error, having replaced nothing, or null (and the page reloads).
  */
@@ -138,13 +146,14 @@ async function adoptFolderProject(
 ): Promise<string | null> {
   const api = getOipProjectApi()
   if (!api) return 'Opening a project folder needs the desktop app.'
+  if (docId !== null && (await hasKeptEdits(docId))) return openDocument(docId, store.outgoingProject())
   // file the project being left before anything replaces it (documentStore.fileOutgoingDocument)
   const refused = await fileOutgoingDocument(store.outgoingProject())
   if (refused !== null) return refused
   const id = docId ?? (supportsDocumentLibrary() ? mintDocumentId() : undefined)
   // baseline null: the working copy is about to be built from this folder, so the next boot starts with
   // the two agreed rather than reading the app's rendering of every file as an edit
-  if (id !== undefined) await api.remember(id, { path: root, name: result.project.name, baseline: null, signature: '', touch: true })
+  if (id !== undefined) await api.remember(id, { path: root, name: result.project.name, baseline: null, signature: '', unwritten: false, touch: true })
   clearEntryParams() // a ?scene=demo or ?room= entry URL would reload straight back into the demo or the shared project
   // its models go to the asset store first, so the working copy can name them by hash (localAssets.ts)
   await storeLocalAssets(result.project)
@@ -178,8 +187,9 @@ export async function reopenFolderToSplit(store: EditorStore, controller: SceneS
   const root = syncedFolderPath()
   if (docId === null || root === null) return 'This project is not kept in a folder.'
   if (hasUnwrittenEdits() && !confirm(t(M.reopenLosesEdits))) return null
-  // Let go of the folder first: the unload flush must not write the replaced project.
+  // Let go of the folder first: the unload flush must not write the replaced project, or mark its edits as kept.
   releaseFolder(store)
+  await getOipProjectApi()?.remember(docId, { unwritten: false })
   const error = await openFolderDocument(store, docId, root)
   if (error !== null) await restoreFolderSync(store, controller)
   return error
@@ -191,7 +201,7 @@ export async function reopenFolderToSplit(store: EditorStore, controller: SceneS
  * rather than write this possibly older copy over it (projectFolderSync `trustDisk`).
  */
 export async function openLibraryStandIn(store: EditorStore, docId: string): Promise<string | null> {
-  await getOipProjectApi()?.remember(docId, { trustDisk: true, baseline: null })
+  if (!(await hasKeptEdits(docId))) await getOipProjectApi()?.remember(docId, { trustDisk: true, baseline: null })
   return openDocument(docId, store.outgoingProject())
 }
 

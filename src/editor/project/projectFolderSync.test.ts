@@ -396,13 +396,26 @@ describe('an edit made in the folder', () => {
     }
   })
 
-  it('writes no file as the window closes while the folder does not load', async () => {
+  it('writes no file as the window closes while the folder does not load, and marks the edit unwritten', async () => {
     const { store } = await openedFromFolder()
     shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
     await syncFolderNow()
     store.commit('Add group', { ...store.getState().scene, parts: [group('last-second')] })
     flushFolderSyncNow()
     expect(shell.written).toEqual([])
+    expect(shell.registry.get(DOC)?.unwritten).toBe(true)
+  })
+
+  it('remembers that a stuck sync holds edits the folder does not have, until they are settled', async () => {
+    const { store } = await openedFromFolder()
+    shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
+    await syncFolderNow()
+    expect(shell.registry.get(DOC)?.unwritten).toBe(false)
+    store.commit('Add group', { ...store.getState().scene, parts: [group('made-here')] })
+    await syncFolderNow()
+    expect(shell.registry.get(DOC)?.unwritten).toBe(true)
+    await overwriteBrokenFolderChanges(() => true)
+    expect(shell.registry.get(DOC)?.unwritten).toBe(false)
   })
 
   // The folder became an older multi-scene project under the app (a `git checkout` of an old commit, say). Taking only
@@ -484,6 +497,7 @@ describe("a shared project's folder", () => {
     await vi.advanceTimersByTimeAsync(1050) // the write-back has run; the folder's write has not
     flushFolderSyncNow()
     expect(shell.written).toEqual([])
+    expect(shell.registry.get(DOC)?.unwritten).toBe(true)
   })
 
   it('asks with every file an overwrite would lose, as the folder is now, and a no changes nothing', async () => {

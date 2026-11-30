@@ -18,11 +18,16 @@ import { FAULT, StFault } from './faults'
 import { containsFb, controllerTags, type EnumDefMap, type Env, fbDecls, type FbDefMap, funcDecls, type FuncDefMap, identKey, implementationOf, isFb, isScalarType, literal64, methodDecls, type StructDefMap } from './program'
 import { checkRange, coerceScalar, coercerFor, configuredProgram, fits, implicitProgram, isValue, placeInfo, placeMaxLen, type Pou, type PouBuilder, tagOf, WATCH_ARRAY_MAX } from './pou'
 import type { GenInternals } from './scanCodegen'
+import { type HeldPlace, heldValue, BITS, WalkerHolding } from './held'
+import { BLOCKS } from './typed/layout'
 import { compileTyped } from './typed/compile'
 import { TypedUnsupported } from './typed/layout'
 import { big, bool, CALL_DEPTH_MESSAGE, calendarRangeError, copyData, type Fb, type FbArgs, fbMemberType, idiv, imod, is64, isCalendar, isInt, isInt32, isReal, makeFb, MAX_CALL_DEPTH, MAX_LOOP_ITERATIONS, num, str, unboundMessage, wrap, wrap64 } from './runtime'
 import type { ArrayDim, ArrayType, CompiledProgram, DataType, Decl, Expr, FbArg, FbDef, FbType, FuncDef, Initializer, MethodDef, ScalarType, SourcePos, Stmt, StructInit, StructRef, TagPort, TagValue, UserFbRef, Value, VarInfo } from './types'
 import { isArray, isEnum, isInterface, isRef, isStruct, isUserFb, StError, isStringType } from './types'
+
+/** What the program being scanned holds (held.ts): null while it holds nothing. Set for the length of a scan. */
+let holding: WalkerHolding | null = null
 
 /** An ordinary store into a place (assignment, a tag write, an argument): every such store of the walker comes through here. */
 function put(owner: Record<string | number, unknown>, key: string | number, v: unknown): void {
@@ -132,6 +137,7 @@ class UserFb implements Fb {
       const v = args[k]
       if (v !== undefined) this.pou.setArg(k, v)
     }
+    holding?.apply()
     this.pou.scan(now)
   }
   /** An output, by its declared name: a scalar, or a whole array or struct as a live reference,
@@ -415,6 +421,8 @@ export const typedRefusals: string[] = []
 interface RecordPou extends Pou {
   /** its variables (Image: one fixed-shape record, or several for a POU past CHUNK_FIELDS) */
   readonly image: Image
+  /** where a force on `name` holds it at `value`, or null when it cannot. `ownOnly`: not a global (a block's member) */
+  heldPlace(name: string, value: TagValue, ownOnly?: boolean): HeldPlace | null
 }
 
 /** `self`: the instance a function block's body or method runs on (THIS). `adopt`: `image` is already built and
@@ -872,6 +880,10 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
   }
 
   function execStmt(s: Stmt, now: number): void {
+    run(s, now)
+    if (s.node === 'assign' || s.node === 'fbcall' || s.node === 'invoke') holding?.apply()
+  }
+  function run(s: Stmt, now: number): void {
     switch (s.node) {
       case 'assign': {
         if (s.copy) {
@@ -901,7 +913,9 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
           else if (arg.inout) fb.bindInOut(arg.name, evalExpr(arg.value))
           else if (arg.bind) fb.bind(arg.name, arg.bind === 'ref' ? refGiven(arg.value, arg.alias) : instanceOf(arg.value))
         }
+        if (!(fb instanceof UserFb)) holding?.give(fb, a)
         fb.call(a, now)
+        if (!(fb instanceof UserFb)) holding?.apply()
         // ...and copy a scalar result back, since only aggregates alias on their own
         for (const arg of s.args) {
           if (!arg.inout || !(fb instanceof UserFb)) continue
@@ -960,6 +974,7 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
         let count = 0
         for (let i = num(evalScalar(s.from)); step > 0 ? i <= to : i >= to; i += step) {
           store(s.varName)[s.varName] = coerceScalar(vt, i)
+          holding?.apply()
           try {
             for (const st of s.body) execStmt(st, now)
           } catch (e) {
@@ -1032,6 +1047,7 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
     let i = wrap64(vt, big(evalScalar(s.from)))
     while (step > 0n ? i <= to : i >= to) {
       store(s.varName)[s.varName] = i
+      holding?.apply()
       try {
         for (const st of s.body) execStmt(st, now)
       } catch (e) {
@@ -1182,6 +1198,74 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
       }
     },
     reset: resetVars,
+    heldPlace(name: string, value: TagValue, ownOnly = false): HeldPlace | null {
+      const head = /^[A-Za-z_][A-Za-z0-9_]*/.exec(name)?.[0] ?? ''
+      const root = head === '' ? undefined : (env.get(identKey(head)) ?? (ownOnly ? undefined : globals?.env.get(identKey(head))))
+      if (!root || root.constant || (root.section === 'VAR_IN_OUT' && !isScalarType(root.type) && !isEnum(root.type))) return null
+      let rest = name.slice(head.length)
+      let holder = store(root.name) as Record<string | number, unknown>
+      let key: string | number = root.name
+      let type: DataType = root.type
+      while (rest !== '') {
+        const step = /^(\.[A-Za-z_][A-Za-z0-9_]*|\.[0-9]+|\[[^\]]*\])/.exec(rest)?.[0]
+        if (step === undefined) return null
+        const cur = holder[key]
+        if (/^\.[0-9]/.test(step)) {
+          const bit = Number(step.slice(1))
+          if (step !== rest || !isScalarType(type) || !isInt(type) || bit >= BITS[type]!) return null
+          const [o, k, t] = [holder, key, type]
+          const on = bool(value)
+          return {
+            set: () => {
+              const word = o[k]
+              if (typeof word === 'bigint') o[k] = wrap64(t, on ? word | (1n << BigInt(bit)) : word & ~(1n << BigInt(bit)))
+              else o[k] = wrap(t, on ? ((word as number) | (2 ** bit)) >>> 0 : ((word as number) & ~(2 ** bit)) >>> 0)
+            },
+          }
+        }
+        if (cur instanceof UserFb) return cur.pou.heldPlace(rest.slice(1), value, true)
+        if (isFbInstance(cur as DataValue)) {
+          // a standard block's output, or one of its inputs
+          if (!step.startsWith('.') || !isFb(type)) return null
+          const block = BLOCKS[type]
+          const want = identKey(step.slice(1))
+          const field = block.fields.find((f) => (f.input ?? (f.hidden ? null : f.name)) === want)
+          if (!field || field.layout.kind !== 'scalar') return null
+          if (field.input !== undefined) {
+            const v = heldValue(field.layout.scalar, value)
+            return step !== rest || v === null ? null : { fb: cur as Fb, input: field.input, value: v }
+          }
+          holder = cur as unknown as Record<string, unknown>
+          key = field.name
+          type = field.layout.scalar
+        } else if (step.startsWith('[')) {
+          if (!isArray(type)) return null
+          const at = step.slice(1, -1).split(',').map((x) => Number(x.trim()))
+          if (at.length !== type.dims.length) return null
+          let arr: unknown = cur
+          for (let k = 0; k < at.length; k++) {
+            const d = type.dims[k]!
+            if (!Number.isInteger(at[k]) || at[k]! < d.lo || at[k]! > d.hi) return null
+            holder = arr as Record<number, unknown>
+            key = at[k]! - d.lo
+            arr = holder[key]
+          }
+          type = type.elem
+        } else {
+          if (!isStruct(type)) return null
+          const field = structDefs.get(identKey(type.struct))?.fields.find((f) => identKey(f.name) === identKey(step.slice(1)))
+          if (!field) return null
+          holder = cur as Record<string, unknown>
+          key = field.name
+          type = field.type
+        }
+        rest = rest.slice(step.length)
+      }
+      const v = isScalarType(type) ? heldValue(type, value) : isEnum(type) ? heldValue('ENUM', value) : null
+      if (v === null) return null
+      const [o, k] = [holder, key]
+      return { set: () => void (o[k] = v) }
+    },
     // the external tag surface resolves case-insensitively too, so a hand-typed binding
     // matches the declaration whatever case it was written in
     setInput(name: string, value: TagValue): void {
@@ -1337,10 +1421,44 @@ export function compile(source: string): CompiledProgram {
     globalPou = buildPou(shared, [], fbDefs, funcDefs, structDefs, enumDefs, [], globals, globals.image)
   }
   const build: PouBuilder = (decls, body) => buildPou(decls, body, fbDefs, funcDefs, structDefs, enumDefs, [], globals)
-  return ast.configuration
+  const program = ast.configuration
     ? configuredProgram(ast, build, globalPou)
     : // a lone PROGRAM with no CONFIGURATION is the implicit program, under its own name
       implicitProgram(ast.programDefs[0] ?? { decls: ast.decls, body: ast.body }, build, globalPou, ast.globals)
+  return holdingProgram(program)
+}
+
+/** A walker's program, which holds forced values through its scans as the typed engine's does (typed/hold.ts). */
+function holdingProgram(program: CompiledProgram): CompiledProgram {
+  let mine: WalkerHolding | null = null
+  const { scan, scanTask } = program
+  const held = (run: () => void): void => {
+    const was = holding
+    holding = mine
+    try {
+      run()
+    } finally {
+      holding = was
+    }
+  }
+  return Object.assign(program, {
+    scan: (dt: number): void => held(() => scan.call(program, dt)),
+    scanTask: (index: number, dt: number): void => held(() => scanTask.call(program, index, dt)),
+    hold(forces: Readonly<Record<string, TagValue>>): ReadonlySet<string> {
+      const names = new Set<string>()
+      const places: HeldPlace[] = []
+      for (const [name, value] of Object.entries(forces)) {
+        const at = program.place!(name)
+        const place = at && (at.pou as RecordPou).heldPlace(at.name, value)
+        if (!place) continue
+        places.push(place)
+        names.add(name)
+      }
+      mine = places.length > 0 ? new WalkerHolding(places) : null
+      return names
+    },
+    applyHeld: () => mine?.apply(),
+  })
 }
 
 /** What the watch needs to know to walk an aggregate: each variable's declared type, and the structs. */

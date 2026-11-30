@@ -222,9 +222,10 @@ reads a *frozen* copy of its inputs and writes its outputs once at the end. Two 
   exactly the cadence Play does.
 - **Writes and forces.** A write from the Watch dock, the ladder's Toggle Bit or `set_tag` goes into the running
   program once, between scans (`LocalPlcLink.force`), so a variable the program writes is overwritten by its next
-  scan. A force holds it instead (`LocalPlcLink.setForces`): the held value is written before every scan, so the
-  program reads it whatever the scene feeds, and again after the scan, so the output image and the parts see it
-  whatever the program wrote. A force is set from the Watch dock, a part's tag field in the Inspector, a device's tags
+  scan. A force holds it instead (`LocalPlcLink.setForces`), through the whole scan: the program reads the held value
+  whatever the scene feeds and whatever it wrote itself, and the output image and the parts get it. It holds what is
+  inside a function block too, an input as what the call gives (docs/plc-typed-storage.md, "Forces"). A single write does
+  not reach inside a block, and is refused there. A force is set from the Watch dock, a part's tag field in the Inspector, a device's tags
   dialog (the PLC panel's Devices list), or the right-click menu on a rung's operand or a variable in the code; the
   agent has `force_tag` / `release_forces`. It shows in the warning colour wherever the variable or its part appears:
   the Watch dock, the rungs (an F beside the operand), the Inspector field, the Scene tree and Devices list rows, and

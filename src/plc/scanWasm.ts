@@ -17,7 +17,7 @@ import { HELPERS } from './scanCodegen'
 import { clearRanges, type TypeLayout } from './typed/layout'
 import { memoryOf } from './typed/arena'
 import type { Expr, ScalarType, SourcePos, Stmt, TagValue, Value } from './types'
-import { no, wasmStats, type Kind, type Held, I32, I64, F64, VOID, SIGNED_NARROW, MASK, WIDE, isWidth, isLong, RANGE, kindOf, type Link, linkOf, Bytes, type Address, type Host, textOf, type Import, type Fn, readsOnly } from './scanWasmBase'
+import { HOLD_APPLY, HOLD_INPUT, HOLD_INPUT64, placeOf, no, wasmStats, type Kind, type Held, I32, I64, F64, VOID, SIGNED_NARROW, MASK, WIDE, isWidth, isLong, RANGE, kindOf, type Link, linkOf, Bytes, type Address, type Host, textOf, type Import, type Fn, readsOnly } from './scanWasmBase'
 import type { WasmBody } from './scanWasmBase'
 import * as calls from './scanWasmCalls'
 
@@ -39,7 +39,20 @@ export class Emitter {
   constructor(
     readonly scope: GenScope,
     readonly link: Link,
+    /** this body is for a program that holds forced values (typed/hold.ts) */
+    readonly holding = false,
   ) {}
+
+  /** the held values stored over what the statement before stored */
+  hold(): void {
+    if (this.holding) this.w.u8(0x41).sleb(placeOf(this.link, HOLD_APPLY)).u8(0x11).uleb(this.type([], [])).uleb(0)
+  }
+  /** what a standard block's call is given for the input it keeps at `off` in the instance at `f`: the held value, or
+   *  the local `v` */
+  holdInput(f: number, off: number, v: number, t: typeof F64 | typeof I64 = F64): void {
+    this.w.u8(0x20).uleb(f).u8(0x41).sleb(off).u8(0x6a).u8(0x20).uleb(v)
+    this.w.u8(0x41).sleb(placeOf(this.link, t === F64 ? HOLD_INPUT : HOLD_INPUT64)).u8(0x11).uleb(this.type([I32, t], [t])).uleb(0).u8(0x21).uleb(v)
+  }
 
   wk(v: unknown): number {
     this.W.push(v)
@@ -888,6 +901,7 @@ export class Emitter {
     wasmStats.statements++
     this.#mine.push([])
     this.native(s)
+    if (s.node === 'assign' || s.node === 'fbcall' || s.node === 'invoke') this.hold()
     this.#release()
   }
 
@@ -1178,6 +1192,7 @@ export class Emitter {
     else this.fit(vt, this.wk(vt), -1)
     w.u8(0x21).uleb(held)
     this.place(counter, held, kindOf(vt))
+    this.hold()
     w.u8(0x02).u8(VOID)
     this.open({ cont: n })
     this.list(s.body)
@@ -1223,6 +1238,7 @@ export class Emitter {
     w.u8(0x20).uleb(i).u8(0x20).uleb(end).u8(unsigned ? 0x58 : 0x57).u8(0x20).uleb(i).u8(0x20).uleb(end).u8(unsigned ? 0x5a : 0x59).u8(0x20).uleb(step).u8(0x42).sleb(0).u8(0x55).u8(0x1b)
     w.u8(0x45).u8(0x0d).uleb(1)
     this.place(counter, i, kindOf(vt))
+    this.hold()
     w.u8(0x02).u8(VOID)
     this.open({ cont: n })
     this.list(s.body)
@@ -1409,7 +1425,7 @@ function instantiate(body: Stmt[], value: Expr | undefined, scope: GenScope, int
   const memory = memoryOf((H as unknown as { U8: Uint8Array }).U8.buffer as ArrayBuffer)
   if (!memory) throw new Error('the program is not in a WebAssembly memory')
   const link = linkOf(memory)
-  const em = new Emitter(scope, link)
+  const em = new Emitter(scope, link, extra.holding === true)
   em.internals = internals
   const bytes = em.module(body, value)
   const host: Host = { H, W: em.W, x: internals, text: '', args: [], texts: [] }

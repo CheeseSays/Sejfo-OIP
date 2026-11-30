@@ -17,7 +17,7 @@
 import { describe, expect, it } from 'vitest'
 import { compile, setScanEngine, typedRefusals } from '../interpreter'
 import { codegenFallbacks } from '../scanCodegen'
-import { compareEngines, randomWrites, seeded, type OracleStep } from '../scanEngineOracle'
+import { compareEngines, randomForces, randomWrites, seeded, type OracleStep } from '../scanEngineOracle'
 import { generateRefProgram } from './stExprRef'
 import { generateProgram } from './stFuzzGen'
 import { minimizeLines } from './stFuzzMin'
@@ -98,6 +98,26 @@ describe('differential fuzzing: random ST programs scan alike on the walker and 
       expect(compared).toBeGreaterThan(ran * 100)
     }
   }, 600_000)
+})
+
+describe('differential fuzzing: random ST programs hold random forces alike on the walker and the typed engine', () => {
+  it(`${seeds.length} seeded programs from seed ${seeds[0]}`, () => {
+    const failures: string[] = []
+    let held = 0
+    for (const seed of seeds) {
+      const { src } = generateProgram(seed)
+      const more = [...steps, ...steps]
+      // (a loop whose counter is held spins to the watchdog, a second on the walker: few seeds may hold one)
+      const counters = new Set([...src.matchAll(/(?:FOR|WHILE|UNTIL) (\w+)/g)].map((m) => m[1]!.toUpperCase()))
+      const random = randomForces(seeded(seed + 77), 1 + (seed % 4))
+      const forces: typeof random = (i, memory) => Object.fromEntries(Object.entries(random(i, memory)).filter(([k]) => seed % 125 === 0 || !counters.has(k.split('.').find((x) => counters.has(x.toUpperCase()))?.toUpperCase() ?? '')))
+      const r = compareEngines(src, more, { forces })
+      held += r.held ?? 0
+      if (r.diffs.length > 0) failures.push(`seed ${seed}: ${r.diffs[0]!}`)
+    }
+    expect(failures).toEqual([])
+    if (one === undefined) expect(held).toBeGreaterThan(seeds.length * 4) // not vacuous
+  })
 })
 
 describe('reference fuzzing: random expressions hold the values IEC arithmetic gives them, on both engines', () => {

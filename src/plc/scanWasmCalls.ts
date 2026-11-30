@@ -6,8 +6,9 @@ import { identKey } from './program'
 import { big, FB_INPUT_TYPES, FB_INPUTS, is64 } from './runtime'
 import type { MethodRunner } from './scanCodegen'
 import type { Emitter } from './scanWasm'
+import { INPUT_ALIASES } from './held'
 import { no, type Kind, type Held, I32, I64, F64, VOID, isWidth, isLong, kindOf, placeOf, type Address, type Host, textOf, readsOnly } from './scanWasmBase'
-import type { TypeLayout } from './typed/layout'
+import type { FieldLayout, TypeLayout } from './typed/layout'
 import type { Expr, FbType, ScalarType, Stmt, TagValue, Value } from './types'
 import { StError, isStringType } from './types'
 
@@ -471,8 +472,34 @@ export function blockCall(em: Emitter, s: Extract<Stmt, { node: 'fbcall' }>): vo
     given.set(identKey(a.name), v)
   }
   for (const store of kept) store()
+  if (em.holding) {
+    for (const [name, v] of given) {
+      const field = inputField(rec, name)
+      if (field) em.holdInput(f, field.off, v)
+    }
+    // an input the call leaves out has the value the block keeps, unless it is held
+    for (const field of rec.fields) {
+      if (field.input === undefined) continue
+      const at: Address = { dyn: () => void em.w.u8(0x20).uleb(f), off: field.off, layout: field.layout }
+      if (field.layout.kind === 'scalar' && is64(field.layout.scalar)) {
+        const v = em.local(I64)
+        em.loadAt(at)
+        w.u8(0x21).uleb(v)
+        em.holdInput(f, field.off, v, I64)
+        em.storeAt(at, v)
+        continue
+      }
+      if ([...given.keys()].some((name) => inputField(rec, name) === field)) continue
+      const v = em.local(F64)
+      em.toF(em.loadAt(at))
+      w.u8(0x21).uleb(v)
+      em.holdInput(f, field.off, v)
+      given.set(identKey(field.input), v)
+    }
+  }
   if (blk === 'TON' || blk === 'TOF' || blk === 'TP') timerBlock(em, blk, f, given, rec)
   else if (!hostBlock(em, blk, f, given)) return no('a block with this many inputs')
+  em.hold()
   for (const a of s.args.filter((x) => x.out)) {
     const field = rec.byKey.get(identKey(a.name))
     if (!field || field.hidden || field.layout.kind !== 'scalar') return no(`the output '${a.name}'`)
@@ -483,6 +510,8 @@ export function blockCall(em: Emitter, s: Extract<Stmt, { node: 'fbcall' }>): vo
     em.place(a.value, q, k)
   }
 }
+
+const inputField = (rec: Extract<TypeLayout, { kind: 'struct' }>, name: string): FieldLayout | undefined => rec.fields.find((x) => x.input !== undefined && (x.input === name || x.input === INPUT_ALIASES[name]))
 
 /** A standard block the host runs (typed/blocks.ts): its instance, which inputs the call gives, each input, the
  *  clock. False for a block with more inputs than the mask of the given ones holds. */
@@ -762,6 +791,7 @@ export function userCall(em: Emitter, s: Extract<Stmt, { node: 'fbcall' }>, inst
     em.storeGiven(m, v, k, e)
   }
   em.dropTexts(scalars)
+  em.hold()
   // the block's body, through the program's table: no JavaScript between the two
   w.u8(0x20).uleb(f).u8(0x20).uleb(1).u8(0x41).sleb(0).u8(0x41).sleb(placeOf(em.link, em.scope.typed.fb(name)))
   w.u8(0x11).uleb(em.type([I32, F64, I32], [])).uleb(0)

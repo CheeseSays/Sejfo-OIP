@@ -907,4 +907,11 @@ export interface CompiledProgram {
    * (docs/plc-typed-storage.md, "Restart"); what a host built around the program holds is the host's to renew.
    */
   restart?(): void
+  /** Hold values through every scan, whatever the program writes to them, until this is called again: the whole set
+   *  each time. Answers the names it holds. Only a program on the typed engine has it (typed/hold.ts). */
+  hold?(forces: Readonly<Record<string, TagValue>>): ReadonlySet<string>
+  /** the POU that answers for a name, and the name there (a qualified name's rest, a direct address's variable) */
+  place?(name: string): { pou: object; name: string } | null
+  /** every held value into its place, before and after a scan */
+  applyHeld?(): void
 }

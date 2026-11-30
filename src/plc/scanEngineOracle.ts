@@ -26,6 +26,9 @@ export interface OracleStep {
 export interface OracleOptions {
   /** values to write after scan `i`, before the next - given the variables the program holds */
   between?: (i: number, keys: readonly string[], memory: Readonly<Record<string, TagValue>>) => Record<string, TagValue>
+  /** values both engines hold through scan `i` (CompiledProgram.hold), given every value the program holds, inside its
+   *  blocks too. The two must hold the same ones, and each must be what it is held at when the scan is over. */
+  forces?: (i: number, memory: Readonly<Record<string, TagValue>>) => Record<string, TagValue>
   /** stop after this many differences */
   maxDiffs?: number
 }
@@ -36,6 +39,8 @@ export interface OracleResult {
   scans: number
   /** the variables compared after each scan */
   compared: number
+  /** the forced values both engines held, over every scan */
+  held?: number
   /** the fault both engines stopped on, if the run ended in one */
   fault: string | null
   /** set when the typed engine refused the program (TypedUnsupported): nothing was compared */
@@ -76,12 +81,21 @@ export function compareEngines(src: string, steps: readonly OracleStep[], opts: 
   const runC = run(generated)
   const diffs: string[] = []
   let compared = 0
+  let held = 0
   let scans = 0
   for (let i = 0; i < steps.length && diffs.length < max; i++) {
     const step = steps[i]!
     for (const [k, v] of Object.entries(step.in ?? {})) {
       walker.setInput(k, v)
       generated.setInput(k, v)
+    }
+    const forces = opts.forces?.(i, walker.deepMemory)
+    if (forces) {
+      const [a, b] = [walker, generated].map((p) => [...p.hold!(forces)].sort().join(' '))
+      if (a !== b) diffs.push(`scan ${i}: walker holds '${a}', typed '${b}' of ${JSON.stringify(forces)}`)
+      held += a === '' ? 0 : a!.split(' ').length
+      walker.applyHeld!()
+      generated.applyHeld!()
     }
     let fw: string | null = null
     let fc: string | null = null
@@ -96,9 +110,13 @@ export function compareEngines(src: string, steps: readonly OracleStep[], opts: 
       fc = e instanceof Error ? e.message : String(e)
     }
     scans++
+    if (forces) {
+      walker.applyHeld!()
+      generated.applyHeld!()
+    }
     if (fw !== null || fc !== null) {
       if (fw !== fc) diffs.push(`scan ${i}: walker ${fw === null ? 'ran' : `faulted (${fw})`}, typed ${fc === null ? 'ran' : `faulted (${fc})`}`)
-      return { diffs, scans, compared, fault: fw === fc ? fw : null }
+      return { diffs, scans, compared, held, fault: fw === fc ? fw : null }
     }
     // everything each holds, inside function block instances too (deepMemory): state no surface lists is where a
     // wrong address in the typed engine's arena would land unseen
@@ -130,7 +148,7 @@ export function compareEngines(src: string, steps: readonly OracleStep[], opts: 
       }
     }
   }
-  return { diffs, scans, compared, fault: null }
+  return { diffs, scans, compared, held, fault: null }
 }
 
 /** Is `v` exactly what a store into a place of declared type `type` leaves there? A BOOL is a boolean and a STRING
@@ -175,5 +193,35 @@ export function randomWrites(rand: () => number, count: number): NonNullable<Ora
       else if (typeof v === 'string') out[k] = rand() < 0.5 ? '' : 'abc'
     }
     return out
+  }
+}
+
+/** Forces for `forces`: a few values picked at random, inside blocks too, changed every other scan and at times let go. */
+export function randomForces(rand: () => number, count: number): NonNullable<OracleOptions['forces']> {
+  let now: Record<string, TagValue> = {}
+  return (i, memory) => {
+    if (i % 2 === 1) return now
+    now = {}
+    if (i % 8 === 6) return now
+    // (a place a generated program indexes with stays in its range: stFuzzGen.ts ixPlace)
+    const keys = Object.keys(memory).filter((k) => !/(^|\.)gix/.test(k))
+    for (let n = 0; n < count && keys.length > 0; n++) {
+      let k = keys[Math.floor(rand() * keys.length)]!
+      let v: TagValue = memory[k]!
+      // a block's output names the block: at times one of its inputs is held instead
+      const block = /^(.*)\.(Q|QU|QD|ET|CV|Q1)$/.exec(k)
+      if (block && rand() < 0.6) {
+        const inputs = ['IN', 'PT', 'CLK', 'CU', 'CD', 'R', 'LD', 'PV', 'S', 'S1', 'R1']
+        k = `${block[1]}.${inputs[Math.floor(rand() * inputs.length)]!}`
+        v = /PT|PV/.test(k) ? 1 : true
+      } else if (typeof v === 'number' && rand() < 0.15) {
+        k = `${k}.${Math.floor(rand() * 8)}`
+        v = true
+      }
+      if (typeof v === 'boolean') now[k] = rand() < 0.5
+      else if (typeof v === 'number') now[k] = Number.isInteger(v) ? Math.floor(rand() * 200) - 50 : Math.round((rand() * 200 - 50) * 1000) / 1000
+      else now[k] = 'abc'
+    }
+    return now
   }
 }

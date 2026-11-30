@@ -4,7 +4,7 @@
 // and the link-side hooks come in as narrow dependencies (ProgramDeps).
 
 import { controllerOf, controllerTag, partsForController } from '../../core/io/controllerTag'
-import { isWideDigits, lazyTable, watchBit, watchReadOnly } from '../../core/watchTable'
+import { isWideDigits, lazyTable, watchBit, watchReadOnly, watchHoldsBits } from '../../core/watchTable'
 import type { SceneJSON } from '../../core/types'
 import type { PlcFault, SimClient } from '../../sim/client'
 import { commsTags, ControllerError, controllerRuns, LocalPlcLink, runnableSource, StError, unhandledProgramTags } from '../../plc'
@@ -464,16 +464,16 @@ function currentValue(watch: Readonly<Record<string, TagValue>> | null, key: str
   return watch?.[key] ?? (bit ? watchBit(word, Number(bit[2])) : undefined)
 }
 
-/** Is `key`, or the word it is a bit of, inside a function block? A write by that name reaches nothing. */
+/** Is `key`, or the word it is a bit of, inside a function block? A force holds one there; a single write does not reach it. */
 function insideBlock(watch: Readonly<Record<string, TagValue>> | null, key: string): boolean {
   return watch !== null && (watchReadOnly(watch, key) || watchReadOnly(watch, key.replace(/\.[0-9]+$/, '')))
 }
-const blockRefusal = (key: string): string => `'${key}' is inside a function block, which sets it itself`
+const writeRefusal = (key: string): string => `'${key}' is inside a function block, where a value can be forced but not written once`
 
 export function togglePlcBit(deps: PlcWriteDeps, key: string): boolean {
   const { ec } = deps
   const watch = ec.plcProgramWatch
-  if (insideBlock(watch, key)) return false
+  if (insideBlock(watch, key) && !(key in ec.sim.forces)) return false
   const cur = watch?.[key]
   // `Status.3`: one bit of a word. The watch holds the word, so the bit is read out of it here and
   // the write goes by the bit's own name, which the program's setInput understands (interpreter.ts)
@@ -488,7 +488,10 @@ export function togglePlcBit(deps: PlcWriteDeps, key: string): boolean {
     return true
   }
   if (typeof cur !== 'boolean') return false
-  writeOrHold(deps, key, !cur)
+  // (what a forced block value is held at, which is not always what it shows)
+  const held = ec.sim.forces[key]
+  writeOrHold(deps, key, typeof held === 'boolean' ? !held : !cur)
+  if (insideBlock(watch, key)) return true
   // the frame that carries the new value is a step away; show it now, so a second Ctrl+T reads the toggled state
   if (ec.sim.plcState) ec.sim.plcState = { ...ec.sim.plcState, watch: withWatchValue(ec.sim.plcState.watch, key, !cur) }
   return true
@@ -499,7 +502,6 @@ function parsePlcValue(watch: Readonly<Record<string, TagValue>> | null, key: st
   if (!watch) return { error: 'The program is not running' }
   const cur = currentValue(watch, key)
   if (cur === undefined) return { error: `'${key}' is not a value of the running program` }
-  if (insideBlock(watch, key)) return { error: blockRefusal(key) }
   const t = text.trim()
   if (typeof cur === 'boolean') {
     if (/^(1|true|on)$/i.test(t)) return { value: true }
@@ -522,12 +524,14 @@ function parsePlcValue(watch: Readonly<Record<string, TagValue>> | null, key: st
 
 /** Show a written value now: the frame that carries it back is a step away (the worker coerces it to the tag's type). */
 function showWritten(ec: PlcWriteDeps['ec'], key: string, value: number | boolean): void {
-  if (ec.sim.plcState && key in ec.sim.plcState.watch) ec.sim.plcState = { ...ec.sim.plcState, watch: withWatchValue(ec.sim.plcState.watch, key, value) }
+  // (a block's own value is shown as the next frame has it: a held input is what a call gives, not what is there now)
+  if (ec.sim.plcState && key in ec.sim.plcState.watch && !insideBlock(ec.sim.plcState.watch, key)) ec.sim.plcState = { ...ec.sim.plcState, watch: withWatchValue(ec.sim.plcState.watch, key, value) }
 }
 
 export function writePlcValue(deps: PlcWriteDeps, key: string, text: string): string | null {
   const parsed = parsePlcValue(deps.ec.plcProgramWatch, key, text)
   if ('error' in parsed) return parsed.error
+  if (insideBlock(deps.ec.plcProgramWatch, key) && !(key in deps.ec.sim.forces)) return writeRefusal(key)
   writeOrHold(deps, key, parsed.value)
   showWritten(deps.ec, key, parsed.value)
   return null
@@ -540,12 +544,13 @@ export function writePlcValue(deps: PlcWriteDeps, key: string, text: string): st
 export function forcePlcValue(deps: PlcWriteDeps, key: string, text?: string): string | null {
   const { ec, p } = deps
   const watch = ec.plcProgramWatch
+  const bit = /^(.+)\.[0-9]+$/.exec(key)
+  if (bit && watch && watch[key] === undefined && !watchHoldsBits(watch, bit[1]!)) return `'${bit[1]!}' has no bits that can be forced`
   let value: number | boolean
   if (text === undefined) {
     if (!watch) return 'The program is not running'
     const cur = currentValue(watch, key)
     if (cur === undefined) return `'${key}' is not a value of the running program`
-    if (insideBlock(watch, key)) return blockRefusal(key)
     if (isWideDigits(cur)) return `'${key}' is past 2^53, and a force holds a value that is exact only up to there`
     if (typeof cur === 'string') return 'Text is set in the declaration, not while running'
     value = cur

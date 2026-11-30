@@ -67,6 +67,10 @@ export function linkOf(memory: WebAssembly.Memory): Link {
   if (!link) links.set(memory, (link = { table: new WebAssembly.Table({ element: 'anyfunc', initial: 16 }), places: new Map(), clock: new WebAssembly.Global({ value: 'f64', mutable: true }, 0), now: 0, depth: 0 }))
   return link
 }
+/** the table's places for the held values' functions (typed/hold.ts) */
+export const HOLD_APPLY = {}
+export const HOLD_INPUT = {}
+export const HOLD_INPUT64 = {}
 export function placeOf(link: Link, runner: object): number {
   let at = link.places.get(runner)
   if (at === undefined) {

@@ -15,7 +15,8 @@ import type { WatchRange, WatchShape } from '../../core/watchTable'
 import { Arena, watchKindOf } from './arena'
 import { blocksOver } from './blocks'
 import type { MotionChannel } from '../motionChannel'
-import { CLASS_FIELD, holdsInstance, type Layouts, OWN_COPY, type PouLayout, type ScalarLayout, type TypeLayout, TypedUnsupported } from './layout'
+import type { HoldPlace } from './hold'
+import { CLASS_FIELD, type FieldLayout, holdsInstance, type Layouts, OWN_COPY, type PouLayout, type ScalarLayout, type TypeLayout, TypedUnsupported } from './layout'
 
 /** What every typed POU of one program shares: its layouts, its arena (made once every POU has its region), where the
  *  globals are, and a runner per function block definition. */
@@ -52,6 +53,39 @@ export interface TypedProgram {
   readonly motion: Map<number, MotionChannel>
   /** the arena as finish() left it, every POU started and nothing scanned: what a restart copies back */
   built: Uint8Array | null
+  /** the bodies in use are the ones that hold forced values (typed/hold.ts) */
+  holding: boolean
+  /** the generated bodies of the PROGRAMs that hold forced values, made when there first are some */
+  readonly heldBodies: WeakMap<Stmt[], GenBody>
+}
+
+/** A body for the bodies in use: the plain ones, or the ones that hold forced values. */
+function bodyFor(tp: TypedProgram, body: Stmt[], scope: GenScope): GenBody {
+  const made = generateBody(body, scope, tp.internals, tp.holding ? { ...tp.extra!, holding: true } : tp.extra!)
+  if (!made) throw new TypedUnsupported('a program on a host that will not run a WebAssembly module')
+  return made
+}
+
+/** Run the bodies that hold forced values, or the plain ones. They share the memory, so no state moves. */
+export function useHolding(tp: TypedProgram, on: boolean): void {
+  if (tp.holding === on) return
+  const all = [...tp.pous, ...tp.fbs.values(), ...tp.methods, ...[...tp.fns.values()].filter((f): f is TypedFn => typeof f !== 'string' && f.called)]
+  tp.holding = on
+  try {
+    for (const r of all) r.swap()
+  } catch (e) {
+    tp.holding = !on
+    for (const r of all) r.swap()
+    throw e
+  }
+}
+
+/** A runner's body in each of the two sets, made when it is first asked for. */
+class Bodies {
+  readonly #made: [GenBody | null, GenBody | null] = [null, null]
+  get(tp: TypedProgram, body: Stmt[], scope: GenScope): GenBody {
+    return (this.#made[tp.holding ? 1 : 0] ??= bodyFor(tp, body, scope))
+  }
 }
 
 /**
@@ -176,6 +210,7 @@ export class TypedMethod {
   readonly decls: readonly Decl[]
   readonly scope: GenScope
   #body: GenBody | null = null
+  readonly #bodies = new Bodies()
   /** the frame's starting bytes, once known to be the same on every call (every initial value a literal) */
   #start: Uint8Array | null = null
   readonly #literal: boolean
@@ -199,10 +234,10 @@ export class TypedMethod {
   }
 
   prepare(): void {
-    if (this.#body) return
-    const made = generateBody(this.impl.body, this.scope, this.tp.internals, this.tp.extra!)
-    if (!made) throw new TypedUnsupported('a program on a host that will not run a WebAssembly module')
-    this.#body = made
+    this.#body ??= this.#bodies.get(this.tp, this.impl.body, this.scope)
+  }
+  swap(): void {
+    this.#body = this.#bodies.get(this.tp, this.impl.body, this.scope)
   }
 
   /** a frame for one call of it on the instance at `b`: taken off the stack and started (its variables to their
@@ -248,6 +283,7 @@ export class TypedFb {
   readonly layout: PouLayout
   readonly scope: GenScope
   #body: GenBody | null = null
+  readonly #bodies = new Bodies()
 
   readonly #methods = new Map<MethodDef, TypedMethod>()
   readonly #bases = new Map<string, { run(b: number, now: number): void }>()
@@ -273,16 +309,8 @@ export class TypedFb {
     let r = this.#bases.get(identKey(base))
     if (!r) {
       const def = this.tp.fbDefs.get(identKey(base))!
-      let body: GenBody | null = null
-      r = {
-        run: (b, now) => {
-          if (!body) {
-            body = generateBody(def.body, this.scope, this.tp.internals, this.tp.extra!)
-            if (!body) throw new TypedUnsupported('a program on a host that will not run a WebAssembly module')
-          }
-          body(b, now)
-        },
-      }
+      const bodies = new Bodies()
+      r = { run: (b, now) => bodies.get(this.tp, def.body, this.scope)(b, now) }
       this.#bases.set(identKey(base), r)
     }
     return r
@@ -294,14 +322,13 @@ export class TypedFb {
 
   /** the body generated (at compile time: finish() prepares every block a program can reach) */
   prepare(): GenBody {
-    if (!this.#body) {
-      const made = generateBody(this.def.body, this.scope, this.tp.internals, this.tp.extra!)
-      if (!made) throw new TypedUnsupported('a program on a host that will not run a WebAssembly module')
-      this.#body = made
-      // a WebAssembly body is put where the calls of it look
-      publishWasmBody(this, made)
-    }
-    return this.#body
+    if (!this.#body) this.swap()
+    return this.#body!
+  }
+  swap(): void {
+    this.#body = this.#bodies.get(this.tp, this.def.body, this.scope)
+    // a WebAssembly body is put where the calls of it look
+    publishWasmBody(this, this.#body)
   }
 
   run(b: number, now: number): void {
@@ -345,6 +372,7 @@ export class TypedFn {
   /** the region's starting bytes, once known to be the same on every call (every initial value a literal) */
   #start: Uint8Array | null = null
   #body: GenBody | null = null
+  readonly #bodies = new Bodies()
 
   constructor(
     private readonly tp: TypedProgram,
@@ -370,9 +398,7 @@ export class TypedFn {
 
   prepare(): void {
     if (this.#body) return
-    const made = generateBody(this.def.body, this.scope, this.tp.internals, this.tp.extra!)
-    if (!made) throw new TypedUnsupported('a program on a host that will not run a WebAssembly module')
-    this.#body = made
+    this.swap()
     const a = this.tp.arena!
     this.#inputs = this.def.decls.filter((d) => d.section === 'VAR_INPUT').map((d) => {
       const f = this.layout.byKey.get(identKey(d.name))!
@@ -389,6 +415,10 @@ export class TypedFn {
       const slot = ret.layout
       this.#result = () => a.raw(slot, at)
     } else this.#resultAt = at
+  }
+
+  swap(): void {
+    this.#body = this.#bodies.get(this.tp, this.def.body, this.scope)
   }
 
   /** a call whose result is a whole array or struct: the result copied to `dst` (the call site's region), and `dst` */
@@ -639,13 +669,59 @@ export class TypedPou implements Pou {
   start(): void {
     this.reset()
     if (this.body.length === 0) return
-    let gen = this.tp.bodies.get(this.body)
-    if (!gen) {
-      const made = generateBody(this.body, this.#scope, this.tp.internals, this.tp.extra!)
-      if (!made) throw new TypedUnsupported('a program on a host that will not run a WebAssembly module')
-      this.tp.bodies.set(this.body, (gen = made))
-    }
+    this.swap()
+  }
+
+  swap(): void {
+    if (this.body.length === 0) return
+    const made = this.tp.holding ? this.tp.heldBodies : this.tp.bodies
+    let gen = made.get(this.body)
+    if (!gen) made.set(this.body, (gen = bodyFor(this.tp, this.body, this.#scope)))
     this.#body = gen
+  }
+
+  /** Where a force on `name` holds: a variable, an element, a field, one bit of a word, and what is inside a function
+   *  block. Undefined for a constant, and for what is no single value. */
+  holdPlace(name: string): HoldPlace | undefined {
+    const head = /^[A-Za-z_][A-Za-z0-9_]*/.exec(name)?.[0] ?? ''
+    const root = head === '' ? undefined : this.#place(head)
+    if (!root || root.decl.constant || isRef(root.decl.type) || isInterface(root.decl.type)) return undefined
+    const steps = name.slice(head.length).match(/\.[A-Za-z_][A-Za-z0-9_]*|\.[0-9]+|\[[^\]]*\]/g) ?? []
+    if (steps.join('') !== name.slice(head.length)) return undefined
+    let { addr, layout } = root as { addr: number; layout: TypeLayout }
+    let bit: number | undefined
+    let field: FieldLayout | undefined
+    for (const step of steps) {
+      if (bit !== undefined) return undefined
+      if (/^\.[0-9]/.test(step)) {
+        if (layout.kind !== 'scalar' || layout.enumerated || !isInt(layout.scalar)) return undefined
+        bit = Number(step.slice(1))
+        if (bit >= layout.size * 8) return undefined
+      } else if (step.startsWith('[')) {
+        if (layout.kind !== 'array') return undefined
+        const at = step.slice(1, -1).split(',').map((x) => Number(x.trim()))
+        if (at.length !== layout.dims.length) return undefined
+        for (let k = 0; k < at.length; k++) {
+          const d = layout.dims[k]!
+          if (!Number.isInteger(at[k]) || at[k]! < d.lo || at[k]! > d.hi) return undefined
+          addr += (at[k]! - d.lo) * layout.strides[k]!
+        }
+        layout = layout.elem
+      } else {
+        if (layout.kind !== 'struct') return undefined
+        const key = identKey(step.slice(1))
+        const { block, fb } = layout
+        field = block ? layout.fields.find((x) => (x.input ?? (x.hidden ? null : x.name)) === key) : layout.byKey.get(key)
+        if (!field || (!block && field.hidden) || field.ref || field.iface !== undefined) return undefined
+        if (fb && runnerOf(this.tp, fb).env.get(key)?.constant) return undefined
+        addr += field.off
+        layout = field.layout
+      }
+    }
+    if (layout.kind !== 'scalar' || layout.pointer) return undefined
+    const input = field?.input !== undefined
+    if (input && bit !== undefined) return undefined
+    return { addr, layout, ...(bit !== undefined ? { bit } : {}), ...(input ? { input: true as const } : {}) }
   }
 
   scan(now: number): void {
@@ -967,8 +1043,10 @@ function shapeOf(layout: TypeLayout): WatchShape | null {
     const fields: { name: string; off: number; shape: WatchShape }[] = []
     for (const f of layout.fields) {
       const name = f.input ?? (f.hidden ? null : f.name)
-      const s = name !== null && f.iface === undefined && !f.ref ? shapeOf(f.layout) : null
-      if (s) fields.push({ name: name!, off: f.off, shape: s })
+      // (a block's constant is left out: it is in the declaration, and neither a write nor a force changes it)
+      const constant = layout.fb !== undefined && (layout as PouLayout).decls?.get(identKey(f.name))?.constant === true
+      const s = name !== null && f.iface === undefined && !f.ref && !constant ? shapeOf(f.layout) : null
+      if (s) fields.push({ name: name!, off: f.off, shape: f.input !== undefined && 'kind' in s ? { ...s, whole: true } : s })
     }
     shape = fields.length > 0 ? { fields, ...(layout.block || layout.fb ? { readOnly: true as const } : {}) } : null
   } else {

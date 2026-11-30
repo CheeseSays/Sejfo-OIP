@@ -210,8 +210,8 @@ The editor reads a running program's values from a copy of the arena, not from a
 - **Function blocks.** An instance's outputs are keys. Its inputs, its own variables and the blocks inside it are not,
   and neither is a block inside an array or a structure. They are in the memory already, so a variable that holds a
   block is a range too, and the table answers them by name (`table['Fill.PT']`, `table['Zones[3].Timer.Q']`) at no cost
-  to a scan. A shape that is a block's is `readOnly`: a write by such a name reaches nothing, so the editor refuses it
-  and a force (`watchReadOnly`). Gated by `blockWatch.test.ts`.
+  to a scan. A shape that is a block's is `readOnly`: a single write by such a name reaches nothing, so the editor
+  refuses one (`watchReadOnly`). A force holds one ("Forces" below). Gated by `blockWatch.test.ts`.
 - **Where a table still travels.** A program on the walker, and several simulated controllers in one run (their
   tables are merged by name).
 
@@ -219,6 +219,28 @@ Listing a Proxy's keys with `Object.keys` or a spread is slow at that size, sinc
 that lists a table's keys, copies it or counts it uses the helpers in core/watchTable.ts (`watchKeysOf`,
 `forEachWatchValue`, `watchKeyCount`, `overlayTable`, and `withWatchValue` in core/watchKeys.ts). What is derived
 from the keys alone is kept per key set (core/watchKeys.ts), not per table.
+
+## Forces
+
+A force (`LocalPlcLink.setForces`) holds a value through the whole scan: whatever the program writes to it, the next
+statement reads the held value. It may be a variable, an element, a field, one bit of a word, or what is inside a
+function block. IEC does not say what a force is, so this rule is ours.
+
+- **Where it is applied.** Before and after each scan, after every statement that stores something (an assignment, a
+  call, a FOR counter's step), and between a block call's inputs and its body. A standard block's input is held as what
+  a call gives it and is not stored by itself: a block may keep an input as an edge's previous value, so a stored one
+  would hide the edge, and a block that is not called has been given nothing.
+- **It costs a scan nothing until there is one.** The typed engine has two sets of bodies over one memory
+  ([typed/hold.ts](../src/plc/typed/hold.ts)). The plain ones have no trace of forces. The first force generates the
+  others, which call through the program's table after every store (about 5 ms for a program of 1,000 blocks, 70 ms for
+  one of 20,000 statements), and releasing the last one puts the plain ones back. No state moves either way.
+- **The held values are a module of their own**, made again when a force changes (about 0.1 ms). A scan with one force
+  takes two to three times as long.
+- **A new statement that stores** goes through `Emitter.stmt`, which follows it with the call. One that runs code between
+  its stores calls `hold()` between them.
+- **The walker holds by the same rule** ([held.ts](../src/plc/held.ts)), and the typed engine's is checked against it:
+  `forces.test.ts` and the forced half of `stFuzz.test.ts` run both under random forces.
+- A text and a constant are not forced.
 
 ## Restart
 

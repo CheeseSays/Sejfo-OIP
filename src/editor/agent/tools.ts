@@ -829,7 +829,7 @@ const setTag: AgentTool = {
 const forceTag: AgentTool = {
   name: 'force_tag',
   description:
-    'Force a variable of the running PLC program: hold it at a value across scans until released, whatever the program ' +
+    'Force a variable of the running PLC program, or a value inside a function block (Fill.Q, Fill.PT): hold it at a value until released, whatever the program ' +
     'writes or the parts feed (commissioning: run a conveyor by hand, block a sensor). Omit `value` to hold the value it ' +
     'has now. It stays until release_forces, through stop and into the next run from its first scan; opening another ' +
     'project releases it. Never written to the document.',

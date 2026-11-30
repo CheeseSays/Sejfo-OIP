@@ -197,6 +197,35 @@ async function main() {
     await page.waitForTimeout(200)
     check('loading a scene releases every force, and the count goes', JSON.stringify(await forces(page)) === '{}' && (await toolbarCount(page)) === null, `${JSON.stringify(await forces(page))} ${await toolbarCount(page)}`)
 
+    // A block's own values: an output held against the block, an input as the call gives it, and a scan that reads them
+    await page.evaluate((src) => {
+      window.__oip.store.loadStProgram(src)
+      window.__oip.controller.run()
+    }, 'VAR Fill : TON; Cells : ARRAY[1..2] OF TON; Done : BOOL; Early : BOOL; N : INT; Seen : INT; END_VAR\nVAR_OUTPUT Lamp : BOOL; END_VAR\nFill(IN := TRUE, PT := T#1h, Q => Done);\nCells[2](IN := TRUE, PT := T#1h);\nEarly := Cells[2].Q;\nN := 1;\nSeen := N;\nLamp := TRUE;\n')
+    const blockValues = () => page.evaluate(() => { const w = window.__oip.controller.sim.plcState?.watch; return w ? { done: w.Done, early: w.Early, q: w['Fill.Q'], pt: w['Fill.PT'], seen: w.Seen } : null })
+    const until = async (ok) => {
+      for (let i = 0; i < 300; i++) {
+        const v = await blockValues()
+        if (v && ok(v)) return v
+        await page.waitForTimeout(100)
+      }
+      return null
+    }
+    check('a timer of an hour runs', !!(await until((v) => v.pt === 3600000 && v.done === false)), JSON.stringify(await blockValues()))
+    const refused = await page.evaluate(() => [['Fill.Q', '1'], ['Cells[2].PT', '50'], ['N', '7']].map(([k, v]) => window.__oip.controller.forcePlcValue(k, v)))
+    check('its output, a preset of one in an array, and a variable are forced', refused.every((w) => w === null), JSON.stringify(refused))
+    const forcedNow = await until((v) => v.done === true && v.early === true && v.seen === 7)
+    check('the program reads them in the same scan that writes them', !!forcedNow, JSON.stringify(forcedNow ?? (await blockValues())))
+    const refusal = await page.evaluate(() => window.__oip.controller.writePlcValue('Fill.PT', '5'))
+    check('a single write inside a block is refused, and says it can be forced', /can be forced but not written once/.test(refusal ?? ''), String(refusal))
+    await add.fill('Fill.Q, Cells[2].IN')
+    await add.press('Enter')
+    await page.waitForTimeout(300)
+    check("the dock marks a forced block's value, and offers a force on another", (await forcedMark(page, 'Fill.Q')) && (await page.evaluate((s) => !!document.querySelector(`${s} [data-testid="plc-watch-force"]`), row('Cells[2].IN'))))
+    await page.evaluate(() => window.__oip.controller.releasePlcForces())
+    check('released, the block works them out again', !!(await until((v) => v.done === false && v.seen === 1)), JSON.stringify(await blockValues()))
+    await page.evaluate(() => window.__oip.controller.stop())
+
     // ---- the rungs mark a forced contact
     await page.evaluate((src) => {
       const st = window.__oip.store

@@ -314,6 +314,7 @@ export class LocalPlcLink implements PlcLink {
   #outPorts: TagPort[] | null = null
   // held forces, each resolved once (see setForces): written before every scan and again after it
   #forces: { set: (v: TagValue) => void; value: TagValue }[] = []
+  #forcing = false
   /** bare scene tag -> the sole program instance's variable ({@link soleInstanceAliases}) */
   readonly aliases: ReadonlyMap<string, string>
 
@@ -472,13 +473,15 @@ export class LocalPlcLink implements PlcLink {
 
   /**
    * Hold variables at a value until released: the whole table, replacing the last one ({} releases them all). A held
-   * value is written before each scan, so the program reads it whatever the scene feeds, and again after the scan,
-   * so the output image and the next scan see it whatever the program wrote. Commissioning's force, as distinct from
-   * {@link force}'s one write. A name the program does not have is ignored, as {@link write} ignores it.
+   * value is held through the scan where the program can (CompiledProgram.hold): the program reads it whatever the
+   * scene feeds and whatever it wrote. Otherwise it is written before each scan and after it. Commissioning's force,
+   * as distinct from {@link force}'s one write. A name the program does not have is ignored, as {@link write} ignores it.
    */
   setForces(forces: Readonly<Record<string, TagValue>>): void {
-    this.#forces = Object.entries(forces).map(([tag, value]) => {
-      const name = this.#resolve(tag)
+    const named = Object.fromEntries(Object.entries(forces).map(([tag, value]) => [this.#resolve(tag), value]))
+    // what the program holds itself, through the whole scan; the rest is written before and after it
+    const held = this.prog.hold?.(named)
+    this.#forces = Object.entries(named).filter(([name]) => !held?.has(name)).map(([name, value]) => {
       // a plain variable takes its port, as the inputs and outputs do; a struct path or one bit of a word (`Status.3`)
       // goes by name, which only setInput walks
       if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
@@ -487,11 +490,13 @@ export class LocalPlcLink implements PlcLink {
       }
       return { set: (v: TagValue) => this.prog.setInput(name, v), value }
     })
+    this.#forcing = Object.keys(forces).length > 0
     this.#applyForces()
   }
 
   #applyForces(): void {
     for (const f of this.#forces) f.set(f.value)
+    this.prog.applyHeld?.()
   }
 
   /** `inputsRev`: a number the caller changes whenever `inputs` may hold other values than at its last call. With
@@ -554,9 +559,9 @@ export class LocalPlcLink implements PlcLink {
       this.#readInputs(c, inputs)
     }
     this.#storeInputs(c)
-    if (this.#forces.length > 0) this.#applyForces()
+    if (this.#forcing) this.#applyForces()
     scan()
-    if (this.#forces.length > 0) this.#applyForces()
+    if (this.#forcing) this.#applyForces()
     return this.#outputTable()
   }
 

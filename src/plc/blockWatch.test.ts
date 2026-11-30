@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { lazyTable, memoryTable, overlayTable, putWatchValue, watchElementKey, watchElementsUnder, watchHas, watchKeysOf, watchReadOnly } from '../core/watchTable'
+import { lazyTable, memoryTable, overlayTable, putWatchValue, watchElementKey, watchElementsUnder, watchHas, watchHoldsBits, watchKeysOf, watchReadOnly } from '../core/watchTable'
 import { compile } from './interpreter'
 import { FB_POSITIONAL } from './runtime'
 import { BLOCKS } from './typed/layout'
@@ -176,5 +176,25 @@ t(IN := TRUE, PT := T#3s);`)
     program.scan(0.01)
     const table = tableOf(program)
     expect([table['t.PT'], table['t.IN'], table['t.Q']]).toEqual([5000, true, false])
+  })
+
+  it('says whose bits can be forced, and leaves a block’s constant out', () => {
+    const program = compile(`FUNCTION_BLOCK B
+VAR CONSTANT k : INT := 3; END_VAR
+VAR w : UINT; f : REAL; END_VAR
+w := w + 1;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR b : B; c : CTU; t : TON; n : DINT; e : REAL; END_VAR
+b(); c(PV := 3); t(PT := T#1s); n := n + 1;
+END_PROGRAM`)
+    program.scan(0.1)
+    const table = tableOf(program)
+    for (const over of [table, overlayTable({ z: 1 }, table), lazyTable(() => table)]) {
+      expect(['b.w', 'n', 'c.CV', 'B.W'].map((k) => watchHoldsBits(over, k))).toEqual([true, true, true, true])
+      expect(['c.PV', 't.PT', 't.ET', 't.Q', 'b.f', 'e', 'nope'].map((k) => watchHoldsBits(over, k))).toEqual([false, false, false, false, false, false, false])
+    }
+    expect(watchHoldsBits({ n: 1 }, 'n')).toBe(true)
+    expect([watchHas(table, 'b.w'), watchHas(table, 'b.k')]).toEqual([true, false])
   })
 })

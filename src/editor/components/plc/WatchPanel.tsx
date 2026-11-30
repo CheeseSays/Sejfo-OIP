@@ -356,10 +356,11 @@ export function WatchPanel({ store, state, controller }: WatchPanelProps): React
       return next
     })
   }
-  const isReadOnly = (key: string | null): boolean => key !== null && !!controller?.plcWatch && watchReadOnly(controller.plcWatch, key)
+  // a block's own value takes no single write, until it is forced
+  const isReadOnly = (key: string | null): boolean => key !== null && !(key in forces) && !!controller?.plcWatch && watchReadOnly(controller.plcWatch, key)
   // Force holds the value the row shows; Release gives it back to the program. Only for a value a write can change.
   const forceButton = (name: string, key: string | null, value: TagValue | undefined): ReactElement | null => {
-    if (!writable || key === null || !controller || value === undefined || typeof value === 'string' || isReadOnly(key)) return null
+    if (!writable || key === null || !controller || value === undefined || typeof value === 'string') return null
     const held = key in forces
     return (
       <button

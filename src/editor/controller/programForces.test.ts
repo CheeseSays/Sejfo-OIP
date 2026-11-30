@@ -113,19 +113,25 @@ describe('64-bit values, controller side', () => {
     expect(d.ec.sim.forces).toEqual({ Mask: 2 ** 35 + 1 })
   })
 
-  it("refuses to write, force or toggle a function block's value, which no write reaches", () => {
+  it("forces a function block's value, and writes it only while it is forced", () => {
     const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s);')
     program.scan(0.1)
     const plan = program.watchPlan!()!
     const table = memoryTable(plan.layout, plan.memory.slice(0))
     const d = deps(table as Record<string, number | boolean>)
-    for (const key of ['Fill.PT', 'Fill.ET', 'Fill.ET.0', 'Zones[2].PT']) {
-      expect(writePlcValue(d, key, '1'), key).toMatch(/inside a function block/)
-      expect(forcePlcValue(d, key), key).toMatch(/inside a function block/)
-      expect(forcePlcValue(d, key, '1'), key).toMatch(/inside a function block/)
-    }
+    for (const key of ['Fill.PT', 'Zones[2].PT']) expect(writePlcValue(d, key, '1'), key).toMatch(/can be forced but not written once/)
     expect([togglePlcBit(d, 'Fill.IN'), togglePlcBit(d, 'Fill.Q'), togglePlcBit(d, 'Fill.ET.0')]).toEqual([false, false, false])
     expect([d.writes, d.ec.sim.forces]).toEqual([[], {}])
+    for (const key of ['Fill.ET.0', 'Fill.PT.1', 'Zones[2].PT.0']) expect(forcePlcValue(d, key, '1'), key).toMatch(/no bits/)
+    expect(forcePlcValue(d, 'Bits.3', '1')).toBeNull()
+    releasePlcForces(d)
+    expect([forcePlcValue(d, 'Fill.PT'), forcePlcValue(d, 'Fill.Q', '1'), forcePlcValue(d, 'Zones[2].IN')]).toEqual([null, null, null])
+    expect(d.ec.sim.forces).toEqual({ 'Fill.PT': 5000, 'Fill.Q': true, 'Zones[2].IN': true })
+    // a write to a forced one changes what it is held at; the table shows Q as it was, and the toggle goes by the force
+    expect(writePlcValue(d, 'Fill.PT', '70')).toBeNull()
+    expect(togglePlcBit(d, 'Fill.Q')).toBe(true)
+    expect(d.ec.sim.forces).toEqual({ 'Fill.PT': 70, 'Fill.Q': false, 'Zones[2].IN': true })
+    expect(d.writes).toEqual([])
     expect(writePlcValue(d, 'Bits', '3')).toBeNull()
     expect(forcePlcValue(d, 'Nope')).toMatch(/not a value/)
   })

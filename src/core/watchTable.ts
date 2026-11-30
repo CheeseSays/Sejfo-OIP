@@ -65,9 +65,9 @@ export interface WatchLayout {
 }
 
 /** What a place of a range holds: one value (its WATCH_KIND), a structure's fields, or an array. `readOnly`: a function
- *  block's instance, whose values only its body and its calls set. */
+ *  block's instance (`whole`: a standard block's input, forced only as a whole), whose values its body and its calls set: a force holds one, and a single write does not reach it. */
 export type WatchShape =
-  | { kind: number }
+  | { kind: number; whole?: true }
   | { fields: readonly { name: string; off: number; shape: WatchShape }[]; readOnly?: true }
   | { dims: readonly { lo: number; hi: number; stride: number }[]; elem: WatchShape }
 
@@ -92,6 +92,8 @@ interface WatchSource {
   elementsUnder?(name: string, max: number): { keys: string[]; more: number } | null
   /** whether `key` is one of `keys`, when the source can say without searching them ({@link watchLists}) */
   lists?(key: string): boolean
+  /** whether one bit of `name` can be held ({@link watchHoldsBits}) */
+  holdsBits?(name: string): boolean
   /** whether `name` is inside a function block ({@link watchReadOnly}) */
   readOnly?(name: string): boolean
   /** every value of an unlisted array of single values into `out` ({@link readUnlistedArray}) */
@@ -293,6 +295,13 @@ class MemorySource implements WatchSource {
     return locate(this.#layout, name, true)?.readOnly ?? false
   }
 
+  holdsBits(name: string): boolean {
+    const at = placeOf(this.#layout, name, true)
+    if (at && 'kind' in at.shape) return at.shape.whole !== true && isWordKind(at.shape.kind)
+    const i = indexOf(this.#layout).get(name)
+    return i !== undefined && isWordKind(this.#layout.kinds[i]!)
+  }
+
   elementsUnder(name: string, max: number): { keys: string[]; more: number } | null {
     const at = placeOf(this.#layout, name, true)
     if (!at || 'kind' in at.shape) return null
@@ -422,6 +431,10 @@ class OverlaySource implements WatchSource {
   readOnly(name: string): boolean {
     return watchReadOnly(this.over, name)
   }
+
+  holdsBits(name: string): boolean {
+    return watchHoldsBits(this.over, name)
+  }
 }
 
 const SOURCE = Symbol('watch source')
@@ -486,6 +499,9 @@ class LazySource implements WatchSource {
   readOnly(name: string): boolean {
     return watchReadOnly(this.#built(), name)
   }
+  holdsBits(name: string): boolean {
+    return watchHoldsBits(this.#built(), name)
+  }
   readArray(name: string, out: WatchValue[]): boolean {
     return readUnlistedArray(this.#built(), name, out)
   }
@@ -544,8 +560,17 @@ export function watchLists(table: Readonly<Record<string, WatchValue>>, key: str
   return source.lists ? source.lists(key) : source.keys.includes(key)
 }
 
-/** Is `name` inside a function block (`Fill.PT`, `Zones[3].Timer.Q`)? Its body and its calls set those, so a write or
- *  a force does not reach one. A table that is a plain object does not know, and says no. */
+/** a place whose bits a name reaches: a whole number's, not a real's or a time's */
+const isWordKind = (kind: number): boolean => kind !== WATCH_KIND.BOOL && kind !== WATCH_KIND.F32 && kind !== WATCH_KIND.F64 && kind !== WATCH_KIND.STRING
+
+/** Can one bit of `name` be forced? A time or a real has none, and a standard block's input is held whole. A table that
+ *  is a plain object does not know, and says yes. */
+export function watchHoldsBits(table: Readonly<Record<string, WatchValue>>, name: string): boolean {
+  return sources.get(table)?.holdsBits?.(name) ?? true
+}
+
+/** Is `name` inside a function block (`Fill.PT`, `Zones[3].Timer.Q`)? A force holds one, and a single write does not
+ *  reach it. A table that is a plain object does not know, and says no. */
 export function watchReadOnly(table: Readonly<Record<string, WatchValue>>, name: string): boolean {
   return sources.get(table)?.readOnly?.(name) ?? false
 }

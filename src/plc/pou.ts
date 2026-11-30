@@ -382,6 +382,12 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
       const at = locatedFor(located, name)
       return at ? at.pou.varInfo(at.name) : pou.varInfo(name)
     },
+    place(name: string) {
+      const at = locatedFor(located, name)
+      if (at) return at
+      // (a local before a global of its name, as setInput finds them: the POU looks in both)
+      return { pou, name }
+    },
     scan(dt: number): void {
       clock += nsOf(dt)
       pou.scan(clock)
@@ -535,6 +541,13 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
       if (at) return at.pou.varInfo(at.name)
       const s = split(name)
       return s ? s.inst.pou.varInfo(s.rest) : globalPou?.varInfo(name)
+    },
+    place(name: string) {
+      const at = locatedFor(located, name)
+      if (at) return at
+      const s = split(name)
+      if (s) return { pou: s.inst.pou, name: s.rest }
+      return globalPou ? { pou: globalPou, name } : null
     },
     scan(dt: number): void {
       for (const i of pass) runTask(i, dt)

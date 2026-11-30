@@ -421,6 +421,7 @@ function nullView(): IRenderView {
     cameraPose: () => ({ px: 0, py: 0, pz: 0, tx: 0, ty: 0, tz: 0 }),
     lookPose: () => ({ px: 0, py: 0, pz: 0, tx: 0, ty: 0, tz: 0 }),
     zoomWheel() {},
+    restingPose: () => ({ px: 0, py: 0, pz: 0, tx: 0, ty: 0, tz: 0 }),
     pointerDownThrough() {},
     setCameraPose() {},
     setProjection() {},

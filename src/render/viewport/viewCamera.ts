@@ -713,6 +713,14 @@ export function lookPose(view: CameraHost, freeCamera: boolean): { px: number; p
   return { px: p.x, py: p.y, pz: p.z, tx: p.x + lookDir.x, ty: p.y + lookDir.y, tz: p.z + lookDir.z }
 }
 
+/** where the camera comes to rest: the end of the ease in flight, or where it is when there is none */
+export function restingPose(view: Pick<CameraHost, 'cameraPose' | 'nav'>): { px: number; py: number; pz: number; tx: number; ty: number; tz: number } {
+  const anim = view.nav.focusAnim
+  if (!anim) return view.cameraPose()
+  const { toPos: p, toTarget: t } = anim
+  return { px: p.x, py: p.y, pz: p.z, tx: t.x, ty: t.y, tz: t.z }
+}
+
 export function setCameraPose(
   view: CameraHost,
   pose: { px: number; py: number; pz: number; tx: number; ty: number; tz: number },

@@ -98,7 +98,8 @@ export class EditorController {
   /** file the camera on screen under the slot it belongs to (pagehide: a project switch reloads the page) */
   private readonly flushCamera = (): void => {
     if (!this.camera.key || this.store.getState().focusedPartId !== null) return
-    persistViewportState(this.camera.key, { pose: this.view.cameraPose(), projection: this.view.projectionMode(), auto: this.view.projectionAuto() })
+    // the resting pose: a page left while the camera eases back from a part would file that part's close-up
+    persistViewportState(this.camera.key, { pose: this.view.restingPose(), projection: this.view.projectionMode(), auto: this.view.projectionAuto() })
   }
   // author mode: re-apply placed visuals when a part package's geometry changes in the registry (live edit / hot-reload)
   private unsubscribePackages: () => void = () => {}
@@ -1271,8 +1272,9 @@ export class EditorController {
       const exitingPart = s.focusedPartId === null && this.prevFocus !== null
       this.prevFocus = s.focusedPartId
       if (enteringPart) {
-        // remember the factory view so we can restore it exactly when the user returns
-        this.camera.preFocusPose = this.view.cameraPose()
+        // Remember the factory view so we can restore it exactly when the user returns. The resting pose, because
+        // a part opened while the camera is still easing back from the last one would remember that part's close-up.
+        this.camera.preFocusPose = this.view.restingPose()
         this.view.focusOn([s.focusedPartId as string])
       } else if (exitingPart && this.camera.preFocusPose) {
         // back to the main scene: return the viewport to how it was before opening the part

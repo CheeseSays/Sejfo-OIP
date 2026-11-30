@@ -1775,6 +1775,10 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     return { px: p.x, py: p.y, pz: p.z, tx: t.x, ty: t.y, tz: t.z }
   }
 
+  restingPose(): { px: number; py: number; pz: number; tx: number; ty: number; tz: number } {
+    return viewCamera.restingPose(this)
+  }
+
   lookPose(): { px: number; py: number; pz: number; tx: number; ty: number; tz: number } {
     return viewCamera.lookPose(this, this.isNavigating())
   }

@@ -89,6 +89,35 @@ describe('standard functions: REAL math', () => {
     expect(evalExpr('REAL', 'LOG(1000.0)')).toBeCloseTo(3, 6)
   })
 
+  it('gives an LREAL for an LREAL, at its own precision', () => {
+    const value = (expr: string): unknown => {
+      const p = compile(`VAR x : LREAL := 0.4; e : LREAL := 3.0; END_VAR\nVAR_OUTPUT y : LREAL; END_VAR\ny := ${expr};`)
+      p.scan(0.1)
+      return p.get('y')
+    }
+    for (const [name, f] of Object.entries({ SQRT: Math.sqrt, LN: Math.log, LOG: Math.log10, EXP: Math.exp, SIN: Math.sin, COS: Math.cos, TAN: Math.tan, ASIN: Math.asin, ACOS: Math.acos, ATAN: Math.atan })) {
+      expect(value(`${name}(x)`), name).toBe(f(0.4))
+      expect(value(`${name}(x)`), name).not.toBe(Math.fround(f(0.4)))
+    }
+    expect([value('EXPT(x, 3)'), value('EXPT(x, e)'), value('x ** 3')]).toEqual([0.4 ** 3, 0.4 ** 3, 0.4 ** 3])
+  })
+
+  it('gives a REAL for a REAL or an integer, and takes the type from the base of a power, not the exponent', () => {
+    const value = (expr: string): unknown => {
+      const p = compile(`VAR r : REAL := 0.4; n : DINT := 2; e : LREAL := 3.0; END_VAR\nVAR_OUTPUT y : REAL; END_VAR\ny := ${expr};`)
+      p.scan(0.1)
+      return p.get('y')
+    }
+    expect(value('SQRT(r)')).toBe(Math.fround(Math.sqrt(Math.fround(0.4))))
+    expect(value('SQRT(n)')).toBe(Math.fround(Math.SQRT2))
+    expect(value('EXPT(r, e)')).toBe(Math.fround(Math.fround(0.4) ** 3))
+    // and an LREAL goes into a REAL only by a conversion, as everywhere else
+    const into = (expr: string) => () => compile(`VAR r : REAL; x : LREAL := 0.4; END_VAR\nr := ${expr};`)
+    expect(into('SQRT(x)')).toThrow(/cannot assign LREAL to 'r' of type REAL \(write LREAL_TO_REAL/)
+    expect(into('x ** 2.0')).toThrow(/cannot assign LREAL/)
+    expect(into('LREAL_TO_REAL(SQRT(x))')).not.toThrow()
+  })
+
   it('computes trig', () => {
     expect(evalExpr('REAL', 'SIN(0.0)')).toBe(0)
     expect(evalExpr('REAL', 'COS(0.0)')).toBe(1)

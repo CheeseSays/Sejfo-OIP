@@ -782,6 +782,18 @@ a := ABS(-5); b := SQRT(9.0); c := EXPT(2.0, 10.0);`,
         steps: [{ expect: { a: 5, b: 3, c: 1024 } }],
       },
       {
+        // IEC's real functions answer in their input's type. A root rounded to single precision is off in the 8th
+        // digit, which the subtraction brings to the front: the exact root less its REAL is about 1.5E-6.
+        name: 'a real function of an LREAL keeps its precision',
+        src: `VAR x : LREAL := 7056.01; END_VAR
+VAR_OUTPUT root : LREAL; back : LREAL; power : LREAL; sine : LREAL; END_VAR
+root := (SQRT(x) - 84.0) * 1000000.0;
+back := SQRT(x) * SQRT(x);
+power := (EXPT(x, 2) - 49787277.0) * 1000.0;
+sine := (SIN(x / 7056.01) - 0.8414709) * 1000000000.0;`,
+        steps: [{ close: { root: 59.52378844, back: 7056.01, power: 120.1, sine: 84.8078965 } }],
+      },
+      {
         // The rest of IEC's REAL math set, at arguments whose answers are known exactly rather
         // than looked up: sin/tan of 0, cos of 0, the arc functions at their axis values, and
         // the two logarithms where they read 0 and 2.

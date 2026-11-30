@@ -310,6 +310,8 @@ function needInt(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (!isInt(t)) throw new StError(`'${name}' needs an integer argument`, pos, name.length)
   return t
 }
+/** A real function's result is its input's type (IEC's ANY_REAL). An integer, which is read as a real, gives a REAL. */
+const realOf = (t: ScalarType): ScalarType => (t === 'LREAL' ? 'LREAL' : 'REAL')
 /** The shifts and rotates take a bit string to operate on (IEC's ANY_BIT), not a number. */
 function needBits(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (!isBitString(t)) {
@@ -374,12 +376,11 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
     case 'SQRT': case 'LN': case 'LOG': case 'EXP':
     case 'SIN': case 'COS': case 'TAN': case 'ASIN': case 'ACOS': case 'ATAN':
       arity(name, n, 1, 1, pos)
-      needArith(name, argTypes[0]!, pos)
-      return 'REAL'
+      return realOf(needArith(name, argTypes[0]!, pos))
     case 'EXPT':
       arity(name, n, 2, 2, pos)
       argTypes.forEach((t) => needArith(name, t, pos))
-      return 'REAL'
+      return realOf(argTypes[0]!) // of IN1: the exponent may be any number
     case 'TRUNC':
       arity(name, n, 1, 1, pos)
       needArith(name, argTypes[0]!, pos)
@@ -594,7 +595,7 @@ function evalRaw(name: string, rt: ScalarType, args: Value[]): Value {
       const k = num(args[0]!)
       return k >= 0 && k < args.length - 1 ? args[1 + k]! : 0
     }
-    // the REAL math set: computed in f64 then rounded to the REAL result type's f32,
+    // the real math set: computed in f64, and rounded to f32 when the result is a REAL,
     // which is what a single-precision FPU produces
     case 'SQRT': return coerceNum(rt, Math.sqrt(num(args[0]!)))
     case 'LN': return coerceNum(rt, Math.log(num(args[0]!)))

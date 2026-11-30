@@ -399,12 +399,11 @@ export class StFuzzGen {
       case 3: return `(-${this.expr(t, d)})`
       case 4: return `ABS(${this.expr(t, d)})`
       case 5: {
-        const f = `${r.pick(['SQRT', 'SIN', 'COS', 'TAN', 'EXP', 'LN', 'LOG', 'ATAN', 'ASIN', 'ACOS'])}(${this.expr(r.pick(REALS), d)})`
-        return t === 'REAL' ? f : `REAL_TO_LREAL(${f})`
+        const f = `${r.pick(['SQRT', 'SIN', 'COS', 'TAN', 'EXP', 'LN', 'LOG', 'ATAN', 'ASIN', 'ACOS'])}(${this.expr(t, d)})`
+        return f
       }
       case 6: {
-        const f = `EXPT(${this.expr(r.pick(REALS), d)}, ${this.expr(r.pick([...REALS, 'DINT', 'INT'] as Ty[]), d)})`
-        return t === 'REAL' ? f : `REAL_TO_LREAL(${f})`
+        return `EXPT(${this.expr(t, d)}, ${this.expr(r.pick([...REALS, 'DINT', 'INT'] as Ty[]), d)})`
       }
       case 7: return `${r.pick(['ADD', 'MUL', 'SUB', 'DIV'])}(${this.same(t, d, 2)})`
       default: {

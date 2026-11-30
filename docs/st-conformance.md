@@ -388,8 +388,8 @@ worked out once at the head of the base's body, which a derived body replaces an
 `SUPER^()`. The qualifier is refused anywhere but on a `BOOL` in `VAR_INPUT` of a function block. IEC text export keeps
 it; PLCopen XML has no place for it on a variable, so that export writes a plain `BOOL` and warns.
 
-**Standard functions.** `ABS`, `MIN`, `MAX`, `LIMIT`, `SEL`, `MUX`, the REAL math set
-(`SQRT`/`LN`/`LOG`/`EXP`/`EXPT`/trig), `TRUNC`, `SHL`/`SHR`/`ROL`/`ROR`, the `<src>_TO_<dst>` family,
+**Standard functions.** `ABS`, `MIN`, `MAX`, `LIMIT`, `SEL`, `MUX`, the real math set
+(`SQRT`/`LN`/`LOG`/`EXP`/`EXPT`/trig, each answering in its input's type: an `LREAL` in an `LREAL`), `TRUNC`, `SHL`/`SHR`/`ROL`/`ROR`, the `<src>_TO_<dst>` family,
 `BCD_TO_INT` / `INT_TO_BCD`, and the functional operators (`ADD`, `SUB`, `MUL`, `DIV`, `MOVE`, and the comparison
 chains `GT`/`GE`/`EQ`/`LE`/`LT`/`NE`, `GT(a, b, c)` meaning `a > b AND b > c`). On a duration or a date they take the
 operators' rules (`ADD(t, 5)` refused like `t + 5`; `DIV` truncates like `/`). `ADD` and `MUL` with three or more

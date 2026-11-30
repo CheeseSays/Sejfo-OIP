@@ -794,6 +794,40 @@ sine := (SIN(x / 7056.01) - 0.8414709) * 1000000000.0;`,
         steps: [{ close: { root: 59.52378844, back: 7056.01, power: 120.1, sine: 84.8078965 } }],
       },
       {
+        // An untyped literal takes its type from context, through a standard function as through an operator. Each
+        // answer is scaled so that one rounded to single precision is off by more than 1.
+        name: 'a real function of an untyped literal is an LREAL where an LREAL is wanted',
+        src: `VAR root : LREAL; END_VAR
+VAR_OUTPUT y : LREAL; END_VAR
+root := SQRT(2.0);
+y := (root - 1.4142135) * 1000000000.0;`,
+        steps: [{ close: { y: 62.3730951 } }],
+      },
+      {
+        name: 'a real function of an untyped literal is an LREAL beside an LREAL operand',
+        src: `VAR x : LREAL := 3.0; root : LREAL; END_VAR
+VAR_OUTPUT y : LREAL; END_VAR
+root := x * SQRT(2.0);
+y := (root - 4.2426406) * 1000000000.0;`,
+        steps: [{ close: { y: 87.119286 } }],
+      },
+      {
+        name: 'ADD of two untyped literals answers as + does',
+        src: `VAR a : LREAL; b : LREAL; END_VAR
+VAR_OUTPUT f : LREAL; o : LREAL; END_VAR
+a := ADD(0.1, 0.2); b := 0.1 + 0.2;
+f := (a - 0.25) * 1000000000.0; o := (b - 0.25) * 1000000000.0;`,
+        steps: [{ close: { f: 50000000.0, o: 50000000.0 } }],
+      },
+      {
+        name: 'ABS, MAX and EXPT of untyped literals are LREAL where an LREAL is wanted',
+        src: `VAR a : LREAL; m : LREAL; p : LREAL; END_VAR
+VAR_OUTPUT ya : LREAL; ym : LREAL; yp : LREAL; END_VAR
+a := ABS(-0.1); m := MAX(0.1, 0.05); p := EXPT(2.0, 0.5);
+ya := (a - 0.0625) * 1000000000.0; ym := (m - 0.0625) * 1000000000.0; yp := (p - 1.4142135) * 1000000000.0;`,
+        steps: [{ close: { ya: 37500000.0, ym: 37500000.0, yp: 62.3730951 } }],
+      },
+      {
         // The rest of IEC's REAL math set, at arguments whose answers are known exactly rather
         // than looked up: sin/tan of 0, cos of 0, the arc functions at their axis values, and
         // the two logarithms where they read 0 and 2.

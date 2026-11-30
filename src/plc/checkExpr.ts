@@ -1,8 +1,8 @@
 // Expression typing for the type checker (checker.ts): infers each expression's IEC type and writes it onto the
 // node, including the operator rules for numbers, durations, dates and strings.
 
-import { builtinResultType, calendarOperatorType, isBuiltinFunc, orderStandardArgs } from './builtins'
-import { checkStore, isLiteralTree, retypeLiteralTree } from './checkAssign'
+import { builtinResultType, calendarOperatorType, isBuiltinFunc, orderStandardArgs, typedByArgs } from './builtins'
+import { checkStore, isLiteralTree, retypeLiteralTree, widenLiteralReal } from './checkAssign'
 import { checkMcall, isNull, pointerOf } from './checkCalls'
 import { become, declTypeName, exprEnum, lookup, placeText, sameDataType, type Scope, typeName } from './checkScope'
 import { LD_ROLES, ladderRole } from './ladder/ladder'
@@ -369,6 +369,8 @@ export function inferType(e: Expr, scope: Scope): DataType {
         const argTypes = e.args.map((a) => infer(a, scope))
         e.name = upper // the standard function library is spelled upper case
         e.t = builtinResultType(upper, argTypes, e.pos)
+        // an untyped argument beside an LREAL one is an LREAL, as it is beside an operator
+        if (e.t === 'LREAL' && typedByArgs(upper, e.args)) e.args.forEach(widenLiteralReal)
         return e.t
       }
       const def = scope.funcs.get(upper)
@@ -537,6 +539,8 @@ function inferBinary(e: Extract<Expr, { node: 'binary' }>, scope: Scope): Scalar
   } else if (isLiteralTree(e.right) && !isLiteralTree(e.left)) {
     if (retypeLiteralTree(e.right, lt)) rt = lt
   }
+  if (lt === 'LREAL' && widenLiteralReal(e.right)) rt = lt
+  else if (rt === 'LREAL' && widenLiteralReal(e.left)) lt = rt
   const op = e.op
   const isCompare = op === '=' || op === '<>' || op === '<' || op === '>' || op === '<=' || op === '>='
   if (isCalendar(lt) || isCalendar(rt)) return inferCalendarBinary(e, lt, rt, isCompare)

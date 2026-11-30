@@ -312,6 +312,19 @@ function needInt(name: string, t: ScalarType, pos: SourcePos): ScalarType {
 }
 /** A real function's result is its input's type (IEC's ANY_REAL). An integer, which is read as a real, gives a REAL. */
 const realOf = (t: ScalarType): ScalarType => (t === 'LREAL' ? 'LREAL' : 'REAL')
+/** The arguments of a call that its result's type follows (a power's base, SEL's and MUX's inputs without the selector),
+ *  or null for a function whose result has a type of its own. */
+export function typedByArgs<T>(name: string, args: readonly T[]): readonly T[] | null {
+  switch (name) {
+    case 'SQRT': case 'LN': case 'LOG': case 'EXP':
+    case 'SIN': case 'COS': case 'TAN': case 'ASIN': case 'ACOS': case 'ATAN':
+    case 'ABS': case 'MIN': case 'MAX': case 'LIMIT': case 'MOVE':
+      return args
+    case 'EXPT': return args.slice(0, 1)
+    case 'SEL': case 'MUX': return args.slice(1)
+    default: return VARIADIC_ARITH[name] || BINARY_ARITH[name] ? args : null
+  }
+}
 /** The shifts and rotates take a bit string to operate on (IEC's ANY_BIT), not a number. */
 function needBits(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (!isBitString(t)) {

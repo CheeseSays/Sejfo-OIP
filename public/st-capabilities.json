@@ -1440,9 +1440,9 @@
   },
   "corpus": {
     "groups": 28,
-    "cases": 290,
+    "cases": 294,
     "rejectionCases": 76,
-    "replayedByOracle": 193,
+    "replayedByOracle": 197,
     "withheldFromOracle": [
       {
         "case": "integer division by zero faults the scan",
@@ -1948,8 +1948,8 @@
       "excluded": "cases the oracle skips (never replayed) and `rejects` cases (they prove refusal, not behaviour)",
       "grades": "executed = replayed through MATIEC tier 2. compiledOnly = reached only by an `editionReject` case, which MATIEC is expected to refuse, so nothing ever ran it. Kept apart so the headline cannot drift upward on the weaker evidence as more editionReject cases accrue."
     },
-    "casesConsidered": 143,
-    "casesExecuted": 125,
+    "casesConsidered": 147,
+    "casesExecuted": 129,
     "compiledOnly": [
       "BCD_TO_INT",
       "DIV_TIME",

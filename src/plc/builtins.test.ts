@@ -118,6 +118,39 @@ describe('standard functions: REAL math', () => {
     expect(into('LREAL_TO_REAL(SQRT(x))')).not.toThrow()
   })
 
+  it('takes the type of a call of bare numbers from where it is used, as an operator does', () => {
+    const value = (expr: string, type = 'LREAL'): unknown => {
+      const p = compile(`VAR x : LREAL := 3.0; r : REAL := 0.5; b : BOOL := TRUE; END_VAR\nVAR_OUTPUT y : ${type}; END_VAR\ny := ${expr};`)
+      p.scan(0.1)
+      return p.get('y')
+    }
+    const double: [string, number][] = [
+      ['SQRT(2.0)', Math.SQRT2], ['SQRT(2)', Math.SQRT2], ['-SQRT(2.0)', -Math.SQRT2], ['ABS(-0.1)', 0.1], ['MAX(0.1, 0.05)', 0.1],
+      ['SIN(0.5)', Math.sin(0.5)], ['2.0 ** 0.5', 2 ** 0.5], ['EXPT(2.0, 0.1)', 2 ** 0.1], ['EXPT(2.0, r)', 2 ** 0.5],
+      ['EXPT(x, 0.1)', 3 ** 0.1], ['ADD(0.1, 0.2)', 0.1 + 0.2], ['0.1 + 0.2', 0.1 + 0.2], ['DIV(0.1, 0.3)', 0.1 / 0.3],
+      ['x * SQRT(2.0)', 3 * Math.SQRT2], ['SQRT(2.0) * x', 3 * Math.SQRT2], ['0.1 * SQRT(2.0)', 0.1 * Math.SQRT2],
+      ['SQRT(SQRT(2.0))', Math.sqrt(Math.SQRT2)], ['SQRT(MAX(2, 3))', Math.sqrt(3)], ['SQRT(0.1 + 0.2)', Math.sqrt(0.1 + 0.2)],
+      ['MIN(SQRT(2.0), x)', Math.SQRT2], ['MIN(0.1 + 0.2, x)', 0.1 + 0.2], ['SEL(b, x, SQRT(2.0))', Math.SQRT2],
+      ['SEL(b, 0.1, SQRT(2.0))', Math.SQRT2], ['MUX(1, 0.1, SQRT(2.0))', Math.SQRT2], ['LIMIT(0.1, 0.05, 0.3)', 0.1],
+    ]
+    for (const [expr, want] of double) expect(value(expr), expr).toBe(want)
+    expect(value('x > SQRT(2.0) AND SQRT(2.0) * SQRT(2.0) > x - 1.0', 'BOOL')).toBe(true)
+  })
+
+  it('leaves a call with a type of its own, a REAL context and whole numbers alone', () => {
+    const value = (expr: string, type = 'LREAL'): unknown => {
+      const p = compile(`VAR r : REAL := 0.4; END_VAR\nVAR_OUTPUT y : ${type}; END_VAR\ny := ${expr};`)
+      p.scan(0.1)
+      return p.get('y')
+    }
+    expect(value('SQRT(2.0)', 'REAL')).toBe(Math.fround(Math.SQRT2))
+    expect(value('SQRT(r)')).toBe(Math.fround(Math.sqrt(Math.fround(0.4))))
+    expect(value('SQRT(REAL#2.0)')).toBe(Math.fround(Math.SQRT2))
+    expect(value('r * SQRT(2.0)', 'REAL')).toBe(Math.fround(Math.fround(0.4) * Math.fround(Math.SQRT2)))
+    expect([value('SQRT(2 / 3)'), value('SQRT(2 / 3)', 'REAL')]).toEqual([0, 0])
+    expect(value('REAL_TO_LREAL(SQRT(2.0))')).toBe(Math.fround(Math.SQRT2))
+  })
+
   it('computes trig', () => {
     expect(evalExpr('REAL', 'SIN(0.0)')).toBe(0)
     expect(evalExpr('REAL', 'COS(0.0)')).toBe(1)

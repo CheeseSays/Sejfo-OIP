@@ -1,6 +1,7 @@
 // The type checker's assignment rules: which implicit widenings IEC allows, and how an untyped literal takes
 // the type of the place it is stored into.
 
+import { typedByArgs } from './builtins'
 import { is64, isCalendar, isInt, isReal, isString, isTime, wrap, wrap64 } from './runtime'
 import type { Expr, ScalarType, SourcePos } from './types'
 import { StError } from './types'
@@ -146,12 +147,53 @@ function literalTreeFits(e: Expr, tt: ScalarType): boolean {
   return leafFits(e)
 }
 
+// a literal's value before it was rounded to a REAL: what it is when its context turns out to want an LREAL
+const unrounded = new WeakMap<Expr, number>()
+
+/** Is this number made only of untyped literals, operators, and calls whose result's type follows such arguments
+ *  (`SQRT(2.0)`, `ADD(0.1, 0.2) * 3.0`)? */
+function isLiteralNumber(e: Expr): boolean {
+  if (e.t === undefined || !(isInt(e.t) || e.t === 'REAL')) return false
+  switch (e.node) {
+    case 'num': return !e.declared
+    case 'unary': return isLiteralNumber(e.expr)
+    case 'binary': return isLiteralNumber(e.left) && isLiteralNumber(e.right)
+    case 'call': return typedByArgs(e.name, e.args)?.every(isLiteralNumber) ?? false
+    default: return false
+  }
+}
+
+/**
+ * Make a REAL of untyped literals an LREAL, where an LREAL is wanted: like a literal tree, it takes its type from
+ * context, also through a standard function. A whole-number part keeps its type, so `SQRT(2 / 3)` divides integers
+ * whatever its result is stored in.
+ */
+export function widenLiteralReal(e: Expr): boolean {
+  if (e.t !== 'REAL' || !isLiteralNumber(e)) return false
+  const stamp = (x: Expr): void => {
+    if (x.t !== 'REAL') return
+    x.t = 'LREAL'
+    if (x.node === 'num') x.value = unrounded.get(x) ?? x.value
+    else if (x.node === 'unary') stamp(x.expr)
+    else if (x.node === 'binary') { stamp(x.left); stamp(x.right) }
+    else if (x.node === 'call') {
+      // an exponent does not decide the type of a power, so it may be no literal at all and keep its own
+      for (const arg of x.args) if (isLiteralNumber(arg)) stamp(arg)
+    }
+  }
+  stamp(e)
+  return true
+}
+
 /** Retype a literal tree to the type its context wants, if every literal in it fits. */
 export function retypeLiteralTree(e: Expr, tt: ScalarType): boolean {
   if (tt === 'BOOL' || isTime(tt) || isCalendar(tt) || isString(tt) || !isLiteralTree(e) || !literalTreeFits(e, tt)) return false
   const stamp = (x: Expr): void => {
     x.t = tt
-    if (x.node === 'num' && isReal(tt)) x.value = wrap(tt, x.value)
+    if (x.node === 'num' && isReal(tt)) {
+      if (tt === 'REAL' && !unrounded.has(x)) unrounded.set(x, x.value)
+      x.value = wrap(tt, x.value)
+    }
     // a 64-bit literal is read by its exact value (types.ts): every one that fits is a whole number
     if (x.node === 'num' && is64(tt) && x.big === undefined) x.big = BigInt(x.value).toString()
     if (x.node === 'unary') stamp(x.expr)
@@ -191,5 +233,6 @@ export function checkStore(value: Expr, vt: ScalarType, tt: ScalarType, what: st
   // rather than in retypeLiteralTree (`x AND 1` must stay a bit-string question).
   if (retypeBoolLiteral(value, tt)) return
   if (retypeLiteralTree(value, tt)) return
+  if (tt === 'LREAL' && widenLiteralReal(value)) return
   checkAssignable(vt, tt, what, pos)
 }

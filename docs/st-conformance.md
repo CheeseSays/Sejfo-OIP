@@ -358,7 +358,7 @@ the author's spelling. **`0` and `1` are `BOOL` literals** beside `FALSE`/`TRUE`
 
 **Literals.** Decimal, based (`16#FF`, `2#1010_1010`, `8#17`), typed (`INT#5`, `REAL#1.5`, `WORD#16#FF`), duration
 (`T#1m30s`, `TIME#500ms`) and exponent (`1.0E-3`), `_` as a digit separator. An untyped literal takes its type from
-context (`si : SINT := 127`, `rsi := si + 1`); a typed literal that does not fit (`INT#40000`) is rejected.
+context (`si : SINT := 127`, `rsi := si + 1`), through a standard function too (`lr := SQRT(2.0)` is an `LREAL` root); a typed literal that does not fit (`INT#40000`) is rejected.
 
 **Assignments and arguments are type-checked** (stores, initialisers, function arguments, block inputs). Only
 IEC's safe widenings are implicit: up a signed chain, up a bit-string chain, any integer into a real, `REAL`→

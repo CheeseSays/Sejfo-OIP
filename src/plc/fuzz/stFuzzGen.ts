@@ -388,12 +388,26 @@ export class StFuzzGen {
     }
   }
 
+  /** A call of nothing but untyped literals, which takes its type from where it stands (checkAssign.ts). */
+  private untypedReal(d: number): string {
+    const r = this.r
+    const arg = (): string => (d > 0 && r.chance(0.4) ? this.untypedReal(d - 1) : `${r.int(0, 9)}.${r.int(0, 9)}`)
+    switch (r.int(0, 4)) {
+      case 0: return `${r.pick(['SQRT', 'SIN', 'EXP', 'LN', 'ABS', 'MOVE'])}(${arg()})`
+      case 1: return `${r.pick(['ADD', 'MUL', 'SUB', 'DIV', 'MIN', 'MAX', 'EXPT'])}(${arg()}, ${arg()})`
+      case 2: return `SEL(${this.expr('BOOL', 0)}, ${arg()}, ${arg()})`
+      case 3: return `(-ABS(${arg()}))`
+      default: return `(ABS(${arg()}) ${r.pick(['+', '-', '*', '/'])} ${arg()})`
+    }
+  }
+
   private realExpr(t: Ty, d: number): string {
     const r = this.r
     if (r.chance(0.25)) {
       const c = this.common(t, d)
       if (c) return c
     }
+    if (r.chance(0.1)) return this.untypedReal(2)
     switch (r.int(0, 9)) {
       case 0: case 1: case 2: return `(${this.expr(t, d)} ${r.pick(['+', '-', '*', '/'])} ${this.expr(t, d)})`
       case 3: return `(-${this.expr(t, d)})`

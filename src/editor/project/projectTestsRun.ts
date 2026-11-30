@@ -12,6 +12,7 @@ import { listPackages } from '../../core/parts/partRegistry'
 import type { ProjectJSON } from '../../core/project/project'
 import type { CargoSnapshot } from '../../core/project/projectProbe'
 import type { TagTrace, TestResult } from '../../core/project/projectTest'
+import { moduleOf } from '../../plc/moduleProgram'
 import type { ProjectTestsAsk, ProjectTestsReply } from './projectTests.worker'
 import type { TestFactsView } from './testFacts'
 
@@ -43,6 +44,11 @@ export interface ProjectTestsOptions {
 export function runStopped(): DOMException {
   return new DOMException('the test run was stopped', 'AbortError')
 }
+
+const noWorker = (): Error => new Error('a compiled program is tested in a worker of its own, which could not be started or stopped early')
+/** how long no step may begin before a module under test is taken to have hung: past loading the worker and building a
+ *  large line's world, which take no step */
+const MODULE_TEST_HANG_MS = 30_000
 
 /** The display name of the spec at `index`, matching what the CLI prints for a document-carried test. */
 export function testName(spec: { name?: string }, index: number): string {
@@ -76,6 +82,12 @@ export async function runProjectTests(
 ): Promise<ProjectTestRun[]> {
   if ((project.tests ?? []).length === 0) return []
   if (signal?.aborted) throw runStopped()
+  // The project's compiled program is what Play runs, so it is what is tested. It may never return, so it runs in the
+  // worker or not at all.
+  const given = project.module ? { module: moduleOf(project.module) } : null
+  const steps = given && typeof SharedArrayBuffer !== 'undefined' ? new SharedArrayBuffer(4) : null
+  const compiled = given && steps ? { module: given.module, steps } : undefined
+  if (given && (!compiled || typeof Worker === 'undefined')) throw noWorker()
   const here = async (): Promise<ProjectTestRun[]> => (await import('./projectTestsLoop')).runProjectTestsHere(project, onVerdict, opts, signal)
   if (typeof Worker === 'undefined') return here()
 
@@ -84,11 +96,23 @@ export async function runProjectTests(
     try {
       worker = new Worker(new URL('./projectTests.worker.ts', import.meta.url), { type: 'module', name: 'project-tests' })
     } catch {
-      return resolve(here())
+      return compiled ? reject(noWorker()) : resolve(here())
     }
     const runs: ProjectTestRun[] = []
     const stop = (): void => end(() => reject(runStopped()))
+    let taken = 0
+    let movedAt = performance.now()
+    const watchdog = compiled
+      ? setInterval(() => {
+          const n = Atomics.load(new Int32Array(compiled.steps), 0)
+          if (n !== taken) {
+            taken = n
+            movedAt = performance.now()
+          } else if (performance.now() - movedAt > MODULE_TEST_HANG_MS) end(() => reject(new Error('the compiled program did not return from a scan, so the tests were stopped')))
+        }, 500)
+      : undefined
     const end = (settle: () => void): void => {
+      clearInterval(watchdog)
       signal?.removeEventListener('abort', stop)
       worker.terminate()
       settle()
@@ -104,12 +128,12 @@ export async function runProjectTests(
     }
     // A worker that fails to load, or throws outside a test. Before its first verdict the page runs the tests, as
     // it would with no worker. After one, the verdicts shown are not run again under the same names.
-    worker.onerror = () => end(() => (runs.length === 0 ? resolve(here()) : reject(new Error('the worker running the tests stopped'))))
+    worker.onerror = () => end(() => (compiled ? reject(noWorker()) : runs.length === 0 ? resolve(here()) : reject(new Error('the worker running the tests stopped'))))
     try {
-      worker.postMessage({ project: withRegisteredParts(project), ...(opts ? { opts } : {}) } satisfies ProjectTestsAsk)
+      worker.postMessage({ project: withRegisteredParts(project), ...(opts ? { opts } : {}), ...(compiled ? { compiled } : {}) } satisfies ProjectTestsAsk)
     } catch {
       // the project could not be copied to the worker
-      end(() => resolve(here()))
+      end(() => (compiled ? reject(noWorker()) : resolve(here())))
     }
   })
 }

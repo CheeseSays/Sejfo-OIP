@@ -28,7 +28,7 @@ self.onmessage = (e: MessageEvent<PlcThreadInit>) => {
   // the sim worker takes the watch table from a copy of the program's memory, left here when it asks for one
   const copy = new SharedArrayBuffer(plan.memory.byteLength)
   post({ type: 'ready', memory: copy, layout: plan.layout, stats: statsOf(group) })
-  const server = new PlcThreadServer(group, memory, { from: plan.memory, to: copy })
+  const server = new PlcThreadServer(group, memory, { from: plan.memory, to: copy, ...(plan.refresh ? { refresh: plan.refresh } : {}) })
   const ctl = new Int32Array(memory.ctl)
   // From here on this worker takes no message: it sleeps on the ask word, answers, and sleeps again. The sim worker
   // ends it by terminating it.

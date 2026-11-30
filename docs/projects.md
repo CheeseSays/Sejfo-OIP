@@ -207,6 +207,33 @@ ordinary project content: the two-way folder sync below writes them and reads ou
 no parts of its own and watches no parts folder (`apps/desktop/main.cjs`). `partsWorkspace.cjs` scans only a
 folder picked for **Import part > A folder of parts…**.
 
+#### A compiled program (format 8)
+
+A project may hold a program compiled outside the app to a WebAssembly module that conforms to the app's own interface
+([controller-module.md](controller-module.md)), with the manifest that names its variables. It is part of the program document: it runs in
+place of the program text, which is kept beside it, and it is undone, saved and replaced with it. The folder keeps it as
+`plc/assets/<sha256>.wasm` and `plc/module.json`, which `project.json`'s `module` names
+([projectModule.ts](../src/core/project/projectModule.ts)). A module that is missing, or is not the bytes its name says,
+refuses the project: dropping it would run the text instead.
+
+Only a project holding a module is written as format 8. Any other is still format 7, so an older build opens it.
+
+A module never runs on the page or on the sim worker. The page reads its manifest, and it runs on a worker that can be
+ended: the controller's own, or the project tests'. A CLI that cannot run it refuses the project.
+
+**In a room** the module is held by hash in the room's asset store, as part models are. One someone else put there does
+not run until it is allowed ([moduleTrust.ts](../src/collab/moduleTrust.ts)). The yes is to that module in that room, by
+the hash of its bytes and manifest, so a replacement asks again. Until then the store has its name and hash and none of
+its bytes. A held module is not taken for a missing one: a program edit here leaves it in the room, and the owner's
+project keeps its own when the room is written back.
+
+A standalone scene file does not carry a module.
+
+File > Load Compiled Program takes the two files, picked together, and Remove Compiled Program takes it out. While one
+is there the PLC panel shows it in place of the code. The text can be shown, read-only: `commitProgram` refuses an edit
+of it, and Assign I/O, a tag rename and the agent's program tools are refused with the reason. Importing a program
+replaces the module.
+
 #### The program as files (format 7)
 
 The program is one string in memory, in a room and in a `.oip` document's JSON. Only the folder (and so the

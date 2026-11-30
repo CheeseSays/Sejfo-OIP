@@ -46,7 +46,9 @@ function endParked(): void {
 /** Detach the program. `keep`: its run ended as asked, so its controller is kept for the next run. Otherwise a
  *  controller on its own worker is ended with it. */
 function dropPlc(keep = false): void {
-  if (plc && keep && plcRuns) {
+  // (a module still in a scan may never leave it, so it is not kept)
+  const settled = !(plc instanceof PlcThread && plcRuns?.some((r) => r.module)) || (keep && plc.settle())
+  if (plc && keep && plcRuns && settled) {
     endParked()
     parked = { runs: plcRuns, plc }
   } else if (plc instanceof PlcThread) plc.stop()
@@ -353,7 +355,11 @@ async function handle(msg: MainToWorker): Promise<void> {
         // On a worker of its own when that gains something (plcThread.ts); the compile is awaited there, and the
         // messages behind this one wait with it. A program it cannot take (null) is compiled here.
         const kept = takeParked(msg.runs)
-        const next = kept ?? (plcThreadWanted(msg.runs, plcThreadMode) ? await startPlcThread(msg.runs, spawnPlcThread) : null) ?? new PlcGroup(msg.runs)
+        const thread = kept ?? (plcThreadWanted(msg.runs, plcThreadMode) ? await startPlcThread(msg.runs, spawnPlcThread) : null)
+        // A module may never return from a scan. On its own worker that ends one program, and here it would end the
+        // simulation, so it does not fall back to this worker.
+        if (!thread && msg.runs.some((r) => r.module)) throw new Error('a compiled program runs on a worker of its own, which this page could not start')
+        const next = thread ?? new PlcGroup(msg.runs)
         dropPlc()
         plc = next
         plcRuns = msg.runs

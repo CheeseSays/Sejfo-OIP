@@ -1,3 +1,4 @@
+import type { HeldModule } from '../../core/project/projectModule'
 import { Fragment, useEffect, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { ProjectJSON } from '../../core/project/project'
@@ -8,6 +9,7 @@ import { CloseIcon } from './toolbarIcons'
 import { defineMessages, t } from '../../core/i18n'
 
 const M = defineMessages('testResults', {
+  notAllowed: 'The compiled program “{name}” has not been allowed to run here, so nothing was tested.',
   couldNotRun: 'The tests could not run.',
   running: 'Running {n} of {total}…',
   allPassed: {
@@ -32,15 +34,18 @@ const M = defineMessages('testResults', {
  * already cloned (see App), so a mid-run edit can't change what is being graded.
  */
 interface TestResultsOverlayProps {
+  /** the room's compiled program, when it has not been allowed to run here */
+  held?: HeldModule | null
   project: ProjectJSON
   onClose: () => void
 }
 
-export function TestResultsOverlay({ project, onClose }: TestResultsOverlayProps): ReactElement {
+export function TestResultsOverlay({ project, held, onClose }: TestResultsOverlayProps): ReactElement {
   const [runs, setRuns] = useState<ProjectTestRun[]>([])
   const [done, setDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const total = project.tests?.length ?? 0
+  const notAllowed = held?.name ?? null
 
   // Capture-phase Esc, like ShortcutsOverlay: the editor controller also listens for Escape, and the
   // dialog on top takes the key first.
@@ -61,6 +66,12 @@ export function TestResultsOverlay({ project, onClose }: TestResultsOverlayProps
   useEffect(() => {
     const stop = new AbortController()
     let live = true
+    // a room's compiled program that may not run here is not in `project`, and the text it stands in for is not what runs
+    if (notAllowed) {
+      setError(t(M.notAllowed, { name: notAllowed }))
+      setDone(true)
+      return
+    }
     runProjectTests(
       project,
       (run) => {
@@ -79,7 +90,7 @@ export function TestResultsOverlay({ project, onClose }: TestResultsOverlayProps
       live = false
       stop.abort()
     }
-  }, [project])
+  }, [project, notAllowed])
 
   const failed = runs.filter((r) => !r.ok).length
   const summary = error

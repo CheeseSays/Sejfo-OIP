@@ -812,6 +812,9 @@ export interface TagCell {
 export interface WatchPlan {
   layout: WatchLayout
   memory: ArrayBuffer
+  /** Brings `memory` up to date, when it is a copy the program keeps and not the memory it runs on (a module's:
+   *  plc/moduleProgram.ts). A reader calls it before it reads or copies. */
+  refresh?: () => void
 }
 
 export interface CompiledProgram {

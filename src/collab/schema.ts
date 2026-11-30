@@ -3,6 +3,8 @@ import { sanitizeParents } from '../core/scene/hierarchy'
 import { normalizePart } from '../core/scene/scene'
 import { PART_DEFS, SCENE_VERSION, toSimRate } from '../core/types'
 import { fromRoomEntry, toRoomEntry } from './roomAssets'
+import { base64ToBytes, bytesToBase64 } from '../core/parts/partAssets'
+import { projectModule, validateProjectModule, type ProjectModule } from '../core/project/projectModule'
 import type { ParamSpec, ParamValue, PartInstance, PartType, SceneJSON, SdkPart, SimRate } from '../core/types'
 import { upgradeStoredPackage } from '../core/parts/partUpgrade'
 import { withRecordedEmptyMaterials } from '../core/parts/partOrigin'
@@ -56,6 +58,10 @@ export const ST_CONTROLLER_META = 'stController'
  *  same reason as the table. Absent for IEC, so a room with an IEC program never gains the key; any other value is
  *  kept as the room holds it, which is what lets a build that cannot run it leave it alone. */
 export const ST_DIALECT_META = 'stDialect'
+/** `meta` key holding the room's compiled program (core/project/projectModule.ts) as one JSON atom: its name, and its
+ *  bytes and its manifest as the part assets are held, by hash in the room's asset store (roomAssets.ts). One atom, so
+ *  no peer ever reads one module's bytes with another's manifest. */
+export const PLC_MODULE_META = 'plcModule'
 /**
  * packages : Y.Map<packageId, Y.Map>   one Y.Map per custom-part PACKAGE (geometry + behavior script +
  *   params). A custom part instance in `parts` is just a packageId reference; this is where the definition
@@ -132,6 +138,58 @@ export function readStDoc(ydoc: Y.Doc): { source: string; scanMs: number | undef
     controller: readController(metaMap(ydoc).get(ST_CONTROLLER_META)),
     ...(dialect !== undefined ? { dialect } : {}),
   }
+}
+
+/** The room's compiled program: none, one whose bytes are not here yet, one that does not read, or the module. */
+export type RoomModule = { state: 'none' } | { state: 'arriving'; name: string } | { state: 'bad'; name: string; error: string } | { state: 'here'; module: ProjectModule }
+
+// the last one read from each room, by its text: every meta change re-reads it, and a module is identified by object
+const lastModule = new WeakMap<Y.Doc, { text: string; read: RoomModule }>()
+
+export function readPlcModule(ydoc: Y.Doc): RoomModule {
+  const text = metaMap(ydoc).get(PLC_MODULE_META)
+  if (typeof text !== 'string') return { state: 'none' }
+  const last = lastModule.get(ydoc)
+  if (last?.text === text) return last.read
+  const read = decodeModule(text)
+  if (read.state !== 'arriving') lastModule.set(ydoc, { text, read })
+  return read
+}
+
+function decodeModule(text: string): RoomModule {
+  let name = 'program'
+  try {
+    const atom = JSON.parse(text) as { name?: unknown; wasm?: unknown; manifest?: unknown }
+    if (typeof atom.name === 'string') name = atom.name
+    // (an entry that is not there is not one on its way)
+    if (!atom.wasm || !atom.manifest) return { state: 'bad', name, error: 'it is not whole' }
+    // both asked for before either is waited on, so both are fetched at once
+    const parts = [atom.wasm, atom.manifest].map((e) => fromRoomEntry(e) as { data?: unknown } | undefined)
+    if (parts.some((p) => p === undefined)) return { state: 'arriving', name }
+    const [wasm, manifest] = parts.map((p) => (typeof p?.data === 'string' ? base64ToBytes(p.data) : null))
+    if (!wasm || !manifest) return { state: 'bad', name, error: 'it is not whole' }
+    const made = projectModule(name, wasm, JSON.parse(new TextDecoder().decode(manifest)) as Record<string, unknown>)
+    const checked = validateProjectModule(made)
+    if (!checked.ok) return { state: 'bad', name, error: checked.error }
+    return { state: 'here', module: checked.module! }
+  } catch (e) {
+    return { state: 'bad', name, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** Put a compiled program in the room, or take it out (null). */
+export function writePlcModule(ydoc: Y.Doc, module: ProjectModule | null, origin: unknown = LOCAL_ORIGIN): void {
+  const meta = metaMap(ydoc)
+  if (module === null) {
+    if (meta.has(PLC_MODULE_META)) ydoc.transact(() => meta.delete(PLC_MODULE_META), origin)
+    return
+  }
+  const entry = (data: string): unknown => toRoomEntry({ data })
+  const text = JSON.stringify({ name: module.name, wasm: entry(module.data), manifest: entry(bytesToBase64(new TextEncoder().encode(JSON.stringify(module.manifest)))) })
+  if (meta.get(PLC_MODULE_META) === text) return
+  // what this client wrote is what it holds: it is not decoded again into another object
+  lastModule.set(ydoc, { text, read: { state: 'here', module } })
+  ydoc.transact(() => meta.set(PLC_MODULE_META, text), origin)
 }
 
 /** A dialect from its doc atom, in its kept form (core/dialect.ts storedDialect): undefined for IEC or none. */

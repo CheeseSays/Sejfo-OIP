@@ -8,6 +8,9 @@ import { getPackage } from '../core/parts/partRegistry'
 import { PackageGate } from './codeTrust'
 import { applySceneDiff } from './diff'
 import { onRoomAssetsArrived } from './roomAssets'
+import { ModuleGate } from './moduleTrust'
+import { moduleKey, type ProjectModule } from '../core/project/projectModule'
+import type { HeldModule } from '../core/project/projectModule'
 import {
   appendEditEvent,
   claimRoomBuild,
@@ -23,6 +26,7 @@ import {
   readPackages,
   readRoomBuild,
   readSimHz,
+  readPlcModule,
   readStDoc,
   ST_CONTROLLER_META,
   PLCS_META,
@@ -31,6 +35,7 @@ import {
   LENGTH_UNIT_META,
   stProgramText,
   writePackage,
+  writePlcModule,
   writeSimHz,
   writeStDoc,
 } from './schema'
@@ -119,7 +124,10 @@ export interface BridgeStore {
   /** hand the store the room's edit feed for the History dock (called on every feed change). */
   applyRemoteEditFeed(events: FeedEventView[]): void
   /** install the writer that keeps a program change (room mode: the shared Y.Text + meta). */
-  setStProgramSink(sink: ((doc: { source: string; scanMs: number; controller: Controller | null; dialect?: string }) => void) | null): void
+  setStProgramSink(sink: ((doc: { source: string; scanMs: number; controller: Controller | null; dialect?: string; module?: ProjectModule | null }) => void) | null): void
+  /** hand the store the room's compiled program, or what names the one this browser may not run. Optional so a test
+   *  store that does not care need not stub it. */
+  applyRemoteModule?(module: ProjectModule | null, held: HeldModule | null): void
   /** install the transaction a program edit runs in, so the room's undo reverts it as one step. See store.commitProgram. */
   setProgramTransaction(run: ((apply: () => void) => void) | null): void
   /** hand the store the room's shared PLC program (join + every later change). See store. `dialect` null = IEC. */
@@ -364,6 +372,10 @@ export class CollabBridge {
   private readonly stObserver: () => void
   /** the scan time the store held right after it last took the room's in: a program write compares with this */
   private adoptedScanMs: number | undefined
+  /** the module the store was last handed (null while the room's is held): a program write that carries any other is
+   *  this client's own change, and one that carries this leaves the room's alone */
+  private adoptedModule: ProjectModule | null = null
+  private unsubModules: () => void = () => {}
   // observer on the room's physics step rate (the `meta` simHz key), mirrored into store state
   private readonly simHzObserver: () => void
 
@@ -383,6 +395,8 @@ export class CollabBridge {
     // this build's stamp (vite.config.ts __BUILD_TIME__): given, an editor claims the room for its build and goes
     // view-only when a newer build has claimed it (see ROOM_BUILD_META). Absent (tests, a build without git), no check.
     build?: number,
+    // whether the room's compiled program may run here (moduleTrust.ts); the default allows only this client's own
+    private readonly modules: ModuleGate = new ModuleGate(),
   ) {
     this.prevScene = documentOf(store.getState())
     this.prevRaw = this.prevScene
@@ -459,7 +473,9 @@ export class CollabBridge {
       this.docSceneCache = null
       this.syncPackagesFromDoc()
       this.applyDisplay(true)
+      this.syncModuleFromDoc()
     })
+    this.unsubModules = this.modules.subscribe(() => this.syncModuleFromDoc())
 
     // doc -> store for the shared PLC program. Set up regardless of readOnly (a viewer runs its own
     // private sim off the room's logic) and NOT filtered on origin: a local keystroke reaches the
@@ -510,7 +526,7 @@ export class CollabBridge {
     // share a room. A table this client cannot read (a newer build's) would be adopted as none and written back as
     // none, deleting it for everyone on the next unrelated program edit. A readable one would lose the fields this
     // build does not know. A scan time would lose whatever the store rounds away on adopting it (2.5 ms back as 3).
-    store.setStProgramSink(({ source, scanMs, controller, dialect }) => {
+    store.setStProgramSink(({ source, scanMs, controller, dialect, module }) => {
       const room = readStDoc(this.ydoc)
       // a table the room holds that this client cannot read is not this client's to replace, whatever it holds
       const unreadable = metaMap(this.ydoc).get(ST_CONTROLLER_META) !== undefined && room.controller === null
@@ -520,7 +536,17 @@ export class CollabBridge {
       // the dialect only when this client changed it: every client reads any dialect string, so the store's copy is
       // the room's until a wholesale load here replaces the program (null takes the room back to IEC)
       const lang = (dialect ?? undefined) === room.dialect ? undefined : (dialect ?? null)
-      writeStDoc(this.ydoc, source, scan, undefined, table, lang)
+      // The compiled program only when this client changed it. A held one is null in the store, and a program edit here
+      // must not take it out of the room.
+      const compiled = module === undefined || module === this.adoptedModule ? undefined : module
+      this.ydoc.transact(() => {
+        if (compiled !== undefined) {
+          if (compiled) this.modules.noteOwn(moduleKey(compiled))
+          this.adoptedModule = compiled
+          writePlcModule(this.ydoc, compiled)
+        }
+        writeStDoc(this.ydoc, source, scan, undefined, table, lang)
+      }, LOCAL_ORIGIN)
     })
     // store -> doc for the scene's step rate (the Inspector's scene properties)
     store.setSimHzSink((hz) => writeSimHz(this.ydoc, hz))
@@ -658,6 +684,22 @@ export class CollabBridge {
     // null, not undefined, for a room with none: an IEC room makes an IEC program here, never "keep what you had"
     this.store.applyRemoteStProgram(source, scanMs, controller, dialect ?? null)
     this.adoptedScanMs = this.store.getState().stScanMs
+    this.syncModuleFromDoc()
+  }
+
+  /** doc -> store: the room's compiled program when this browser may run it, else what names it */
+  private syncModuleFromDoc(): void {
+    const room = readPlcModule(this.ydoc)
+    const key = room.state === 'here' ? moduleKey(room.module) : null
+    const allowed = room.state === 'here' && this.modules.allows(key!)
+    this.adoptedModule = allowed ? room.module : null
+    const held: HeldModule | null =
+      room.state === 'none' || allowed
+        ? null
+        : room.state === 'here'
+          ? { name: room.module.name, key }
+          : { name: room.name, key: null, ...(room.state === 'bad' ? { error: room.error } : {}) }
+    this.store.applyRemoteModule?.(this.adoptedModule, held)
   }
 
   /** doc -> store: hand the panel the feed, with each entry's clientID resolved to actor + mine */
@@ -854,6 +896,7 @@ export class CollabBridge {
     packagesMap(this.ydoc).unobserveDeep(this.packagesObserver)
     this.unsubGate()
     this.unsubAssets()
+    this.unsubModules()
     eventsArray(this.ydoc).unobserve(this.feedObserver)
     stProgramText(this.ydoc).unobserve(this.stObserver)
     metaMap(this.ydoc).unobserve(this.stObserver)

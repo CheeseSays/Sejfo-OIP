@@ -50,6 +50,7 @@ function takeOutRefusal(store: EditorStore): string | null {
       ? `“${held[0]!.name}” isn't running its own code here, so a copy would hold it without that code. Allow its part code, then make the copy.`
       : `${held.length} part types in this shared project aren't running their own code here, so a copy would hold them without it. Allow their part code, then make the copy.`
   }
+  if (state.plcModuleHeld) return `The compiled program “${state.plcModuleHeld.name}” isn't allowed to run here, so a copy would not hold it. Allow it, then make the copy.`
   return null
 }
 

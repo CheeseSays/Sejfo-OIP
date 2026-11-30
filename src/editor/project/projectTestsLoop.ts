@@ -8,6 +8,7 @@
 import type { ProjectJSON } from '../../core/project/project'
 import { CargoSnapshots } from '../../core/project/projectProbe'
 import { TraceRecorder } from '../../core/project/projectTest'
+import type { PlcModule } from '../../plc/moduleProgram'
 import { runProjectTest } from './projectTestRunner'
 import { runStopped, testName } from './projectTestsRun'
 import type { ProjectTestRun, ProjectTestsOptions } from './projectTestsRun'
@@ -28,6 +29,7 @@ export async function runProjectTestsHere(
   onVerdict?: (run: ProjectTestRun, done: number, total: number) => void,
   opts?: ProjectTestsOptions,
   signal?: AbortSignal,
+  compiled?: { module: PlcModule; onStep: () => void },
 ): Promise<ProjectTestRun[]> {
   const specs = project.tests ?? []
   if (specs.length === 0) return []
@@ -44,7 +46,7 @@ export async function runProjectTestsHere(
     try {
       const trace = opts?.trace ? new TraceRecorder(opts.trace) : undefined
       const snaps = opts?.cargo ? new CargoSnapshots(opts.cargo) : undefined
-      const { facts, factsOverflow, ...result } = runProjectTest(Jolt, project, spec, { kept, ...(trace ? { trace } : {}), ...(snaps ? { onFrame: snaps.onFrame } : {}) })
+      const { facts, factsOverflow, ...result } = runProjectTest(Jolt, project, spec, { kept, ...compiled, ...(trace ? { trace } : {}), ...(snaps ? { onFrame: snaps.onFrame } : {}) })
       run = {
         name: testName(spec, i),
         ok: result.ok,

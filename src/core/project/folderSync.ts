@@ -209,6 +209,7 @@ interface ManifestMachine {
   stScanMs?: unknown
   controller?: unknown
   stDialect?: unknown
+  module?: unknown
   simHz?: unknown
   packages?: unknown
 }
@@ -250,7 +251,7 @@ export function sceneUntouched(taken: readonly string[], manifestBefore: string 
   const before = parseManifest(manifestBefore)
   if (!before) return false
   const shape = (e: ManifestMachine): string =>
-    JSON.stringify([e.scene, e.program ?? null, e.stProgram ?? null, e.stScanMs ?? null, e.controller ?? null, e.stDialect ?? null, e.simHz ?? null, e.packages ?? []])
+    JSON.stringify([e.scene, e.program ?? null, e.stProgram ?? null, e.stScanMs ?? null, e.controller ?? null, e.stDialect ?? null, e.module ?? null, e.simHz ?? null, e.packages ?? []])
   return shape(before) === shape(after)
 }
 

@@ -10,6 +10,7 @@
 
 import { CONTROLLER_SEP, tagsForController } from '../core/io/controllerTag'
 import type { TagValue, WiredBindings } from '../plc'
+import { moduleProgram, type PlcModule } from '../plc/moduleProgram'
 import type { WatchPlan } from '../plc/types'
 import { PlcHost } from './plcHost'
 import type { PlcFrameState, PlcFrameWire, PlcWorldPort, ScanTime } from './plcHost'
@@ -19,6 +20,8 @@ export interface PlcRun {
   /** the controller's name; null for the default one */
   controller: string | null
   source: string
+  /** a program compiled outside the app, run in place of `source` (plc/moduleProgram.ts) */
+  module?: PlcModule
   periodSec?: number
   wired?: WiredBindings
   /** the program instances it runs, which own the variables named `Instance.Name` */
@@ -45,7 +48,7 @@ function prefixed(tags: Readonly<Record<string, TagValue>>, controller: string):
 /** Whether two lists of runs are the same programs on the same controllers: what a controller built from one may be
  *  restarted for the other on (PlcGroup.restart). Their scan times and wiring may differ. */
 export function samePrograms(a: readonly PlcRun[], b: readonly PlcRun[]): boolean {
-  return a.length === b.length && a.every((r, i) => r.controller === b[i]!.controller && r.source === b[i]!.source && (r.instances ?? []).join(',') === (b[i]!.instances ?? []).join(','))
+  return a.length === b.length && a.every((r, i) => r.controller === b[i]!.controller && r.source === b[i]!.source && r.module?.hash === b[i]!.module?.hash && (r.instances ?? []).join(',') === (b[i]!.instances ?? []).join(','))
 }
 
 /** What a restart takes of each run, in the order the group was built from them. */
@@ -58,10 +61,11 @@ export class PlcGroup {
   #writes: Record<string, number | boolean> | null = null
   #dirty = false
 
-  /** Compile and attach every controller's program. Throws as PlcHost does, the error naming its controller. */
+  /** Compile and attach every controller's program. Throws as PlcHost does, the error naming its controller. A module
+   *  among them is run, and may never return: only on a thread that can be ended (sim/worker.ts keeps to that). */
   constructor(runs: readonly PlcRun[]) {
     this.#members = runs.map((r) => {
-      const host = faultsNamed(r.controller, () => new PlcHost(r.source, r.periodSec, r.wired))
+      const host = faultsNamed(r.controller, () => new PlcHost(r.module ? moduleProgram(r.module) : r.source, r.periodSec, r.wired))
       const m: Member = { controller: r.controller, host, owns: new Set((r.instances ?? []).map((n) => n.toUpperCase())), port: null!, out: {} }
       m.port = this.#portFor(m)
       return m

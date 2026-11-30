@@ -22,6 +22,11 @@ import { Answer, Ask, Ctl, newPlcThreadMemory, Num, readText, TagReader, TagWrit
 
 /** How long a scan may take before its worker is given up on. A scan's own loops fault long before this. */
 const ANSWER_TIMEOUT_MS = 10_000
+/** ...and a module's, which has nothing inside it that stops a loop. Well inside the page's own watchdog
+ *  (sim/client.ts SIM_HANG_MS), which would end the whole run. */
+const MODULE_ANSWER_TIMEOUT_MS = 2_000
+/** how long a module may take to start: the worker's own code loads in this time too */
+const MODULE_START_TIMEOUT_MS = 8_000
 
 /** How often the scan statistics are asked for: more often than a frame shows them. */
 const STATS_EVERY_MS = 50
@@ -77,6 +82,8 @@ export class PlcThread {
   /** the outputs as a frame shows them (the text ones with the rest), kept until either changes */
   #shown: Record<string, TagValue> | null = null
   #stopped = false
+  /** it did not answer in time: its worker is still in that scan, and can only be ended */
+  #hung = false
   /** a fault met outside a step (a command waited on a scan that faulted), thrown by the next beforeStep */
   #fault: unknown = null
 
@@ -87,6 +94,7 @@ export class PlcThread {
     private readonly memory: PlcThreadMemory,
     private readonly transport: PlcThreadTransport,
     ready: PlcThreadReady,
+    private readonly answerTimeoutMs: number = ANSWER_TIMEOUT_MS,
   ) {
     const ctl = (this.#ctl = new Int32Array(memory.ctl))
     this.#num = new Float64Array(memory.num)
@@ -125,7 +133,10 @@ export class PlcThread {
   #answer(): void {
     if (!this.#asked) return
     this.#asked = false
-    if (!this.transport.wait(ANSWER_TIMEOUT_MS)) throw new PlcThreadFault({ message: `the controller did not answer within ${ANSWER_TIMEOUT_MS / 1000} s, so its program was stopped` })
+    if (!this.transport.wait(this.answerTimeoutMs)) {
+      this.#hung = true
+      throw new PlcThreadFault({ message: `the controller did not answer within ${this.answerTimeoutMs / 1000} s, so its program was stopped` })
+    }
     const ctl = this.#ctl
     const num = this.#num
     this.perf.inputsMs = num[Num.InputsMs]!
@@ -222,7 +233,7 @@ export class PlcThread {
    * its compiled programs are kept. False when it could not, and the thread is then to be stopped.
    */
   restart(runs: readonly PlcRerun[]): boolean {
-    if (this.#stopped) return false
+    if (this.#stopped || this.#hung) return false
     try {
       // the scans asked for when the last run ended: what they did, a fault too, ended with that run
       this.#answer()
@@ -283,6 +294,17 @@ export class PlcThread {
     return { inputs: this.#inputs, outputs, scansRun: s.scansRun, overruns: s.overruns, scanTimes: s.scanTimes }
   }
 
+  /** Wait for the scan under way, if there is one. False when it did not end in time, and the thread is then to be
+   *  stopped: kept for another run, its worker would spin until that run. */
+  settle(): boolean {
+    try {
+      this.#answer()
+    } catch {
+      // (a fault the scan met ended with the run)
+    }
+    return !this.#hung
+  }
+
   stop(): void {
     if (this.#stopped) return
     this.#stopped = true
@@ -320,12 +342,22 @@ export function startPlcThread(runs: readonly PlcRun[], spawn: () => PlcThreadWo
     } catch {
       return resolve(null)
     }
+    // A module that never returns from its start answers nothing. (A program's text is compiled, not run, to start.)
+    const module = runs.some((r) => r.module)
+    const late = module
+      ? setTimeout(() => {
+          worker.terminate()
+          reject(new PlcThreadFault({ message: `the program did not start within ${MODULE_START_TIMEOUT_MS / 1000} s, so it was stopped` }))
+        }, MODULE_START_TIMEOUT_MS)
+      : undefined
     // a worker that fails to load: the programs run here
     worker.onerror = () => {
+      clearTimeout(late)
       worker.terminate()
       resolve(null)
     }
     worker.onmessage = (e) => {
+      clearTimeout(late)
       const m = e.data
       if (m.type === 'ready') {
         const transport: PlcThreadTransport = {
@@ -333,7 +365,7 @@ export function startPlcThread(runs: readonly PlcRun[], spawn: () => PlcThreadWo
           wait: (ms) => Atomics.load(ctl, Ctl.Done) === 1 || Atomics.wait(ctl, Ctl.Done, 0, ms) !== 'timed-out',
           stop: () => worker.terminate(),
         }
-        return resolve(new PlcThread(memory, transport, m))
+        return resolve(new PlcThread(memory, transport, m, module ? MODULE_ANSWER_TIMEOUT_MS : ANSWER_TIMEOUT_MS))
       }
       worker.terminate()
       if (m.type === 'failed') reject(new PlcThreadFault(m.fault))

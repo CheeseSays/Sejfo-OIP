@@ -1,6 +1,8 @@
 // The editor store's state shape (EditorState and the types it is built from), its initial value, and the pure
 // reads over it (the edit target, rig-node keys, the guard-openings target). Extracted from store.ts verbatim; the
 // types stay re-exported there.
+import type { ProjectModule } from '../../core/project/projectModule'
+import type { HeldModule } from '../../core/project/projectModule'
 import type { Controller } from '../../core/controller'
 import type { FlexPose } from '../../core/parts/partGeometry'
 import type { PartPackage } from '../../core/parts/partPackage'
@@ -188,6 +190,13 @@ export interface EditorState {
    * replaced with the program (a wholesale load without one is IEC) and undone with it (commitProgram).
    */
   stDialect?: string
+  /**
+   * The compiled program that runs in place of the text (core/project/projectModule.ts), or null. Part of the program
+   * document: kept, undone and replaced with it. In a room it is one this browser may run; one it may not is
+   * `plcModuleHeld`, which carries none of its bytes.
+   */
+  plcModule: ProjectModule | null
+  plcModuleHeld: HeldModule | null
   /**
    * The active scene's physics step rate in whole Hz, MIN_SIM_HZ..MAX_SIM_HZ (core/project/project.ts ProjectMachine.simHz),
    * set in the Inspector with nothing selected. It sets how often the world moves and its sensors sample, and so
@@ -483,6 +492,8 @@ export function initialEditorState(scene: SceneJSON | undefined, stProgram: stri
     stScanMs,
     // the solo buffer predates controller tables; every boot path that carries one replaces this
     controller: null,
+    plcModule: null,
+    plcModuleHeld: null,
     // every real boot path replaces this with the document's own rate (project, room, demo)
     simHz: DEFAULT_SIM_HZ,
     plcPrefs,

@@ -30,6 +30,7 @@ import { SimWorld } from '../../sim/world'
 import { MAX_SCANS_PER_STEP } from '../../sim/plcHost'
 import { DEFAULT_SCAN_MS } from '../program/stProgram'
 import { LocalPlcLink } from '../../plc/link/plcLink'
+import { moduleProgram, type PlcModule } from '../../plc/moduleProgram'
 import { wiredBindings } from '../../plc/wiring'
 import { controllerFor, controllerRuns, runnableSource } from '../../plc/controller'
 import { CONTROLLER_SEP, controllerTag, partsForController, tagsForController } from '../../core/io/controllerTag'
@@ -181,14 +182,19 @@ export interface RunTiming {
  *  `kept`: the compiled programs of the runs before, by controller name and source. A run that finds its program
  *  there restarts it and does not compile it again (plc/types.ts `restart`): on a large program compiling is most
  *  of a short test. The caller hands the same map to each run of one project, and to nothing running beside it.
- *  `timing`: filled in with where the run's wall time went. */
+ *  `timing`: filled in with where the run's wall time went.
+ *  `module`: a program compiled outside the app, run on the default controller in place of the project's. It may never
+ *  return from a scan, so the caller is on a thread that can be ended. `onStep` is called as each step begins, by which
+ *  whoever would end it can tell. */
 export function runProjectTest(
   Jolt: JoltModule,
   project: ProjectJSON,
   spec: TestSpec,
-  opts?: { lockstep?: Lockstep; trace?: TraceRecorder; onFrame?: (frame: Readonly<BoxFrame>, extras: FrameExtras) => void; flowFacts?: boolean; wakeAllParts?: boolean; kept?: Map<string, LocalPlcLink>; timing?: RunTiming },
+  opts?: { lockstep?: Lockstep; trace?: TraceRecorder; onFrame?: (frame: Readonly<BoxFrame>, extras: FrameExtras) => void; flowFacts?: boolean; wakeAllParts?: boolean; kept?: Map<string, LocalPlcLink>; timing?: RunTiming; module?: PlcModule; onStep?: () => void },
 ): ProjectTestOutcome {
   const tStart = performance.now()
+  // what runs the project's own module says so (opts.module), since it has to be able to end a scan that never returns
+  if (project.module && !opts?.module) throw new Error('this project runs a compiled program, which this command does not run')
   const { scene, stProgram, controller, stScanMs, hz } = prepareScene(project)
   const badProbes = probePartErrors(scene.parts, spec.checks)
   if (badProbes.length > 0) throw new Error(badProbes.join('; '))
@@ -207,19 +213,20 @@ export function runProjectTest(
   // controllerRuns), bound to its own tags, as Play runs it (sim/plcGroup.ts). The default one always runs here: a test
   // proves the program, whatever PLC a computer would hand the default controller's tags to.
   const plcs = scene.plcs ?? []
-  const runs = stProgram !== '' ? controllerRuns(stProgram, controller, defaultMs, { defaultName: plcs[0]?.name, simulated: plcs.slice(1).filter((c) => c.runsOn === 'app' && c.connect).map((c) => c.name) }) : []
+  const runs = stProgram !== '' && !opts?.module ? controllerRuns(stProgram, controller, defaultMs, { defaultName: plcs[0]?.name, simulated: plcs.slice(1).filter((c) => c.runsOn === 'app' && c.connect).map((c) => c.name) }) : []
   const mainRun = runs.find((r) => r.controller === null)
   /** the program of one controller bound to `parts`: the one a run before compiled, restarted, or compiled now */
   const linkFor = (name: string | null, source: string, parts: typeof scene.parts): LocalPlcLink => {
-    const key = JSON.stringify([name, source])
+    const module = name === null ? opts?.module : undefined
+    const key = JSON.stringify(module ? [name, 'module', module.hash] : [name, source])
     const had = opts?.kept?.get(key)
     const again = had?.restartable ? had.restarted(wiredBindings(parts, had)) : null
-    const declared = again ? null : new LocalPlcLink(source, undefined)
+    const declared = again ? null : new LocalPlcLink(module ? moduleProgram(module) : source, undefined)
     const link = again ?? declared!.withBindings(wiredBindings(parts, declared!))
     opts?.kept?.set(key, link)
     return link
   }
-  const plc = mainRun ? linkFor(null, runnableSource(mainRun.source, mainRun.table), scene.parts) : null
+  const plc = opts?.module ? linkFor(null, '', scene.parts) : mainRun ? linkFor(null, runnableSource(mainRun.source, mainRun.table), scene.parts) : null
   const others = runs.flatMap((r) => {
     if (r.controller === null) return []
     const name = r.controller
@@ -301,6 +308,7 @@ export function runProjectTest(
 
   try {
     for (let i = 0; i < steps; i++) {
+      opts?.onStep?.()
       const time = i / hz
       while (queue.length > 0 && queue[0]!.at <= time + EPS) {
         const inp = queue.shift()!

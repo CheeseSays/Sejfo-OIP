@@ -414,6 +414,7 @@ export class LocalPlcLink implements PlcLink {
     })
     const out = new Array<TagValue | undefined>(names.length).fill(undefined)
     return () => {
+      plan.refresh?.()
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i]
         if (key != null) out[i] = table[key]

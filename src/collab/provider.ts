@@ -1,3 +1,5 @@
+import type { ProjectModule } from '../core/project/projectModule'
+import { writePlcModule } from './schema'
 import { HocuspocusProvider } from '@hocuspocus/provider'
 import * as Y from 'yjs'
 import { IndexeddbPersistence } from 'y-indexeddb'
@@ -97,6 +99,8 @@ export function seedIfEmpty(
   stDialect?: string,
   /** the creator's own authored/forked package ids, seeded as edits rather than snapshots (schema.editedPackageIds) */
   edited?: ReadonlySet<string>,
+  /** the project's compiled program, which the creator's own gate is told of by the caller */
+  module?: ProjectModule,
 ): boolean {
   let seeded = false
   ydoc.transact(() => {
@@ -109,6 +113,7 @@ export function seedIfEmpty(
     // ...and its controller table rides with the program, so a room gets the tasks along with the logic, and its
     // dialect too, so a program this build cannot run reaches the room as what it is rather than as IEC
     if (stProgram && stProgram !== '') writeStDoc(ydoc, stProgram, stScanMs, undefined, controller ?? undefined, stDialect)
+    if (module) writePlcModule(ydoc, module)
     // the step rate belongs to the project, so it seeds whether or not there is a program (a default-rate
     // seed writes nothing: absent already reads as the default)
     if (simHz !== undefined) writeSimHz(ydoc, simHz)

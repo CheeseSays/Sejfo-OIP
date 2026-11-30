@@ -235,12 +235,18 @@ const MSG_RELOAD_FAILED_NONE = defineMessage(
   'The program has an error, so the PLC is running nothing. Fix it first.',
 )
 
+const MSG_RUNS_COMPILED = defineMessage('command.runsCompiled', 'The project runs a compiled program, so its program text is not what this would change.')
+const MSG_MODULE_NONE = defineMessage('command.plc.removeModule.none', 'The project runs its program text.')
+const MSG_MODULE_HELD = defineMessage('command.plc.removeModule.held', 'The compiled program in this shared project has not been allowed to run here. Whoever put it there can remove it.')
+
 /** Edits are blocked while the sim runs or on a read-only (view) link - the toolbar's rule, hoisted. */
 const editable = (ctx: CommandCtx): boolean => !ctx.state.running && !ctx.state.readOnly
 /** The program is in a dialect this build reads (core/dialect.ts), so a command may rewrite it as IEC text. */
-const readsProgram = (ctx: CommandCtx): boolean => isKnownDialect(ctx.state.stDialect)
+const readsProgram = (ctx: CommandCtx): boolean => isKnownDialect(ctx.state.stDialect) && !runsCompiled(ctx)
+/** The project runs a compiled program, so its program text is not what a command would be changing. */
+const runsCompiled = (ctx: CommandCtx): boolean => ctx.state.plcModule !== null || ctx.state.plcModuleHeld !== null
 const foreignProgram = (ctx: CommandCtx): string | null =>
-  readsProgram(ctx) ? null : `The program is written for the '${ctx.state.stDialect}' dialect, which this version cannot edit`
+  runsCompiled(ctx) ? t(MSG_RUNS_COMPILED) : readsProgram(ctx) ? null : `The program is written for the '${ctx.state.stDialect}' dialect, which this version cannot edit`
 /** Over OPC UA or EtherNet/IP a part's PLC tag is the PLC's own name for it (MAIN.Eye), so there is no address to give it. */
 const byName = (ctx: CommandCtx): boolean => ctx.state.externalPlc.mode === 'opcua' || ctx.state.externalPlc.mode === 'eip' || ctx.state.externalPlc.mode === 'ads'
 const ioDisabledReason = (ctx: CommandCtx): string | null =>
@@ -249,6 +255,7 @@ const ioDisabledReason = (ctx: CommandCtx): string | null =>
 // Assign I/O, Import / Export I/O List: loaded when one runs, not with the app. Imported statically it held the I/O
 // planner (plc/ioAssign.ts) in the first frame for three commands (per eager-census); enablement stays here,
 // synchronous, so a menu never waits on it
+const moduleFile = (): Promise<typeof import('./program/moduleFile')> => import('./program/moduleFile')
 const ioAssign = (): Promise<typeof import('./program/ioAssign')> => import('./program/ioAssign')
 // A rejected command promise reports as the command's own failures do (an alert, a hint), or else in the console
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
@@ -434,6 +441,24 @@ const COMMAND_DEFS: readonly Command[] = [
     group: 'File',
     enabled: ({ state }) => !state.readOnly,
     run: ({ ui }) => ui.openPlcImportPicker(),
+  },
+  {
+    // A program compiled outside the app, to run in place of the text (docs/controller-module.md). One undo step, so,
+    // like the import, a running sim is no reason to refuse it: Reload takes it in.
+    id: 'plc.loadModule',
+    label: 'Load Compiled Program…',
+    group: 'File',
+    findBy: ['wasm', 'WebAssembly', 'soft PLC'], // i18n-ok: names
+    enabled: ({ state }) => !state.readOnly,
+    run: ({ store }) => void moduleFile().then((m) => m.pickAndLoadModule(store)).catch(warnFailed('plc.loadModule')),
+  },
+  {
+    id: 'plc.removeModule',
+    label: 'Remove Compiled Program',
+    group: 'File',
+    enabled: ({ state }) => !state.readOnly && state.plcModule !== null,
+    disabledReason: ({ state }) => (state.readOnly || state.plcModule ? null : t(state.plcModuleHeld ? MSG_MODULE_HELD : MSG_MODULE_NONE)),
+    run: ({ store }) => store.setPlcModule(null),
   },
   {
     // An I/O list is the document a controls engineer hands over: tag names against addresses. Importing one
@@ -1335,6 +1360,8 @@ export const DESKTOP_MENU: readonly MenuSection[] = [
       { command: 'file.importPlc' },
       { command: 'file.exportPlcSt' },
       { command: 'file.exportPlcXml' },
+      { command: 'plc.loadModule' },
+      { command: 'plc.removeModule' },
       { separator: true },
       { command: 'file.openProject' },
       // main renders this one: it owns the list (apps/desktop/folderRegistry.cjs)

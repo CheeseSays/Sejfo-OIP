@@ -39,7 +39,7 @@ import type { EditorStore } from '../store/store'
 import type { ProjectTestRun } from '../project/projectTestsRun'
 import { catalogFrame } from '../../core/parts/partCatalog'
 import { FOLDER_OPTIONS } from '../project/folderOptions'
-import {
+import { assertTextRuns,
   AGENT_LABEL,
   AgentImageResult,
   AgentToolError,
@@ -563,7 +563,8 @@ const getProgram: AgentTool = {
     const s = store.getState()
     // the tasks the program runs on: its table's, or the one task a program with no table runs on (what set_task names)
     const tasks = (s.controller ?? defaultController(s.stProgram, s.stScanMs)).tasks
-    return { source: s.stProgram, dialect: s.stDialect ?? 'iec', scanMs: s.stScanMs, tasks, controller: s.controller }
+    const compiled = s.plcModule ?? s.plcModuleHeld
+    return { ...(compiled ? { compiledProgram: { name: compiled.name, note: 'this runs in place of `source`, which is kept and does not run' } } : {}), source: s.stProgram, dialect: s.stDialect ?? 'iec', scanMs: s.stScanMs, tasks, controller: s.controller }
   },
 }
 
@@ -582,6 +583,7 @@ const setProgram: AgentTool = {
     assertEditable(ctx.store)
     const source = args.source
     if (typeof source !== 'string') throw new AgentToolError("'source' must be a string")
+    assertTextRuns(ctx.store)
     ctx.store.commitProgram(`${AGENT_LABEL}: edit program`, { source })
     const report = problems(ctx)
     return { problems: report.problems.filter((p) => p.group === 'Program') }
@@ -603,6 +605,7 @@ const renameTagTool: AgentTool = {
   },
   run: (ctx, args) => {
     assertEditable(ctx.store)
+    assertTextRuns(ctx.store)
     const from = str(args, 'from')
     const to = str(args, 'to').trim()
     const s = ctx.store.getState()
@@ -665,6 +668,7 @@ const assignIoTool: AgentTool = {
   },
   run: (ctx, args) => {
     assertEditable(ctx.store)
+    assertTextRuns(ctx.store)
     const list = optStr(args, 'list')
     const s = ctx.store.getState()
     if (!isKnownDialect(s.stDialect)) throw new AgentToolError('this program is in a dialect this version does not run, so I/O cannot be assigned to it')
@@ -930,6 +934,8 @@ const runTest: AgentTool = {
     additionalProperties: false,
   },
   run: async ({ store }, args) => {
+    const held = store.getState().plcModuleHeld
+    if (held) throw new AgentToolError(`the compiled program "${held.name}" in this shared project has not been allowed to run here, so nothing is tested`)
     const project = store.snapshotProject()
     const trace = args.trace === undefined ? undefined : strList(args, 'trace')
     const cargo = cargoTimes(args)

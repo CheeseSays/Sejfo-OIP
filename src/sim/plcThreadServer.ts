@@ -40,7 +40,7 @@ export class PlcThreadServer {
   constructor(
     private readonly group: PlcGroup,
     private readonly memory: PlcThreadMemory,
-    private readonly watch: { from: ArrayBuffer; to: SharedArrayBuffer } | null = null,
+    private readonly watch: { from: ArrayBuffer; to: SharedArrayBuffer; refresh?: () => void } | null = null,
   ) {
     const ctl = (this.#ctl = new Int32Array(memory.ctl))
     this.#num = new Float64Array(memory.num)
@@ -102,7 +102,10 @@ export class PlcThreadServer {
         }
       }
       ctl[Ctl.Status] = Answer.Ok
-      if (ctl[Ctl.WantWatch] === 1 && this.watch) new Uint8Array(this.watch.to).set(new Uint8Array(this.watch.from))
+      if (ctl[Ctl.WantWatch] === 1 && this.watch) {
+        this.watch.refresh?.()
+        new Uint8Array(this.watch.to).set(new Uint8Array(this.watch.from))
+      }
       if (ctl[Ctl.WantStats] === 1) ctl[Ctl.TextOut] = Math.max(0, writeText(this.memory.textOut, JSON.stringify(statsOf(this.group))))
     } catch (err) {
       const fault: PlcFaultText =

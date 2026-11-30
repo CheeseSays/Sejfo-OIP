@@ -30,7 +30,7 @@ import type { EditorStore } from '../store/store'
  * (plc/controllerExport.ts). The File menu exports the default controller's and says where the others' come from.
  */
 export function exportStProgram(store: EditorStore, target: ExportTarget, plc?: string | null): void {
-  const { stProgram: src, controller, stScanMs: scanMs, projectName, stDialect, externalPlc } = store.getState()
+  const { stProgram: src, controller, stScanMs: scanMs, projectName, stDialect, externalPlc, plcModule, plcModuleHeld } = store.getState()
   // both targets are IEC, and a program in a dialect this build does not have cannot be read as IEC to produce one
   if (stDialect !== undefined && !isKnownDialect(stDialect)) {
     store.showStFileReport({
@@ -50,6 +50,7 @@ export function exportStProgram(store: EditorStore, target: ExportTarget, plc?: 
   const exportable = exportableControllers(controller, externalPlc.mainName)
   const elsewhere = `${exportable.join(', ')} ${exportable.length === 1 ? 'has its own file' : 'have their own'}: right-click ${exportable.length === 1 ? 'it' : 'one'} in the PLC panel's organizer to export ${exportable.length === 1 ? 'it' : 'each'}.`
   const notes: string[] = []
+  if (plcModule || plcModuleHeld) notes.push('The project runs a compiled program. This is the program text kept beside it, which does not run.')
   let result: ReturnType<typeof exportProgram>
   try {
     if (perController) {
@@ -118,6 +119,12 @@ export async function importStFile(store: EditorStore, file: File): Promise<void
     store.showStFileReport({ headline, detail, items, tone: 'error', keepOnEdit: true })
     store.revealPanel('st')
   }
+  // an import replaces what the project runs, which is not this browser's to do while it may not run it
+  const held = store.getState().plcModuleHeld
+  if (held) {
+    refuse(`Could not import ${file.name}`, `This shared project runs the compiled program “${held.name}”, which has not been allowed to run here.`, ['Nothing was loaded. Allow it first, or ask whoever put it there to remove it.'])
+    return
+  }
   let text: string
   try {
     text = await file.text()
@@ -156,7 +163,9 @@ export async function importStFile(store: EditorStore, file: File): Promise<void
   // the readers take IEC 61131-3 only, so the result is IEC whatever dialect the program it replaces was in (null),
   // in the same undo step as the program
   const familyBefore = store.getState().stDialect
-  store.commitProgram(`Import ${file.name}`, { source, controller: split ? split.controller : null, dialect: null, ...(fileScan !== null ? { scanMs: fileScan } : {}) })
+  // the program imported is what runs from here, so a compiled one goes out in the same undo step
+  const compiledBefore = store.getState().plcModule
+  store.commitProgram(`Import ${file.name}`, { source, controller: split ? split.controller : null, dialect: null, ...(compiledBefore ? { module: null } : {}), ...(fileScan !== null ? { scanMs: fileScan } : {}) })
   // a program in a dialect this build does not run was replaced by an IEC one: said, rather than left to be noticed
   const family = familyBefore !== undefined ? `the program it replaced was in the '${familyBefore}' dialect; this one is IEC 61131-3` : undefined
   const tasks = split
@@ -168,7 +177,7 @@ export async function importStFile(store: EditorStore, file: File): Promise<void
   // is a punch list to work through before trusting the simulation.
   store.showStFileReport({
     headline: `Imported ${file.name}`,
-    detail: [family, tasks].filter((s) => s !== undefined).join('; ') || undefined,
+    detail: [family, compiledBefore ? `it replaced the compiled program “${compiledBefore.name}” (Undo puts it back)` : undefined, tasks].filter((s) => s !== undefined).join('; ') || undefined,
     items: notes,
     tone: notes.length ? 'warn' : 'ok',
     whole: true,

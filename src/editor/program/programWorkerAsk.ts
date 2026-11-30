@@ -4,6 +4,7 @@
 import type { Controller } from '../../core/controller'
 import { controllerDiagnostics, controllerFor, controllerSource, type ControllerDiagnostics } from '../../plc/controller'
 import { compile } from '../../plc/interpreter'
+import type { PlcModule } from '../../plc/moduleProgram'
 import { surfaceOf, type ProgramSurface } from '../../plc/programSurface'
 import { programFactsOf, type Build, type FactsArgs, type ProgramFacts } from './programFacts'
 
@@ -12,6 +13,8 @@ export interface ProgramAsk {
   source: string
   controller: Controller | null
   scanMs: number
+  /** the compiled program that runs in place of the text: answered from its manifest, on the page */
+  module?: PlcModule
 }
 /** ...and, for a check, the default controller's name, which a task may spell (plc controllerDiagnostics). */
 export interface CheckAsk extends ProgramAsk {
@@ -20,7 +23,7 @@ export interface CheckAsk extends ProgramAsk {
 
 /** ...and, for the Problems panel's facts (programFacts.ts), what they are asked about. `compose` is false for a
  *  program in a dialect this build does not read: it runs from no table, and its text is not sent. */
-export interface FactsAsk extends ProgramAsk, Omit<FactsArgs, 'source' | 'controller'> {
+export interface FactsAsk extends ProgramAsk, Omit<FactsArgs, 'source' | 'controller' | 'module'> {
   compose: boolean
 }
 /** The facts, with the table the program was read under (plc/controller.ts `controllerFor`). */

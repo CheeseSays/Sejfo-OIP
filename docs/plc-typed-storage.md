@@ -240,7 +240,8 @@ function block. IEC does not say what a force is, so this rule is ours.
   its stores calls `hold()` between them.
 - **The walker holds by the same rule** ([held.ts](../src/plc/held.ts)), and the typed engine's is checked against it:
   `forces.test.ts` and the forced half of `stFuzz.test.ts` run both under random forces.
-- A text and a constant are not forced.
+- **Not held through the scan**: a controller module's variables (docs/controller-module.md), which the app writes before
+  and after it. A text and a constant are not forced.
 
 ## Restart
 

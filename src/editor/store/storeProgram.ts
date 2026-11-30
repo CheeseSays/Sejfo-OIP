@@ -4,9 +4,10 @@
 // stDialect, written only by the store; and the solo half of keeping it (stProgram.ts's localStorage keys) stays in
 // store.ts, the one module the program-seam lint rule lets read it (eslint.config.js stProgramSeamBan).
 import type { Controller } from '../../core/controller'
+import type { ProjectModule } from '../../core/project/projectModule'
 
 /** what a room keeps of a program change (see ProgramChannels.setSink) */
-export type ProgramSink = (doc: { source: string; scanMs: number; controller: Controller | null; dialect?: string }) => void
+export type ProgramSink = (doc: { source: string; scanMs: number; controller: Controller | null; dialect?: string; module: ProjectModule | null }) => void
 
 export class ProgramChannels {
   // Where a program change goes to be kept: the room's shared Y.Text in a room, null solo (then

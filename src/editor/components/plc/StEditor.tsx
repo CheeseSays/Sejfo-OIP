@@ -35,6 +35,7 @@ import { typeNamesOf, type OrganizerFacts } from '../../program/plcOrganizer'
 import { PanelLadder, PanelOrganizer, renameDeclaration, type PlcFace, type PlcPanelCtx } from './plcPanelParts'
 import { usePlcPanelWindow } from './plcPanelWindow'
 import { usePlcFaults } from './plcFaults'
+import { CompiledProgram } from './CompiledProgram'
 import { PlcFileMenu } from './PlcFileMenu'
 import { providePlcReading } from '../../program/plcReading'
 import { CheckIcon, CopyIcon, DockIcon, ExternalLinkIcon, FoldIcon, MaximizeIcon } from '../toolbarIcons'
@@ -48,6 +49,7 @@ import { canEditDisplay, displayedValues, displayListFull, setDisplayed } from '
 import { MAX_DISPLAY_VALUES } from '../../../core/scene/sceneDisplay'
 
 const M = defineMessages('stEditor', {
+  textKept: 'The project runs a compiled program. The program text is kept, and does not run',
   viewOnlyLink: 'Disabled on a view-only link',
   needsDesktop: 'Editing the program needs a desktop layout. This sheet shows it running',
   nothingToRename: 'Nothing to rename here',
@@ -486,12 +488,19 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
   // A program written for a dialect this build does not have (core/dialect.ts): shown, kept byte for byte, never read
   // as IEC - so nothing here may write it, and neither the lint nor the ladder has anything true to say about it.
   const foreignDialect = isKnownDialect(state.stDialect) ? null : (state.stDialect ?? null)
-  const readOnly = state.readOnly || viewOnly || foreignDialect !== null
+  // A compiled program runs in place of the text (program/plcModule.ts). The panel shows that program, and the text only
+  // when asked for, read-only: nothing said about it or done to it would be about what runs.
+  const compiled = state.plcModule !== null || state.plcModuleHeld !== null
+  const [textBeside, setTextBeside] = useState(false)
+  const codeShown = !compiled || textBeside
+  const readOnly = state.readOnly || viewOnly || foreignDialect !== null || compiled
   const readOnlyNote = state.readOnly
     ? t(M.viewOnlyLink)
     : foreignDialect !== null
       ? foreignDialectNote(foreignDialect)
-      : t(M.needsDesktop)
+      : compiled && !viewOnly
+        ? t(M.textKept)
+        : t(M.needsDesktop)
   // latest scene, read lazily by the editor's tag autocomplete
   const stateRef = useRef(state)
   stateRef.current = state
@@ -1137,7 +1146,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                 ever offer the face of a DIFFERENT POU. The way to the text from a sheet is an ST
                 POU, or a ladder POU's "Show as text" for its rung text. */}
             <div style={headerRow} data-testid="plc-header" data-titlebar="">
-              <div className="plc-organizer-toggle-wrap">
+              <div className="plc-organizer-toggle-wrap" style={codeShown ? undefined : { display: 'none' }}>
                 <button
                   type="button"
                   className="plc-organizer-toggle"
@@ -1149,7 +1158,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                   {t(M.organizer)}
                 </button>
               </div>
-              {showViewSwitch && (
+              {showViewSwitch && codeShown && (
                 <div className="plc-view-switch" role="group" aria-label={t(M.programView)}>
                   <button data-testid="plc-view-text" aria-pressed={view === 'text'} title={t(M.textTitle)} onClick={() => setView('text')}>
                     {t(M.text)}
@@ -1184,7 +1193,9 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                 only - one CodeMirror document over the whole program, so the shared Y.Text binding and the undo
                 history behave exactly as they would for typing - and every command it has is a single document
                 replacement through the same path, or one table commit through the store. */}
-            <div ref={workRef} style={workRow}>
+            {compiled && <CompiledProgram state={state} textShown={textBeside} onToggleText={() => setTextBeside((on) => !on)} viewOnly={viewOnly} />}
+            {/* (hidden, not unmounted: the text editor owns the buffer, its undo history and a room's binding) */}
+            <div ref={workRef} style={codeShown ? workRow : { ...workRow, display: 'none' }}>
               {organizerShown && (
                 <>
                   <div className={`org-col${narrow ? ' overlay' : ''}`} style={narrow ? undefined : { width: organizer.width }} data-testid="plc-organizer-col">
@@ -1250,7 +1261,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                       getTags={() => commsTags(stateRef.current.scene.parts)}
                       getProgram={() => ({ controller: stateRef.current.controller, scanMs: stateRef.current.stScanMs })}
                       getDefaultPlc={() => stateRef.current.externalPlc.mainName}
-                      lints={foreignDialect === null}
+                      lints={foreignDialect === null && !compiled}
                       onUndo={() => store.undoProgramEditAt(editorRef.current?.getValue() ?? sourceRef.current)}
                       onRedo={() => store.redoProgramEditAt(editorRef.current?.getValue() ?? sourceRef.current)}
                       onRun={run}
@@ -1372,7 +1383,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
             {/* the authoring tip names keys and the Inspector's wiring field, neither of which a
                 read-only sheet can act on; it says what this surface DOES do instead. The tip is for
                 an empty panel: once there is code, the lines it took belong to the code. */}
-            {(viewOnly || state.stProgram.trim() === '') && (
+            {(viewOnly || state.stProgram.trim() === '') && !compiled && (
               <div style={{ color: 'light-dark(#787c81, #7d8186)' }}>
                 {viewOnly
                   ? t(M.viewOnlyTip)

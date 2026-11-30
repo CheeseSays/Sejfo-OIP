@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { PlcGroup } from './plcGroup'
+import { memoryTable } from '../core/watchTable'
+import { sha256HexOfBytes } from '../core/sha256'
+import { fixtureManifest, fixtureModule } from '../plc/moduleFixture'
+import { readControllerManifest } from '../plc/moduleProgram'
+import { PlcGroup, samePrograms, type PlcRun } from './plcGroup'
 import type { PlcWorldPort } from './plcHost'
 import { PlcThread, PlcThreadFault, plcThreadWanted, type PlcThreadTransport } from './plcThread'
 import { PlcThreadServer, statsOf } from './plcThreadServer'
@@ -39,10 +43,12 @@ class StubWorld implements PlcWorldPort {
 /** what the parts write on step `i`: an eye that blinks, a speed that moves */
 const writesAt = (i: number): Record<string, number | boolean> => ({ Eye: i % 7 < 4, Speed: i * 0.25 })
 
-function threaded(runs = RUNS): { thread: PlcThread; group: PlcGroup; asks: () => number } {
+function threaded(runs: readonly PlcRun[] = RUNS): { thread: PlcThread; group: PlcGroup; asks: () => number } {
   const memory = newPlcThreadMemory()
   const group = new PlcGroup(runs)
-  const server = new PlcThreadServer(group, memory)
+  const planned = group.watchPlan()!
+  const copy = new SharedArrayBuffer(planned.memory.byteLength)
+  const server = new PlcThreadServer(group, memory, { from: planned.memory, to: copy, ...(planned.refresh ? { refresh: planned.refresh } : {}) })
   const ctl = new Int32Array(memory.ctl)
   let asks = 0
   const transport: PlcThreadTransport = {
@@ -55,8 +61,7 @@ function threaded(runs = RUNS): { thread: PlcThread; group: PlcGroup; asks: () =
     wait: () => ctl[Ctl.Done] === 1,
     stop: () => {},
   }
-  const plan = group.watchPlan()!
-  const thread = new PlcThread(memory, transport, { memory: plan.memory as unknown as SharedArrayBuffer, layout: plan.layout, stats: statsOf(group) })
+  const thread = new PlcThread(memory, transport, { memory: copy, layout: planned.layout, stats: statsOf(group) })
   return { thread, group, asks: () => asks }
 }
 
@@ -310,5 +315,50 @@ I := I + 1;
     const { thread } = threaded()
     thread.stop()
     expect(thread.restart(RUNS)).toBe(false)
+  })
+})
+
+describe('a program compiled outside the app, on the controller\'s worker', () => {
+  const module = (hash = 'a'): PlcRun => ({ controller: null, source: '', module: { hash, wasm: fixtureModule(), manifest: readControllerManifest(fixtureManifest(sha256HexOfBytes(fixtureModule()))) }, wired: { inputs: ['Eye'], outputs: ['Run'] } })
+
+  it('reads the parts, drives them, and its watch copy is of the last scan', () => {
+    const { thread } = threaded([module()])
+    const world = new StubWorld()
+    world.stepCount = 1
+    for (let i = 0; i < 6; i++) {
+      world.writes = { Eye: i % 2 === 0 }
+      thread.beforeStep(world, 0.01)
+      expect(world.handed.at(-1)).toMatchObject({ Run: i % 2 === 0 })
+      expect(memoryTable(thread.watchPlan().layout, thread.watchBytes())['L1.Count']).toBe(i + 1)
+      world.stepCount++
+    }
+    expect(thread.restart([module()])).toBe(true)
+    expect(memoryTable(thread.watchPlan().layout, thread.watchBytes())['L1.Count']).toBe(0)
+  })
+
+  it('is another program when its module is another', () => {
+    expect(samePrograms([module('a')], [module('a')])).toBe(true)
+    expect(samePrograms([module('a')], [module('b')])).toBe(false)
+    expect(samePrograms([module('a')], [{ controller: null, source: '' }])).toBe(false)
+  })
+
+  it('is not kept for another run when its scan does not end', () => {
+    const memory = newPlcThreadMemory()
+    const group = new PlcGroup([module()])
+    const plan = group.watchPlan()!
+    let asks = 0
+    const never: PlcThreadTransport = { wake: () => void asks++, wait: () => false, stop: () => {} }
+    const hung = (): PlcThread => new PlcThread(memory, never, { memory: new SharedArrayBuffer(plan.memory.byteLength), layout: plan.layout, stats: statsOf(group) }, 5)
+    const world = new StubWorld()
+    const out = hung()
+    out.afterParts(world, 0.01) // the scan is out when Stop comes
+    expect(out.settle()).toBe(false)
+    const before = asks
+    expect(out.restart([module()])).toBe(false)
+    expect(asks).toBe(before) // and is not asked again, which would be waited for again
+    world.stepCount = 1
+    expect(() => hung().beforeStep(world, 0.01)).toThrow(/did not answer within 0.005 s/)
+    // one whose scan ended is kept
+    expect(threaded([module()]).thread.settle()).toBe(true)
   })
 })

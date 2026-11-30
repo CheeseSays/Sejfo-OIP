@@ -1,0 +1,245 @@
+import { describe, expect, it } from 'vitest'
+import { memoryTable } from '../core/watchTable'
+import { LocalPlcLink } from './link/plcLink'
+import { fixtureModule, fixtureManifest, type FixtureOptions } from './moduleFixture'
+import { CONTROLLER_TYPES, MAX_MODULE_BYTES, moduleDeclarations, moduleOf, ModuleFault, moduleProgram, readControllerManifest, type PlcModule } from './moduleProgram'
+import { surfaceOf } from './programSurface'
+import { readFileSync } from 'node:fs'
+import { projectModule } from '../core/project/projectModule'
+import { sha256HexOfBytes } from '../core/sha256'
+
+const fixtureOf = (o: FixtureOptions = {}): Record<string, unknown> => fixtureManifest(sha256HexOfBytes(fixtureModule(o)))
+const plc = (o: FixtureOptions = {}): PlcModule => ({ hash: JSON.stringify(o), wasm: fixtureModule(o), manifest: readControllerManifest(fixtureOf(o)) })
+const manifest = (change: (s: Record<string, unknown>) => void) => () => {
+  const s = fixtureOf()
+  change(s)
+  return readControllerManifest(s)
+}
+/** the manifest with one more variable */
+const withVar = (v: object) => manifest((s) => (s.variables = [...(s.variables as object[]), { name: 'More', type: 'BOOL', at: 0, ...v }]))
+
+describe('a program compiled outside the app', () => {
+  it('scans on the clock it is given and no other', () => {
+    const p = moduleProgram(plc())
+    for (let i = 0; i < 5; i++) p.scanTask(0, 0.01)
+    expect(p.get('L1.Count')).toBe(5)
+    expect(p.get('L1.At')).toBe(50) // milliseconds, as the app holds a TIME
+    expect(p.get('l1.count')).toBe(5)
+  })
+
+  it('binds by the parts wiring, by bare name, and by address', () => {
+    const declared = new LocalPlcLink(moduleProgram(plc()))
+    const link = declared.withBindings({ inputs: ['Eye'], outputs: ['Run'] })
+    expect(link.inputs).toEqual(['%IX0.3', 'Eye'])
+    expect(link.outputs).toEqual(['%QX0.2', 'Run'])
+    expect(link.step({ Eye: true, '%IX0.3': true }, 0.01)).toEqual({ '%QX0.2': true, Run: true })
+    expect(link.step({ Eye: false, '%IX0.3': true }, 0.01)).toEqual({ '%QX0.2': true, Run: false })
+    expect(link.step({ '%IX0.3': false }, 0.01)).toEqual({ '%QX0.2': false, Run: false })
+  })
+
+  it('holds a force against what the program writes', () => {
+    const link = new LocalPlcLink(moduleProgram(plc()), { inputs: ['Eye'], outputs: ['Run'] })
+    link.setForces({ Run: true })
+    expect(link.step({ Eye: false }, 0.01).Run).toBe(true)
+    link.setForces({})
+    expect(link.step({ Eye: false }, 0.01).Run).toBe(false)
+  })
+
+  it('restarts as it was compiled, and the watch copy follows it', () => {
+    const p = moduleProgram(plc())
+    const plan = p.watchPlan!()!
+    for (let i = 0; i < 7; i++) p.scanTask(0, 0.01)
+    plan.refresh!()
+    expect({ ...p.watch }).toMatchObject({ 'L1.Count': 7, 'L1.At': 70, 'L1.Wide': 70_000_000 })
+    const table = memoryTable(plan.layout, plan.memory)
+    for (const [k, v] of Object.entries(p.watch)) expect(table[k]).toBe(v)
+    p.restart!()
+    plan.refresh!()
+    expect(p.get('L1.Count')).toBe(0)
+    expect(memoryTable(plan.layout, plan.memory)['L1.Count']).toBe(0)
+    p.scanTask(0, 0.01)
+    expect(p.get('L1.At')).toBe(10)
+  })
+
+  it('reads the module after the last scan through a tag reader', () => {
+    const link = new LocalPlcLink(moduleProgram(plc()))
+    const read = link.tagReader(['L1.Count', 'Count'])!
+    link.stepTask(0, {}, 0.01)
+    expect(read()).toEqual([1, 1])
+    link.stepTask(0, {}, 0.01)
+    expect(read()).toEqual([2, 2])
+  })
+
+  it('writes a 64-bit value exactly, and leaves one it cannot read alone', () => {
+    const p = moduleProgram(plc())
+    p.setInput('L1.Wide', '9007199254740993')
+    expect(p.get('L1.Wide')).toBe('9007199254740993')
+    p.setInput('L1.Wide', 'x')
+    p.setInput('L1.Wide', NaN)
+    expect(p.get('L1.Wide')).toBe('9007199254740993')
+  })
+
+  it('stops on a fault and stays stopped until it restarts', () => {
+    const p = moduleProgram(plc())
+    p.setInput('L1.Mode', 2)
+    expect(() => p.scanTask(0, 0.01)).toThrow(/division by zero at line\.st:7/)
+    p.setInput('L1.Mode', 0)
+    expect(() => p.scanTask(0, 0.01)).toThrow(ModuleFault)
+    p.restart!()
+    p.scanTask(0, 0.01)
+    expect(p.get('L1.Count')).toBe(1)
+  })
+
+  it('reports a trap as a fault', () => {
+    const p = moduleProgram(plc())
+    p.setInput('L1.Mode', 4)
+    expect(() => p.scanTask(0, 0.01)).toThrow(/the program stopped: unreachable/)
+  })
+})
+
+describe('what a module may not do', () => {
+  it('grow its memory, whether or not it declared a most', () => {
+    for (const memoryFlags of [0, 1]) {
+      const p = moduleProgram(plc({ memoryFlags }))
+      p.setInput('L1.Mode', 3)
+      p.scanTask(0, 0.01)
+      expect(p.get('L1.Grown')).toBe(-1)
+    }
+    // the same module uncapped does grow, so the check above can fail
+    const oip = { now_ns: () => 0n, fault: () => {} }
+    const ex = new WebAssembly.Instance(new WebAssembly.Module(fixtureModule()), { oip }).exports as { memory: WebAssembly.Memory; oip_run_task(i: number): void }
+    new DataView(ex.memory.buffer).setInt32(2048 + 16, 3, true)
+    ex.oip_run_task(0)
+    expect(ex.memory.buffer.byteLength).toBe(2 * 65536)
+  })
+
+  it('start with too much memory, share it, or bring types outside it', () => {
+    expect(() => moduleProgram(plc({ pages: MAX_MODULE_BYTES / 65536 + 1 }))).toThrow(/65 MB of memory/)
+    expect(() => moduleProgram(plc({ memoryFlags: 3 }))).toThrow(/shared/)
+    expect(() => moduleProgram(plc({ gcType: true }))).toThrow(/type this app does not run/)
+  })
+
+  it('import anything else', () => {
+    expect(() => moduleProgram(plc({ imports: 'steal' }))).toThrow(/imports oip\.steal/)
+    expect(() => moduleProgram(plc({ imports: 'toString' }))).toThrow(/imports oip\.toString/)
+    // a name the app provides, asked of another module
+    expect(() => moduleProgram(plc({ imports: 'now_ns', importFrom: 'env' }))).toThrow(/imports env\.now_ns/)
+  })
+
+  it('be of another interface version, or go with another manifest', () => {
+    expect(() => moduleProgram(plc({ version: 2 }))).toThrow(/interface version 2/)
+    expect(manifest((s) => (s.oip = 2))).toThrow(/interface version 2/)
+    expect(manifest((s) => delete s.oip)).toThrow(/interface version undefined/)
+    expect(() => moduleOf(projectModule('a', fixtureModule(), fixtureOf({ pages: 2 })))).toThrow(/of another module/)
+    expect(moduleOf(projectModule('a', fixtureModule(), fixtureOf())).manifest.tasks).toHaveLength(1)
+    expect(manifest((s) => (s.module = 'x'))).toThrow(/which module it describes/)
+  })
+
+  it('have a variable outside its memory, or where its type cannot be', () => {
+    const at = (n: number, type = 'DINT'): (() => unknown) => () => moduleProgram({ ...plc(), manifest: withVar({ at: n, type })() })
+    expect(at(65532)).not.toThrow()
+    expect(at(65533)).toThrow(/outside the module's memory/)
+    expect(at(65536)).toThrow(/outside the module's memory/)
+    expect(at(2 ** 52)).toThrow(/outside the module's memory/)
+    expect(at(4, 'LREAL')).toThrow(/outside the module's memory/)
+    for (const bad of [-1, 1.5, NaN, Infinity, '8', null, 2 ** 60]) expect(withVar({ at: bad }), String(bad)).toThrow(/cannot be read/)
+  })
+
+  it('describe itself in words the interface does not have', () => {
+    expect(withVar({})).not.toThrow()
+    expect(withVar({ type: 'BOOLEAN' })).toThrow(/type the interface does not have/)
+    expect(withVar({ type: 'constructor' })).toThrow(/type the interface does not have/)
+    expect(withVar({ dir: 'both' })).toThrow(/direction/)
+    expect(withVar({ bit: 8 })).toThrow(/bit/)
+    expect(withVar({ bit: 0, type: 'DINT' })).toThrow(/bit/)
+    expect(withVar({ address: 'IX0.0' })).toThrow(/address/)
+    expect(withVar({ name: 'l1.EYE' })).toThrow(/two variables called l1\.EYE/)
+    expect(withVar({ address: '%ix0.3' })).toThrow(/address/)
+    expect(withVar({ address: '%IX0.3' })).toThrow(/two variables called %IX0\.3/)
+    expect(withVar({ name: '' })).toThrow(/cannot be read/)
+    expect(manifest((s) => (s.tasks = []))).toThrow(/lists no tasks/)
+    expect(manifest((s) => (s.tasks = [{ name: 'F', intervalNs: 10, programs: ['A.B'] }]))).toThrow(/programs cannot be read/)
+    for (const v of [null, 1, 'x', []]) expect(() => readControllerManifest(v)).toThrow(/is not an object/)
+  })
+
+  it('be cut short, at any byte', () => {
+    const whole = fixtureModule()
+    const runs: number[] = []
+    for (let n = 0; n < whole.length; n++) {
+      const cut = whole.slice(0, n) as Uint8Array<ArrayBuffer>
+      // what a project opens: the manifest says which bytes it is of
+      expect(() => moduleOf(projectModule('cut', cut, fixtureOf())), `cut at ${n}`).toThrow()
+      try {
+        moduleProgram({ ...plc(), wasm: cut })
+        runs.push(n)
+      } catch {
+        // refused by what is in it
+      }
+    }
+    // without the hash, one cut is a module that runs: the one before its last section, its text
+    expect(runs).toHaveLength(1)
+  })
+
+  it('be given a function by a name that means two things', () => {
+    // each function the app provides is its own: a message is `print`, so `log` is the logarithm
+    for (const name of ['print', 'log', 'logf', 'now_ns', 'fault', 'powf']) expect(() => moduleProgram(plc({ imports: name })), name).not.toThrow(/does not provide/)
+    for (const name of ['message', 'printf', 'now_nsf', 'faultf']) expect(() => moduleProgram(plc({ imports: name })), name).toThrow(/does not provide/)
+  })
+
+  it('run tasks this app does not schedule', () => {
+    const task = (change: object): (() => unknown) => manifest((s) => (s.tasks = [{ ...(s.tasks as object[])[0], ...change }]))
+    expect(task({ kind: 'event' })).toThrow(/not periodic \(Fast, "event"\)/)
+    expect(task({ kind: 'continuous' })).toThrow(/not periodic/)
+    expect(task({ intervalNs: 0 })).toThrow(/no interval/)
+    expect(task({ kind: undefined })).not.toThrow()
+    expect(manifest((s) => (s.variables = 1))).toThrow(/lists no tasks or variables/)
+  })
+})
+
+describe('what a manifest says beyond where a variable is', () => {
+  it('a declared direction binds with no wiring, and a constant is never written', () => {
+    const m = withVar({ name: 'L1.Go', at: 2048, dir: 'in' })
+    const p = moduleProgram({ ...plc(), manifest: m() })
+    expect(p.inputs).toContain('L1.Go')
+    expect(p.bindable).not.toContain('L1.Go')
+    const k = moduleProgram({ ...plc(), manifest: withVar({ name: 'K', at: 2064, type: 'DINT', constant: true })() })
+    k.setInput('K', 9)
+    k.port('K').set(9)
+    expect(k.get('K')).toBe(0)
+    expect(k.port('K').cell?.writes).toBe(false)
+    expect(k.varInfo('K')?.constant).toBe(true)
+    expect(k.bindable).not.toContain('K')
+  })
+
+  it('a type or a shape for later is left out and counted, and the rest runs', () => {
+    const m = manifest((s) => (s.variables = [...(s.variables as object[]), { name: 'S', type: 'STRING', at: 8, length: 80 }, { name: 'A', type: 'INT', at: 8, dims: [{ lo: 0, hi: 3 }] }]))()
+    expect(m.skipped).toBe(2)
+    const p = moduleProgram({ ...plc(), manifest: m })
+    p.scanTask(0, 0.01)
+    expect(p.get('S')).toBeUndefined()
+    expect(p.get('L1.Count')).toBe(1)
+  })
+
+  it('is what the published schema says', () => {
+    const schema = JSON.parse(readFileSync(new URL('../../docs/controller-module.schema.json', import.meta.url), 'utf8')) as { properties: { oip: { const: number } }; required: string[]; $defs: { variable: { properties: Record<string, { enum?: string[] }>; required: string[] }; task: { properties: Record<string, unknown>; required: string[] } } }
+    expect(schema.properties.oip.const).toBe(1)
+    expect([...schema.$defs.variable.properties.type!.enum!].sort()).toEqual([...CONTROLLER_TYPES].sort())
+    expect(Object.keys(schema.$defs.variable.properties).sort()).toEqual(['address', 'at', 'bit', 'constant', 'dims', 'dir', 'length', 'name', 'type'])
+    // what the schema requires, the reader does
+    for (const key of schema.required) expect(manifest((s) => delete s[key]), key).toThrow()
+    for (const key of schema.$defs.variable.required) expect(manifest((s) => delete (s.variables as Record<string, unknown>[])[0]![key]), key).toThrow()
+    for (const key of schema.$defs.task.required) expect(manifest((s) => delete (s.tasks as Record<string, unknown>[])[0]![key]), key).toThrow()
+  })
+})
+
+describe('what the page reads of a module', () => {
+  it('is what the running one declares, and runs none of it', () => {
+    const running = moduleProgram(plc())
+    const declared = moduleDeclarations(plc().manifest)
+    expect(surfaceOf(declared)).toEqual(surfaceOf(running))
+    expect(surfaceOf(declared).wide).toEqual({ 'L1.Wide': 'LINT' })
+    // the module that never starts: only its manifest is read
+    expect(surfaceOf(moduleDeclarations(plc({ hangInit: true }).manifest))).toEqual(surfaceOf(running))
+    expect(() => declared.scan(0.01)).toThrow(/does not run here/)
+  })
+})

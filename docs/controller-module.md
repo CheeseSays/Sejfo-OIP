@@ -1,0 +1,153 @@
+# Controller modules
+
+A controller module is a PLC program, or a whole soft PLC, compiled to WebAssembly so that it runs inside the simulator
+in place of the program text. This is the app's own interface. Any language, compiler or PLC may produce a module that
+conforms to it, and one that has another interface is adapted to this one by its own tools, outside this repository.
+The app makes no exception for any of them.
+
+A module is two files: the module (`.wasm`) and its manifest (JSON,
+[controller-module.schema.json](controller-module.schema.json)). `npm run check-module -- line.wasm line.json` says
+whether they conform. File > Load Compiled Program, or `npm run add-module`, puts them in a project.
+
+This is version 1. It is experimental: it may change until this line is gone.
+
+## The module
+
+WebAssembly version 1, 32-bit, with one memory of its own.
+
+| Export | Type | What it does |
+|---|---|---|
+| `memory` | memory | where its variables are |
+| `oip_interface` | `() -> i32` | answers the version of this interface it was built for: 1 |
+| `oip_init` | `() -> ()` | puts every variable at its starting value. Called once on each instance, before any task |
+| `oip_run_task` | `(i32) -> ()` | scans one task, by its place in the manifest's `tasks`, and returns |
+
+It may import these from the module `oip`, and nothing else. A module that imports anything else is refused.
+
+| Import | Type | What it does |
+|---|---|---|
+| `now_ns` | `() -> i64` | the time, in nanoseconds since `oip_init` |
+| `fault` | `(code: i32, text: i32, length: i32) -> ()` | stops the program. It does not return. `text` is UTF-8 that says where |
+| `print` | `(text: i32, length: i32) -> ()` | a message. The app may drop it |
+| `sin` `cos` `tan` `asin` `acos` `atan` `exp` `log` `log10` `round` | `(f64) -> f64` | the functions WebAssembly has no instruction for |
+| `pow` `atan2` `fmod` | `(f64, f64) -> f64` | |
+| the same with an `f` after the name | on `f32` | |
+
+`log` is the natural logarithm, and `round` rounds a half away from zero. Fault code 1 is a division by zero and 2 an
+array index out of bounds. Any other is the module's own. A trap is a fault too.
+
+**The clock.** The app owns time. `now_ns` is simulated time: it stands still while the simulation is paused, runs at
+the speed the simulation does, and never goes backwards. It does not move during a scan. A module may take the time
+from nowhere else, so the same inputs at the same times give the same run.
+
+**A scan.** Before a scan the app writes the program's inputs into memory, and after it reads the outputs. A held force
+is written on both sides of it, and not within it: what the module does between the two is its own. The app calls `oip_run_task` when a task is due, the highest priority first.
+
+**A restart** is a new instance on new memory. A module keeps nothing outside its memory.
+
+**A fault** stops the program until it is restarted. The app reads nothing it wrote in that scan.
+
+## The limits
+
+- Memory may start at 64 MB at most, and does not grow: `memory.grow` answers -1.
+- The table may start with 65,536 entries at most, and does not grow.
+- Only function types. No shared or 64-bit memory, and no garbage-collected types.
+- The file may be 16 MB.
+- A scan that does not return within 2 seconds is ended, and so is a start that does not within 8.
+
+A module runs on a worker of its own. It never runs on the page, and it reaches no file, network or other part of the
+app.
+
+## The manifest
+
+```json
+{
+  "oip": 1,
+  "module": "<SHA-256 of the .wasm file>",
+  "producer": "Example Compiler 2.1",
+  "source": { "sha256": "<SHA-256 of what it was compiled from>" },
+  "tasks": [{ "name": "Fast", "kind": "periodic", "intervalNs": 10000000, "priority": 1, "programs": ["Line"] }],
+  "variables": [
+    { "name": "Line.Eye", "type": "BOOL", "at": 1024, "dir": "in" },
+    { "name": "Line.Run", "type": "BOOL", "at": 1025, "dir": "out" },
+    { "name": "Line.Speed", "type": "REAL", "at": 1028 },
+    { "name": "Start", "type": "BOOL", "at": 2048, "bit": 3, "address": "%IX0.3" }
+  ]
+}
+```
+
+`module` ties the two files together: a manifest of another module is refused. `producer` and `source` are for tools
+that show or edit the program, and decide nothing here.
+
+**Tasks** are in the order `oip_run_task` numbers them. A lower `priority` runs first. `programs` are the program
+instances the task runs, and each is the first part of its variables' names. `kind` may also be `event` or
+`continuous`, which this version of the app refuses.
+
+**Variables.** Names compare without case, and no two may be the same.
+
+| Field | |
+|---|---|
+| `name` | `Instance.Variable`, or one word for a global. A deeper name (`Line.Timer.Q`) is shown, and not wired by name |
+| `type` | an elementary type, stored as below |
+| `at` | its address in the module's memory, a multiple of its size |
+| `bit` | the bit of that byte, for a BOOL packed with others |
+| `dir` | `in`: the app writes it before each scan. `out`: the app reads it after. Absent: the parts wired to it decide |
+| `address` | an I/O address a part may be wired to it by. `%I` is written and `%Q` read |
+| `constant` | `true`: it is shown and never written |
+| `dims` | `[{ "lo": 0, "hi": 9 }]` for an array. This version of the app leaves it out |
+| `length` | the characters a STRING holds |
+
+| Types | Stored as |
+|---|---|
+| `BOOL` | a byte, 0 or 1 (or one bit of one) |
+| `SINT` `USINT` `BYTE` | 8 bits |
+| `INT` `UINT` `WORD` | 16 bits, little-endian |
+| `DINT` `UDINT` `DWORD` | 32 bits |
+| `LINT` `ULINT` `LWORD` | 64 bits. Shown, and not wired to a part, whose values do not hold one exactly |
+| `REAL` `LREAL` | IEEE 754, 32 and 64 bits |
+| `TIME` | nanoseconds, a signed 64-bit integer |
+| `STRING` `WSTRING` `CHAR` `WCHAR` `LTIME` `DATE` `LDATE` `TOD` `LTOD` `DT` `LDT` | named for a later version. This version of the app leaves a variable of one out |
+
+## One by hand
+
+A belt that stops at an eye, in C. The variables are at an address of their own choosing, so the manifest can name it.
+
+```c
+#include <stdint.h>
+#define IMPORT(n) __attribute__((import_module("oip"), import_name(#n)))
+#define EXPORT(n) __attribute__((export_name(#n)))
+IMPORT(now_ns) int64_t now_ns(void);
+
+struct Line { uint8_t eye, run; int32_t count; int64_t since; int64_t held; };
+#define LINE (*(struct Line *)1024)
+
+EXPORT(oip_interface) int32_t interface(void) { return 1; }
+EXPORT(oip_init) void init(void) { LINE = (struct Line){ 0 }; }
+EXPORT(oip_run_task) void run(int32_t task) {
+  LINE.count++;
+  if (!LINE.eye) LINE.since = now_ns();
+  LINE.held = now_ns() - LINE.since;
+  LINE.run = !LINE.eye || LINE.held > 1500000000;   /* let it go after 1.5 s */
+}
+```
+
+```
+clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--global-base=4096 -o line.wasm line.c
+npm run check-module -- line.wasm line.json --stamp
+```
+
+```json
+{
+  "oip": 1,
+  "module": "0000000000000000000000000000000000000000000000000000000000000000",
+  "tasks": [{ "name": "Main", "intervalNs": 10000000, "programs": ["Line"] }],
+  "variables": [
+    { "name": "Line.Eye", "type": "BOOL", "at": 1024, "dir": "in" },
+    { "name": "Line.Run", "type": "BOOL", "at": 1025, "dir": "out" },
+    { "name": "Line.Count", "type": "DINT", "at": 1028 },
+    { "name": "Line.Held", "type": "TIME", "at": 1040 }
+  ]
+}
+```
+
+`--stamp` writes the module's hash into the manifest.

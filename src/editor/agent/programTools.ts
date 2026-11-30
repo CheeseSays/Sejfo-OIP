@@ -6,7 +6,7 @@
 import { joinProgramFiles } from '../../core/project/projectFolder'
 import { isKnownDialect } from '../../core/dialect'
 import { programFiles, type ProgramFile } from '../../plc/programFiles'
-import {
+import { assertTextRuns,
   AGENT_LABEL,
   AgentToolError,
   assertEditable,
@@ -60,6 +60,7 @@ function programReport(ctx: AgentToolContext, source: string): Record<string, un
 }
 
 function iecOnly(ctx: AgentToolContext): void {
+  assertTextRuns(ctx.store)
   if (!isKnownDialect(ctx.store.getState().stDialect)) throw new AgentToolError('this program is in a dialect this version does not run, so it is kept as written and cannot be edited by POU')
 }
 

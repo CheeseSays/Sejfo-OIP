@@ -94,7 +94,7 @@ describe('the ST program as one document', () => {
     store.setStProgramSink((d) => void roomDoc.push(d)) // stands in for the shared Y.Text
     store.loadStProgram(PROGRAM)
 
-    expect(roomDoc).toEqual([{ source: PROGRAM, scanMs: DEFAULT_SCAN_MS, controller: null }])
+    expect(roomDoc).toEqual([{ source: PROGRAM, scanMs: DEFAULT_SCAN_MS, controller: null, module: null }])
     expect(localStorage.getItem(ST_PROGRAM_KEY)).toBe('STALE_PRE_ROOM;') // untouched, as intended
     expect((JSON.parse(await exportedText(store)) as { stProgram?: string }).stProgram).toBe(PROGRAM)
   })

@@ -1,3 +1,4 @@
+import type { ModuleGate } from './moduleTrust'
 import type { HocuspocusProvider } from '@hocuspocus/provider'
 import type { Text as YText } from 'yjs'
 import type { Extension } from '@codemirror/state'
@@ -285,6 +286,17 @@ let codeMode: RoomCodeMode | null = null
 export function setRoomCodeGate(gate: PackageGate | null, mode: RoomCodeMode | null = null): void {
   codeGate = gate
   codeMode = gate ? mode : null
+}
+
+let moduleGate: ModuleGate | null = null
+
+/** set by the room boot, beside the code gate; the prompt that allows a room's compiled program reads it */
+export function setRoomModuleGate(gate: ModuleGate | null): void {
+  moduleGate = gate
+}
+
+export function getRoomModuleGate(): ModuleGate | null {
+  return moduleGate
 }
 
 export function getRoomCodeGate(): PackageGate | null {

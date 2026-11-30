@@ -1,5 +1,8 @@
 import type { PartPackage } from '../core/parts/partPackage'
 import { getPackage } from '../core/parts/partRegistry'
+import { forgetAllowedModules } from './moduleTrust'
+
+export { ModuleGate } from './moduleTrust'
 
 // The room's CODE trust gate. A custom part's `behavior` is JavaScript. Where the realm is locked down it runs in
 // the part sandbox (docs/part-sandbox.md), in a browser or the desktop, and this gate decides only WHETHER a room's
@@ -312,6 +315,7 @@ export function trustedRoomCount(): number {
 
 /** forget every "allow this room's code": each room asks again on its next open */
 export function forgetTrustedRooms(): void {
+  forgetAllowedModules()
   try {
     localStorage.removeItem(TRUSTED_ROOMS_KEY)
   } catch {

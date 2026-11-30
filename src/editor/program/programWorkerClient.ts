@@ -7,7 +7,10 @@
 
 import type { ControllerDiagnostics } from '../../plc/controller'
 import type { ProgramSurface } from '../../plc/programSurface'
+import { moduleDeclarations } from '../../plc/moduleProgram'
+import { surfaceOf } from '../../plc/programSurface'
 import { compiledOnce } from './compiledProgram'
+import { programFactsOf } from './programFacts'
 import { ProgramService, type Kind, type ProgramWorker } from './programService'
 import { checkOfAsk, factsOfAsk, surfaceOfAsk, type CheckAsk, type FactsAnswer, type FactsAsk, type ProgramAnswers, type ProgramAsk, type ProgramRequest } from './programWorkerAsk'
 
@@ -57,11 +60,14 @@ const facts = new Lane<'facts', FactsAsk>('facts', (ask) => factsOfAsk(ask, comp
 /** What the Problems panel asks of the program (programFacts.ts). The same promise for the same ask; an ask that went
  *  stale before it was answered resolves empty, so a caller checks its ask is still the current one. */
 export function factsFor(ask: FactsAsk): Promise<FactsAnswer> {
+  // a module runs in place of the document's program, so it is what the parts' wiring is held against
+  if (ask.module) return Promise.resolve({ facts: programFactsOf({ source: '', controller: null, simulated: [], tags: ask.tags, module: ask.module }), table: null })
   return facts.ask(ask)
 }
 
 /** What the program offers the scene, or null when it does not compile. The same promise for the same program. */
 export function surfaceFor(ask: ProgramAsk): Promise<ProgramSurface | null> {
+  if (ask.module) return Promise.resolve(surfaceOf(moduleDeclarations(ask.module.manifest)))
   return surfaces.ask({ source: ask.source, controller: ask.controller, scanMs: ask.scanMs })
 }
 

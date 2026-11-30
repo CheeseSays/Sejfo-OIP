@@ -20,6 +20,7 @@
  * A run's flow facts (core/flow/flowFacts.ts) are not listed here: they are what happened, not something to fix. The
  * agent's get_problems, the Tests overlay and the test-project and check-flow CLIs report them.
  */
+import type { PlcModule } from '../plc/moduleProgram'
 import { compiledOnce } from './program/compiledProgram'
 import { programFactsOf, type FactsArgs, type ProgramFacts, type RunFacts } from './program/programFacts'
 import type { FactsAsk } from './program/programWorkerAsk'
@@ -86,6 +87,10 @@ export interface ProblemsInput {
   /** the program's dialect (EditorState.stDialect, core/dialect.ts); absent = IEC. A program in one this build does
    *  not have is one error row, and nothing reads it as IEC: the program-side checks are a blind spot, and say so */
   readonly stDialect?: string
+  /** the compiled program that runs in place of the text, when the document holds one it can run */
+  readonly module?: PlcModule
+  /** why the compiled program the document holds does not run */
+  readonly moduleProblem?: string
   /** live runtime diagnostics (core/parts/partDiagnostics.allPartDiagnostics()) */
   readonly runtime: readonly RuntimePartDiagnostic[]
   /** packageId -> build error, for authored parts whose latest edit did not compile */
@@ -151,7 +156,7 @@ const simulatedOf = (input: Pick<ProblemsInput, 'namedPlcs'>): string[] => (inpu
  * What {@link collectProblems} asks of the program for `input` (program/programFacts.ts). The panel sends it to a
  * worker and hands the answer back in; anything that cannot wait lets collectProblems work the facts out itself.
  */
-export function factsArgsOf(input: Pick<ProblemsInput, 'parts' | 'stProgram' | 'stDialect' | 'controller' | 'namedPlcs' | 'mainPlcName'>): FactsArgs {
+export function factsArgsOf(input: Pick<ProblemsInput, 'parts' | 'stProgram' | 'stDialect' | 'controller' | 'namedPlcs' | 'mainPlcName' | 'module'>): FactsArgs {
   const foreign = input.stDialect !== undefined && !isKnownDialect(input.stDialect)
   const simulated = simulatedOf(input)
   return {
@@ -160,6 +165,7 @@ export function factsArgsOf(input: Pick<ProblemsInput, 'parts' | 'stProgram' | '
     ...(input.mainPlcName !== undefined ? { defaultName: input.mainPlcName } : {}),
     simulated,
     tags: wiredTagNames(input.parts, simulated),
+    ...(input.module ? { module: input.module } : {}),
   }
 }
 
@@ -167,7 +173,7 @@ export function factsArgsOf(input: Pick<ProblemsInput, 'parts' | 'stProgram' | '
  * {@link factsArgsOf} for a worker (program/programWorkerClient.ts `factsFor`): the same question, with the scene's
  * own controller table and scan time in place of the composed table, which the worker works out and hands back.
  */
-export function factsAskOf(doc: Pick<ProblemsInput, 'parts' | 'stProgram' | 'stDialect' | 'namedPlcs' | 'mainPlcName'> & { controller: Controller | null; scanMs: number }): FactsAsk {
+export function factsAskOf(doc: Pick<ProblemsInput, 'parts' | 'stProgram' | 'stDialect' | 'namedPlcs' | 'mainPlcName' | 'module'> & { controller: Controller | null; scanMs: number }): FactsAsk {
   const known = isKnownDialect(doc.stDialect)
   const simulated = simulatedOf(doc)
   return {
@@ -178,6 +184,7 @@ export function factsAskOf(doc: Pick<ProblemsInput, 'parts' | 'stProgram' | 'stD
     ...(doc.mainPlcName !== undefined ? { defaultName: doc.mainPlcName } : {}),
     simulated,
     tags: wiredTagNames(doc.parts, simulated),
+    ...(doc.module ? { module: doc.module } : {}),
   }
 }
 
@@ -214,7 +221,9 @@ export function collectProblems(input: ProblemsInput, known?: ProgramFacts): Pro
     problems.push({ key: `dialect:${dialect}`, severity: 'error', group: 'Program', subject: 'Program', message: dialectRefusal(dialect), parts: [] })
     notes.push('The PLC program is in a dialect this version cannot read, so the checks that need its declarations did not run.')
   }
-  const src = foreign ? '' : input.stProgram
+  // the text beside a compiled program is not what runs, so nothing is said about it
+  const src = foreign || input.module ? '' : input.stProgram
+  if (input.moduleProblem !== undefined) problems.push({ key: 'module', severity: 'error', group: 'Program', subject: 'Compiled program', message: input.moduleProblem, parts: [] })
   const nameOf = (packageId: string): string => input.packageNames?.[packageId] ?? packageId
   const labelOf = (partId: string): string => input.parts.find((p) => p.id === partId)?.name ?? partId
 

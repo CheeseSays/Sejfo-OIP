@@ -11,6 +11,8 @@ import { commsTags, ControllerError, controllerRuns, LocalPlcLink, runnableSourc
 import type { TagValue } from '../../plc'
 // deep import: the wiring check is a checker, not part of the runtime PLC surface the barrel exposes
 import { checkWiring, wiredBindings } from '../../plc/wiring'
+import { moduleDeclarations, type PlcModule } from '../../plc/moduleProgram'
+import { plcModuleOf } from '../program/plcModule'
 import { withWatchValue } from '../../core/watchKeys'
 import { attachedProgram, programRefusal } from '../program/programReload'
 import type { AttachedProgram } from '../program/programReload'
@@ -59,6 +61,8 @@ export class ProgramState {
   // The program text the worker is actually scanning, or null. Not always `attached.source`: an attach that fails
   // ships nothing, so the program from before it keeps running (see attachProgram).
   runningSource: string | null = null
+  // The compiled program it runs in place of text, or null. Not `attached.module`, for the same reason.
+  runningModule: PlcModule | null = null
   // the last attach failed to compile (or its controller table did), whatever still runs: see programAttachFailure
   attachFailed = false
   /** the attached program's last runtime fault, with the source it ran, until a program attaches again: the
@@ -109,12 +113,13 @@ export interface OtherRun {
 }
 
 /** One controller's program bound to the parts as it sees them: its own tags, without its name (partsForController). */
-function bindRun(parts: SceneJSON['parts'], controller: string | null, source: string) {
-  const declared = new LocalPlcLink(source)
+function bindRun(parts: SceneJSON['parts'], controller: string | null, source: string, module?: PlcModule) {
+  // (a module is read here and not run: one that never returns would stop the page)
+  const declared = new LocalPlcLink(module ? moduleDeclarations(module.manifest) : source)
   const seen = controller === null ? parts : partsForController(parts, controller)
   const wired = wiredBindings(seen, declared)
   const link = declared.withBindings(wired)
-  return { controller, source, declared, wired, link, seen }
+  return { controller, source, module, declared, wired, link, seen }
 }
 
 /** A name of `controller`'s, as the parts and the Problems dock spell it. */
@@ -150,7 +155,7 @@ export function runProgram(
   p: ProgramState,
   ec: ProgramDeps,
   source: string | null,
-  opts?: { periodSec?: number },
+  opts?: { periodSec?: number; module?: PlcModule },
   others: readonly OtherRun[] = [],
 ): { unbound: string[]; unwired: string[]; warnings: string[] } {
   // The program's own tags a part is wired to by name connect too, not only its VAR_INPUT / VAR_OUTPUT,
@@ -158,7 +163,7 @@ export function runProgram(
   // and shipped with the source so the worker's link binds exactly what these warnings describe. Each controller
   // binds to its own tags, and what is said about them names it.
   const parts = ec.store.getState().scene.parts
-  const built = [...(source !== null ? [bindRun(parts, null, source)] : []), ...others.map((o) => bindRun(parts, o.controller, o.source))]
+  const built = [...(source !== null ? [bindRun(parts, null, source, opts?.module)] : []), ...others.map((o) => bindRun(parts, o.controller, o.source))]
   const unbound: string[] = []
   const unwired: string[] = []
   const warnings: string[] = []
@@ -201,6 +206,7 @@ export function runProgram(
     built.map((b) => ({
       controller: b.controller,
       source: b.source,
+      ...(b.module ? { module: b.module } : {}),
       ...(opts?.periodSec !== undefined ? { periodSec: opts.periodSec } : {}),
       wired: b.wired,
       instances: others.find((o) => o.controller === b.controller)?.instances ?? [],
@@ -209,6 +215,7 @@ export function runProgram(
   p.runs = built.map((b) => ({ controller: b.controller, declared: b.declared, shipped: JSON.stringify(b.wired) }))
   p.seedWatch = watch
   p.plcAttached = true
+  p.runningModule = opts?.module ?? null
   // the OPC UA server publishes the default controller's program
   const main = built.find((b) => b.controller === null)
   p.uaProgram = main?.link ?? null
@@ -278,7 +285,7 @@ export function attachProgram(p: ProgramState, ec: ProgramDeps): void {
   const simulated = setup.controllers.filter((c) => c.runsOn === 'app' && c.enabled).map((c) => c.name)
   if (!defaultHere && simulated.length === 0) return
   // recorded whether or not it compiles: the same text is not offered for a reload again until it changes
-  p.attached = attachedProgram({ stProgram, controller, stScanMs, stDialect })
+  p.attached = attachedProgram({ stProgram, controller, stScanMs, stDialect, plcModule: ec.store.getState().plcModule })
   // A program written for a dialect this build does not have is refused before anything reads it (programRefusal).
   // Nothing ships, so exactly as with a compile error, a program from an earlier attach keeps running (and says so).
   const refusal = programRefusal({ stDialect })
@@ -289,6 +296,9 @@ export function attachProgram(p: ProgramState, ec: ProgramDeps): void {
     )
     return
   }
+  // The document's compiled program runs in place of its text (program/plcModule.ts).
+  const given = plcModuleOf(ec.store.getState())
+  if (given) return attachModule(p, ec, given, defaultHere && simulated.length === 0)
   p.lastFault = null // a new run clears the last fault
   p.faultSource = stProgram
   try {
@@ -338,6 +348,29 @@ export function attachProgram(p: ProgramState, ec: ProgramDeps): void {
   }
 }
 
+/** Attach a module compiled outside the app in place of the document's program. `alone`: the simulator runs the
+ *  default controller and no other, which is the one case a module runs in (its worker takes one controller). */
+function attachModule(p: ProgramState, ec: ProgramDeps, given: NonNullable<ReturnType<typeof plcModuleOf>>, alone: boolean): void {
+  p.lastFault = null
+  p.faultSource = '' // its faults have no place in the document's text
+  const refuse = (error: string): void => {
+    p.attachFailed = true
+    setProgramStatus(p, p.plcAttached ? { attached: true, unbound: [], unwired: [], warnings: [PREVIOUS_STILL_RUNNING], error } : { ...NO_PROGRAM, error })
+  }
+  if (given.state !== 'ready') return refuse(given.message)
+  if (!alone) return refuse('A compiled program runs only when the simulator runs the default controller and no other.')
+  try {
+    const res = runProgram(p, ec, '', { module: given.module })
+    p.fault = null
+    p.attachFailed = false
+    p.runningSource = null
+    p.attachedScanMs = ec.store.getState().stScanMs
+    setProgramStatus(p, { attached: true, ...res, error: null })
+  } catch (e) {
+    refuse(e instanceof Error ? e.message : String(e))
+  }
+}
+
 /**
  * A program arrived while one is already running. Re-attach only when what we attached was
  * driving nothing and the newcomer isn't: the room's shared text arriving after a slow join, or
@@ -368,6 +401,7 @@ export function stopProgram(p: ProgramState, ec: ProgramDeps): void {
   p.plcAttached = false
   p.attached = null
   p.runningSource = null
+  p.runningModule = null
   p.attachFailed = false
   p.attachedScanMs = 0
   p.seedWatch = null

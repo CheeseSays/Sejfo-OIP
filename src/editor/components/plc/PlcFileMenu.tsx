@@ -16,6 +16,8 @@ const M = defineMessages('plcFileMenu', {
   hintExportSt:
     'Download as IEC 61131-3 Structured Text (.st). The CONFIGURATION/RESOURCE/TASK wrapper is generated, so a real toolchain can build it.',
   hintExportXml: 'Download as PLCopen XML: the IEC interchange format many PLC toolchains import.',
+  hintLoadModule: 'Run a program compiled outside the app in place of the program text. Pick its module (.wasm) and its manifest (.json) together',
+  hintRemoveModule: 'Take the compiled program out, so the program text runs again',
   menuLabel: 'Program file commands',
   menuTitle: 'Open the demo, import a program, or export this one',
   file: 'File',
@@ -28,10 +30,12 @@ const FILE_MENU: { id: string; hint: string; sepBefore?: boolean }[] = [
   { id: 'file.importPlc', hint: M.hintImport, sepBefore: true },
   { id: 'file.exportPlcSt', hint: M.hintExportSt },
   { id: 'file.exportPlcXml', hint: M.hintExportXml },
+  { id: 'plc.loadModule', hint: M.hintLoadModule, sepBefore: true },
+  { id: 'plc.removeModule', hint: M.hintRemoveModule },
 ]
 /** about the widest label's menu, for keeping it on screen */
 const FILE_MENU_W = 250
-const FILE_MENU_H = 140
+const FILE_MENU_H = 210
 
 export interface PlcFileMenuProps {
   /** the button's own style, the panel's (its header's buttons all share one) */

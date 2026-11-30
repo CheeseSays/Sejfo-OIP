@@ -24,10 +24,14 @@ import type { TestSpec } from './projectTest'
 import { validateController } from '../controller'
 import type { Controller } from '../controller'
 import { storedDialect, validateDialect } from '../dialect'
+import { MODULE_PROJECT_VERSION, validateProjectModule, type ProjectModule } from './projectModule'
 import { DEFAULT_SIM_HZ, MAX_SIM_HZ, MIN_SIM_HZ, SCENE_VERSION, toSimRate } from '../types'
 import type { PartInstance, SceneJSON, SimRate } from '../types'
 
 /** project format version - bump on breaking changes to the container shape */
+// 8: a project that holds a compiled program (core/project/projectModule.ts MODULE_PROJECT_VERSION). Only such a project
+// is written as 8, so an older build refuses it by its version rather than open it without its program. Every other
+// project is still written as 7, and in memory the version is 7 either way.
 // 7: the program is files in the folder, one per POU under `plc/`, listed in order by the manifest's `program`
 // (core/project/projectFolder.ts, plc/programFiles.ts). The document in memory is unchanged; the bump is what makes an older
 // build refuse such a folder by its version rather than load it with no program.
@@ -72,6 +76,11 @@ export interface ProjectMachine {
    * read as IEC. Kept with or without a program.
    */
   stDialect?: string
+  /**
+   * A program compiled outside the app (core/project/projectModule.ts), which runs in place of `stProgram`. The text is
+   * kept beside it. Kept with or without one.
+   */
+  module?: ProjectModule
   /**
    * The physics step rate in whole Hz, MIN_SIM_HZ..MAX_SIM_HZ; absent = DEFAULT_SIM_HZ. A property of the machine,
    * like its scan time: it decides how finely a sensor sees cargo and how soon a PLC output can follow an input.
@@ -298,6 +307,12 @@ function validateMachine(
     return undefined
   }
   const stDialect = dialect.dialect
+  // checked whole, like the table: a module dropped for being malformed would run the program text in its place
+  const compiled = validateProjectModule(s.module, `${at}.module`)
+  if (!compiled.ok) {
+    errors.push(compiled.error)
+    return undefined
+  }
   // Lenient like the scan time: a rate no world can run (a hand-edited 30) is clamped rather than rejecting the
   // document, which on the autosave path would fall back to the legacy keys
   const simHz = s.simHz !== undefined ? toSimRate(s.simHz) : legacyHz
@@ -357,6 +372,7 @@ function validateMachine(
         }
       : {}),
     ...(stDialect !== undefined ? { stDialect } : {}),
+    ...(compiled.module ? { module: compiled.module } : {}),
     ...(simHz !== DEFAULT_SIM_HZ ? { simHz } : {}),
   }
 }
@@ -436,10 +452,10 @@ export function validateProject(data: unknown): ProjectValidationResult {
   const root = data as Record<string, unknown>
   const fromV1 = root.version === 1
   const listed = root.version === 1 || root.version === 2 || root.version === 3
-  if (!listed && root.version !== 4 && root.version !== 5 && root.version !== 6 && root.version !== PROJECT_VERSION) {
+  if (!listed && root.version !== 4 && root.version !== 5 && root.version !== 6 && root.version !== PROJECT_VERSION && root.version !== MODULE_PROJECT_VERSION) {
     errors.push(
-      typeof root.version === 'number' && root.version > PROJECT_VERSION
-        ? `saved by a newer version of the app (project format ${root.version}; this build reads up to ${PROJECT_VERSION})`
+      typeof root.version === 'number' && root.version > MODULE_PROJECT_VERSION
+        ? `saved by a newer version of the app (project format ${root.version}; this build reads up to ${MODULE_PROJECT_VERSION})`
         : `version must be ${PROJECT_VERSION}`,
     )
   }
@@ -605,7 +621,7 @@ export function serializeProject(
   return (
     JSON.stringify(
       {
-        version: PROJECT_VERSION,
+        version: project.module ? MODULE_PROJECT_VERSION : PROJECT_VERSION,
         name: project.name,
         ...(library.length > 0 ? { packages: library } : {}),
         scene: { version: SCENE_VERSION, parts, ...(own.length > 0 ? { packages: own } : {}), ...sceneSettings(project.scene) },
@@ -618,6 +634,7 @@ export function serializeProject(
           : {}),
         // never for IEC; with or without a program (core/dialect.ts)
         ...(storedDialect(project.stDialect) !== undefined ? { stDialect: project.stDialect } : {}),
+        ...(project.module ? { module: project.module } : {}),
         // only when not the default
         ...(toSimRate(project.simHz) !== DEFAULT_SIM_HZ ? { simHz: toSimRate(project.simHz) } : {}),
         // last, because a test refers to the scene above it - the document reads top-down
@@ -677,6 +694,7 @@ export function projectToScene(project: ProjectJSON): {
   stScanMs?: number
   controller?: Controller
   stDialect?: string
+  module?: ProjectModule
   simHz: SimRate
 } {
   // a standalone scene leaves the project, so it carries copies again: its own, the library's, and the built-ins it uses
@@ -692,6 +710,7 @@ export function projectToScene(project: ProjectJSON): {
     ...(project.stScanMs !== undefined ? { stScanMs: project.stScanMs } : {}),
     ...(project.controller !== undefined ? { controller: project.controller } : {}),
     ...(project.stDialect !== undefined ? { stDialect: project.stDialect } : {}),
+    ...(project.module ? { module: project.module } : {}),
     simHz: toSimRate(project.simHz),
   }
 }

@@ -120,6 +120,10 @@ function projectNow(store: EditorStore, shared: SharedProject): ProjectJSON {
   // writing the room back must never take away what the room does not carry.
   const saved = shared.docId === null || currentDocumentId() === shared.docId ? loadStoredProject()?.project : undefined
   if (saved) for (const [k, v] of Object.entries(saved)) if (!(k in p)) (p as unknown as Record<string, unknown>)[k] = v
+  // A room does carry the compiled program, so one that is gone from it was taken out. One this browser may not run, or
+  // whose bytes are not here yet, is not gone: the project keeps its own.
+  const s = store.getState()
+  if (s.plcModule === null && s.plcModuleHeld === null) delete p.module
   return p
 }
 
@@ -164,7 +168,7 @@ export function startWriteBack(store: EditorStore, shared: SharedProject): () =>
   if (store.projectTests().length === 0) for (const spec of saved?.tests ?? []) store.saveProjectTest(spec)
   const doc = () => {
     const s = store.getState()
-    return [documentSceneOf(s), s.stProgram, s.userPackages, store.projectTests()] as const
+    return [documentSceneOf(s), s.stProgram, s.plcModule, s.userPackages, store.projectTests()] as const
   }
   let last = doc()
   store.subscribe(() => {

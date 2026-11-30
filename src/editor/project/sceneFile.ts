@@ -102,6 +102,8 @@ export function sceneFileText(state: EditorState): string {
  */
 export function noticeHeldCodeInExport(store: EditorStore): void {
   const held = getRoomCodeGate()?.getHeld() ?? []
+  const compiled = store.getState().plcModuleHeld
+  if (compiled) store.showSaveNotice('Saved without the compiled program', `“${compiled.name}” isn't allowed to run here, so it was saved without it.`)
   if (held.length === 0) return
   store.showSaveNotice(
     'Saved without some part code',

@@ -1,6 +1,7 @@
 // The undo history's shapes: one undo step (HistoryEntry), a commit's coalescing options, and the History dock's
 // edit feed (EditEvent / EditHistory), and the history the store owns (UndoHistory). The public types stay re-exported
 // from store.ts.
+import type { ProjectModule } from '../../core/project/projectModule'
 import type { Controller } from '../../core/controller'
 import type { PartPackage } from '../../core/parts/partPackage'
 import { renamePartInScene } from '../../core/parts/partRename'
@@ -32,6 +33,7 @@ export interface ProgramDoc {
   scanMs: number
   controller: Controller | null
   dialect?: string
+  module: ProjectModule | null
 }
 
 /**

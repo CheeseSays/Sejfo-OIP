@@ -21,6 +21,7 @@
  * Measured on the demo, that was ~7 ms of main-thread work per keystroke and frames near 100 ms
  * (e2e/perf-input-latency.mjs).
  */
+import { plcModuleOf } from '../program/plcModule'
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { HeldPackage } from '../../collab/codeTrust'
 import { onRoomAssetsArriving, roomAssetsArriving } from '../../collab/roomAssets'
@@ -111,6 +112,9 @@ export function ProblemsPanel({ store, state, controller }: ProblemsPanelProps) 
   // this render reads the new array
   const tests = store.projectTests()
 
+  const compiled = plcModuleOf(state)
+  const module = compiled?.state === 'ready' ? compiled.module : undefined
+  const moduleProblem = compiled && compiled.state !== 'ready' ? compiled.message : undefined
   // Everything the checks read but the program's own table, which the worker hands back with the facts.
   const input = useMemo(
     () =>
@@ -119,6 +123,8 @@ export function ProblemsPanel({ store, state, controller }: ProblemsPanelProps) 
         stProgram: program,
         // a program written for a dialect this build does not have is one row, and none of the IEC checks
         stDialect: state.stDialect,
+        ...(module ? { module } : {}),
+        ...(moduleProblem !== undefined ? { moduleProblem } : {}),
         runtime: allPartDiagnostics(),
         buildErrors: state.packageBuildErrors,
         packageNames: Object.fromEntries([...state.userPackages, ...state.bundledPackages].map((p) => [p.id, p.name])),
@@ -132,7 +138,7 @@ export function ProblemsPanel({ store, state, controller }: ProblemsPanelProps) 
         plcFault,
         tests,
       }) satisfies Omit<ProblemsInput, 'controller'>,
-    [state.scene, program, state.stDialect, state.packageBuildErrors, state.userPackages, state.bundledPackages, state.simHz, diagnosticsRev, held, packagesArriving, externalPlc, namedPlcs, state.externalPlc.mainName, plcFault, tests],
+    [state.scene, program, state.stDialect, module, moduleProblem, state.packageBuildErrors, state.userPackages, state.bundledPackages, state.simHz, diagnosticsRev, held, packagesArriving, externalPlc, namedPlcs, state.externalPlc.mainName, plcFault, tests],
   )
   // What the program says is worked out in a worker (program/programWorkerClient.ts): checking and compiling it reads
   // all of it, and this runs at every pause in typing and every scene edit. The last report stays up until the next

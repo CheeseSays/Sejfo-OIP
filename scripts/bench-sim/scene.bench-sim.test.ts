@@ -83,6 +83,7 @@ async function loadProject(target: string): Promise<ProjectJSON> {
       ? await oipBytesToProject(readFileSync(target))
       : folderFilesToProject([{ path: 'project.json', contents: readFileSync(target, 'utf8') }])
   if (!result.ok) throw new Error(`the project does not load: ${result.errors.join('; ')}`)
+  if (result.project.module) throw new Error('this project runs a compiled program, which bench-sim does not run')
   return result.project
 }
 

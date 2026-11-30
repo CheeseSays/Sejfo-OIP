@@ -47,6 +47,8 @@
     "import-model": "node scripts/import-model.mjs",
     "rename-tag": "node scripts/rename-tag.mjs",
     "assign-io": "node scripts/assign-io.mjs",
+    "add-module": "node scripts/add-module.mjs",
+    "check-module": "node scripts/check-module.mjs",
     "snap-part": "node scripts/snap-part.mjs",
     "shot-part": "node scripts/shot-part.mjs",
     "capabilities": "node scripts/capabilities.mjs",

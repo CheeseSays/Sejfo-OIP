@@ -6,6 +6,7 @@
 // it in its own place, from the PLC connections… button beside the controller's name, so the window is always about that
 // one controller.
 
+import { readyModule } from '../../program/plcModule'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import { createPortal } from 'react-dom'
@@ -129,7 +130,8 @@ export function PlcConnectionsWindow({
   const [reads, setReads] = useState(0)
   const program = state.stProgram
   const { stDialect: dialect, controller: table, stScanMs: scanMs } = state
-  const check = useMemo(() => ({ source: program, dialect, controller: table, scanMs }), [program, dialect, table, scanMs])
+  const compiled = readyModule(state)
+  const check = useMemo(() => ({ source: program, dialect, controller: table, scanMs, ...(compiled ? { module: compiled } : {}) }), [program, dialect, table, scanMs, compiled])
   const [programGroups, setProgramGroups] = useState<PlcVariableGroup[] | null>(null)
   // the groups opened by hand; null until the first click, while only the first group is open
   const [opened, setOpened] = useState<ReadonlySet<string> | null>(null)

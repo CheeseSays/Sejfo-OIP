@@ -17,7 +17,7 @@ import type { RecordPatch } from './frameWire'
 import type { Schedulable, TaskInfo, WiredBindings } from '../plc'
 import type { TagValue } from '../plc'
 import type { WatchLayout } from '../core/watchTable'
-import type { WatchPlan } from '../plc/types'
+import type { CompiledProgram, WatchPlan } from '../plc/types'
 
 /** The slice of SimWorld the host needs - narrow so tests can drive it with a stub. */
 export interface PlcWorldPort {
@@ -144,7 +144,7 @@ export class PlcHost {
 
   /** Compile + attach a program. Throws StError on a compile error (the main thread validated
    *  the same source before shipping it, so a throw here is only a defensive backstop). */
-  constructor(source: string, periodSec?: number, wired?: WiredBindings) {
+  constructor(source: string | CompiledProgram, periodSec?: number, wired?: WiredBindings) {
     // the scene's bindings by wiring, computed where the scene is (editor/controller.ts runProgram)
     this.#attach(new LocalPlcLink(source, wired), periodSec)
   }

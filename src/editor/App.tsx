@@ -64,6 +64,7 @@ import { UnopenedProjectBanner } from './components/UnopenedProjectBanner'
 import { OtherTabBanner } from './components/OtherTabBanner'
 import { NewerBuildBanner } from './components/NewerBuildBanner'
 import { RoomCodePrompt } from './components/RoomCodePrompt'
+import { RoomModulePrompt } from './components/RoomModulePrompt'
 import { NameDialogHost } from './components/NameDialog'
 import { PartChangeDialogHost } from './components/PartChangeDialog'
 import { ExportProjectDialog } from './components/ExportProjectDialog'
@@ -1581,7 +1582,7 @@ export function App({ store, sim }: AppProps) {
       {/* the project's own pass/fail criteria, run in-tab (Simulation → Run Project Tests) */}
       {testProject && (
         <Suspense fallback={null}>
-          <TestResultsOverlay project={testProject} onClose={() => setTestProject(null)} />
+          <TestResultsOverlay project={testProject} held={state.plcModuleHeld} onClose={() => setTestProject(null)} />
         </Suspense>
       )}
       {/* every command, searchable - and the only path to the ones with no button (Ctrl+Shift+P) */}
@@ -1625,6 +1626,7 @@ export function App({ store, sim }: AppProps) {
       {exportChoices && <ExportProjectDialog store={store} project={exportChoices} onClose={() => setExportChoices(null)} />}
       {/* in a room: asks before other people's part code runs here (the gate already holds it back) */}
       <RoomCodePrompt parts={state.scene.parts} />
+      <RoomModulePrompt held={state.plcModuleHeld} />
       {/* sticky "autosave is failing" warning (usually localStorage quota, e.g. a large imported model) - or,
           while a stored project could not be opened, the banner that explains THAT refusal and its way out */}
       {state.unopenedProject ? (

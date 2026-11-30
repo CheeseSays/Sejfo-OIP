@@ -1,5 +1,7 @@
 // First: part code (geometry, idle Use) runs in this realm, so it locks down before anything else runs
 // (core/lockdownBoot.ts, docs/part-sandbox.md)
+import { moduleKey, type ProjectModule } from '../core/project/projectModule'
+import { setRoomModuleGate } from '../collab/session'
 import '../core/lockdownBoot'
 import { lazy, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -89,7 +91,7 @@ followAppearance(document)
  * it), or a default building. Read as one unit, because that is what a room seed has to carry: a seed
  * that took its program from anywhere else could produce a room with a layout and no logic.
  */
-function soloDocOrDefault(): { scene: SceneJSON; stProgram: string; stScanMs: number; controller: Controller | null; stDialect?: string; simHz: SimRate; library: Set<string> } {
+function soloDocOrDefault(): { scene: SceneJSON; stProgram: string; stScanMs: number; controller: Controller | null; stDialect?: string; module?: ProjectModule; simHz: SimRate; library: Set<string> } {
   const loaded = loadStoredProject()
   return {
     scene: loaded?.scene ?? blankScene(),
@@ -97,6 +99,7 @@ function soloDocOrDefault(): { scene: SceneJSON; stProgram: string; stScanMs: nu
     stScanMs: loaded?.stScanMs ?? DEFAULT_SCAN_MS,
     controller: loaded?.controller ?? null,
     ...(loaded?.stDialect !== undefined ? { stDialect: loaded.stDialect } : {}),
+    ...(loaded?.module ? { module: loaded.module } : {}),
     simHz: loaded?.simHz ?? DEFAULT_SIM_HZ,
     // the parts this user authored or forked: they seed a room as edits, not snapshots (schema.editedPackageIds)
     library: new Set((loaded?.library ?? []).map((p) => p.id)),
@@ -431,6 +434,7 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
   const mark = consumeSeedMark(room)
   const mintedHere = seedHere ?? mark
   let seededCode: string[] = []
+  let seededModule: ProjectModule | undefined
   if (!resolved.view && (mintedHere === 'demo' || demoRoom.isDemoRoom(ydoc))) {
     // Shared from the untouched demo: the room holds the demo until someone edits it, so an editor on a build with a
     // newer demo brings it up to date (collab/demoRoom.ts). Its packages are this app's own, so no code to note.
@@ -452,8 +456,10 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
     }
     if (known || serverSynced()) {
       const solo = soloDocOrDefault()
-      if (seedIfEmpty(ydoc, solo.scene, solo.stProgram, solo.stScanMs, solo.simHz, solo.controller, solo.stDialect, solo.library))
+      if (seedIfEmpty(ydoc, solo.scene, solo.stProgram, solo.stScanMs, solo.simHz, solo.controller, solo.stDialect, solo.library, solo.module)) {
         seededCode = (solo.scene.packages ?? []).map((p) => p.behavior)
+        seededModule = solo.module
+      }
     }
   }
   // Whose part code may run here (collab/codeTrust.ts): this app's own parts, in this build or any earlier one (a
@@ -506,6 +512,9 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
     unsubRemember()
   })
   setRoomCodeGate(gate, { sandboxed, docName: resolved.docName, safe })
+  const modules = new trust.ModuleGate(resolved.docName, safe !== null)
+  if (seededModule) modules.noteOwn(moduleKey(seededModule))
+  setRoomModuleGate(modules)
   // register the room's custom-part packages before materializing the scene, so custom parts resolve on the
   // first paint; the bridge keeps them in sync thereafter. Both go through the gate: the scene embeds the
   // packages too, and the sim runs an embedded copy when the registry lacks the id.
@@ -523,7 +532,7 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
   // the bridge also renders peers' live drags (over awareness, off the doc) via this presence source;
   // getLocalActorName stamps this client's display name onto its shared edit-feed entries
   // and this build's stamp: an editor claims the room for it, and yields (view-only) to a newer build's claim
-  new CollabBridge(store, ydoc, { subscribe: subscribePeers, remoteDragPoses, isLocalDragging }, resolved.view, getLocalActorName, gate, __BUILD_TIME__ > 0 ? __BUILD_TIME__ : undefined)
+  new CollabBridge(store, ydoc, { subscribe: subscribePeers, remoteDragPoses, isLocalDragging }, resolved.view, getLocalActorName, gate, __BUILD_TIME__ > 0 ? __BUILD_TIME__ : undefined, modules)
   // expose the shared ST program (Y.Text) + its CodeMirror binding to the editor panel
   const ytext = ydoc.getText(schema.ST_PROGRAM_TEXT)
   setCollabContext({ ytext, stExtension: createStCollabExtension(ytext, provider.awareness) })

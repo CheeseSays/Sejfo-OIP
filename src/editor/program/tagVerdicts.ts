@@ -10,6 +10,7 @@ import type { PartInstance } from '../../core/types'
 import { commsTags, controllerFor, controllerSource, unhandledProgramTags, type CompiledProgram } from '../../plc'
 import { boundNames } from '../../plc/link/plcLink'
 import { surfaceOf, wideTypeOf, type ProgramSurface } from '../../plc/programSurface'
+import { moduleDeclarations, type PlcModule } from '../../plc/moduleProgram'
 import { surfaceFor } from './programWorkerClient'
 import { compiledOnce } from './compiledProgram'
 import { wiredBindings } from '../../plc/wiring'
@@ -20,6 +21,8 @@ export interface ProgramCheck {
   dialect: string | undefined
   controller: Controller | null
   scanMs: number
+  /** the compiled program that runs in place of the text */
+  module?: PlcModule
 }
 
 /**
@@ -43,6 +46,7 @@ function sourceOf(check: ProgramCheck): string | null {
 }
 
 function compiledFor(check: ProgramCheck): CompiledProgram | null {
+  if (check.module) return moduleDeclarations(check.module.manifest)
   const source = sourceOf(check)
   return source === null ? null : compiled(source)
 }
@@ -50,8 +54,8 @@ function compiledFor(check: ProgramCheck): CompiledProgram | null {
 /** What the program offers the scene, compiled off the main thread (programWorkerClient.ts); null when it does not
  *  compile. The program goes over as the store holds it: composing the text it compiles reads all of it. */
 function surfaceOfCheck(check: ProgramCheck): Promise<ProgramSurface | null> {
-  if (!isKnownDialect(check.dialect) || check.source.trim() === '') return Promise.resolve(null)
-  return surfaceFor({ source: check.source, controller: check.controller, scanMs: check.scanMs })
+  if (!check.module && (!isKnownDialect(check.dialect) || check.source.trim() === '')) return Promise.resolve(null)
+  return surfaceFor({ source: check.source, controller: check.controller, scanMs: check.scanMs, ...(check.module ? { module: check.module } : {}) })
 }
 
 /**

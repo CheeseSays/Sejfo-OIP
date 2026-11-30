@@ -10,6 +10,7 @@ import type { Controller } from '../../core/controller'
 import { controllerDiagnostics, controllerRuns, controllerSource, runnableSource, type ControllerDiagnostics } from '../../plc/controller'
 import { compile } from '../../plc/interpreter'
 import { LocalPlcLink, valueKinds, type ValueKind } from '../../plc/link/plcLink'
+import { moduleDeclarations, type PlcModule } from '../../plc/moduleProgram'
 import { surfaceOf, type ProgramSurface } from '../../plc/programSurface'
 import { parseStructure } from '../../plc/structure'
 import { StError, type CompiledProgram, type TaskInfo } from '../../plc/types'
@@ -26,6 +27,8 @@ export interface FactsArgs {
   simulated: readonly string[]
   /** the tags the scene's parts are wired to, by controller ('' the default one): the names whose kind is asked */
   tags: Readonly<Record<string, readonly string[]>>
+  /** the compiled program that runs in place of the text, answered from its manifest: the text is then not read */
+  module?: PlcModule
 }
 
 export type { ValueKind }
@@ -112,6 +115,11 @@ function intervalsOf(source: string): Record<string, number> {
 /** The facts for `args`. `build` compiles a text (kept, on the page, in the copy its other readers use). */
 export function programFactsOf(args: FactsArgs, build: Build = compileNow): ProgramFacts {
   const { source, controller } = args
+  if (args.module) {
+    const { manifest } = args.module
+    const main = runFacts(() => ({ program: moduleDeclarations(manifest), error: null }), args.tags[''] ?? [])
+    return { check: NO_PROBLEMS, runControllers: [null], main: { ...main, intervals: {} }, others: [] }
+  }
   const check = source.trim() !== '' || controller ? checkedFor(source, controller, args.defaultName) : NO_PROBLEMS
   // Each controller the simulator runs compiles its own share of the program, as Play runs it (plc/controller.ts
   // controllerRuns): the default one's is the program, and each other one's is checked against its own tags.

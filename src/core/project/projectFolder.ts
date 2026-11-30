@@ -5,6 +5,8 @@
 //   scene.json                    the project's SceneJSON (its parts)
 //   plc/<Name>.st | .ld           its PLC program as plain text, one file per POU, in the order the manifest's
 //                                 `program` lists them (plc/programFiles.ts names them; `.ld` holds ladder)
+//   plc/assets/<sha256>.wasm      a program compiled outside the app, and its manifest in plc/module.json
+//                                 (core/project/projectModule.ts), in a project that runs one
 //   parts/<id>/manifest.json      each authored library part, in the same two-file layout the desktop
 //   parts/<id>/behavior.js        parts workspace reads (manifest sans baked fields + the raw script)
 //   parts/<id>/assets/<sha256>.*  the part's embedded assets as files named by their hash (core/parts/partAssets.ts, project
@@ -34,6 +36,7 @@
 // and the next save removes the files.
 
 import { serializeProject, validateProject } from './project'
+import { moduleFolderFiles, moduleFromFolder, type ProjectModule } from './projectModule'
 import type { ProjectJSON, ProjectValidationResult } from './project'
 import { manifestOfPackage } from '../parts/partPackage'
 import { agentGuideMarkdown } from '../agentGuide'
@@ -197,6 +200,7 @@ export function projectToFolderFiles(project: ProjectJSON, opts?: FolderOptions)
     stScanMs?: number
     controller?: Controller
     stDialect?: string
+    module?: ProjectModule
     simHz?: number
     tests?: { name?: string }[]
   }
@@ -208,6 +212,9 @@ export function projectToFolderFiles(project: ProjectJSON, opts?: FolderOptions)
   const programFiles = hasProgram ? programFolderFiles(doc.stProgram!, doc.stDialect, opts?.splitProgram) : []
   files.push(...programFiles)
   const programPaths = programFiles.map((f) => f.path)
+  // a program compiled outside the app: its bytes as a hash-named file, and its manifest
+  const compiled = doc.module ? moduleFolderFiles(project.module!) : null
+  if (compiled) files.push(...compiled.files)
 
   // Each authored part = a workspace-format folder: manifest.json (baked fields dropped, since the
   // behavior re-derives them) + behavior.js verbatim + its embedded assets as hash-named files. Refs are the folder
@@ -248,6 +255,7 @@ export function projectToFolderFiles(project: ProjectJSON, opts?: FolderOptions)
         }
       : {}),
     ...(doc.stDialect !== undefined ? { stDialect: doc.stDialect } : {}),
+    ...(compiled ? { module: compiled.entry } : {}),
     ...(typeof doc.simHz === 'number' ? { simHz: doc.simHz } : {}),
     ...(testPaths.length > 0 ? { tests: testPaths } : {}),
   }
@@ -335,6 +343,9 @@ export function unreferencedProjectFiles(files: readonly ProjectFolderFile[]): s
   ref(m.scene)
   ref(m.stProgram)
   for (const p of Array.isArray(m.program) ? m.program : []) ref(p)
+  const compiled = m.module as { file?: unknown; manifest?: unknown } | null | undefined
+  ref(compiled?.file)
+  ref(compiled?.manifest)
   // a folder from before format 4 lists its scenes
   for (const raw of Array.isArray(m.scenes) ? m.scenes : []) {
     if (typeof raw !== 'object' || raw === null) continue
@@ -462,8 +473,11 @@ export function folderFilesToProject(
     const scene = readJson(s.scene, `${at}scene`)
     const stProgram = Array.isArray(s.program) ? readProgram(s.program, `${at}program`) : s.stProgram !== undefined ? readText(s.stProgram, `${at}stProgram`) : undefined
     const stScanMs = typeof s.stScanMs === 'number' && Number.isFinite(s.stScanMs) ? s.stScanMs : undefined
+    const compiled = s.module !== undefined ? moduleFromFolder(s.module, (path) => byPath.get(path)) : undefined
+    if (compiled && 'error' in compiled) errors.push(compiled.error)
     return {
       scene,
+      ...(compiled && 'module' in compiled ? { module: compiled.module } : {}),
       ...(stProgram !== undefined ? { stProgram } : {}),
       ...(stScanMs !== undefined ? { stScanMs } : {}),
       // inline data, handed on as written: validateProject checks it and names what is wrong

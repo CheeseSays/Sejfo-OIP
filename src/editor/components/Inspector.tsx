@@ -1,5 +1,6 @@
 // --- Inspector shell: selection routing + the top-level panel (pieces live in ./inspector/) ---
 
+import { readyModule } from '../program/plcModule'
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { versionedAssetUrl } from '../../core/assetVersions'
 import { sameAsBuiltIn } from '../../core/builtInVersion'
@@ -249,7 +250,8 @@ function useTagSources(controller: EditorController | null, state: EditorState):
   const canReadPlc = linked && !state.running && (protocol === 'ads' || (protocol === 'eip' ? settings.eipGateway : settings.opcUaEndpoint).trim() !== '')
   const program = state.stProgram
   const { stDialect: dialect, controller: table, stScanMs: scanMs } = state
-  const check = useMemo(() => ({ source: program, dialect, controller: table, scanMs }), [program, dialect, table, scanMs])
+  const compiled = readyModule(state)
+  const check = useMemo(() => ({ source: program, dialect, controller: table, scanMs, ...(compiled ? { module: compiled } : {}) }), [program, dialect, table, scanMs, compiled])
   // the named controllers a tag field offers: the ones the project lists, then any other the scene's tags name
   const setUp = settings.controllers
   const parts = state.scene.parts

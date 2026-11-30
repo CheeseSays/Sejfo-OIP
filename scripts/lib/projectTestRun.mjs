@@ -41,6 +41,7 @@ export async function openProjectTests({ target, only, traceTags, cargoTimes, co
     const { folderFilesToProject } = await vite.ssrLoadModule('/src/core/project/projectFolder.ts')
     const { validateTestSpec, TraceRecorder, formatTrace } = await vite.ssrLoadModule('/src/core/project/projectTest.ts')
     const { CargoSnapshots } = await vite.ssrLoadModule('/src/core/project/projectProbe.ts')
+    const { moduleOf } = await vite.ssrLoadModule('/src/plc/moduleProgram.ts')
     const { runProjectTest } = await vite.ssrLoadModule('/src/editor/project/projectTestRunner.ts')
     const { formatFlowFact, summarizeFlowFacts } = await vite.ssrLoadModule('/src/core/flow/flowFacts.ts')
     const { validatePart, formatPartDiagnostics } = await vite.ssrLoadModule('/src/sim/validatePart.ts')
@@ -88,7 +89,9 @@ export async function openProjectTests({ target, only, traceTags, cargoTimes, co
       const timing = { setupMs: 0, simMs: 0, checkMs: 0 }
       let result
       try {
-        result = runProjectTest(Jolt, project, spec, { timing, ...(trace ? { trace } : {}), ...(onFrame ? { onFrame } : {}) })
+        // (a compiled program that never returns is ended with the command)
+        const module = project.module ? { module: moduleOf(project.module) } : {}
+        result = runProjectTest(Jolt, project, spec, { timing, ...module, ...(trace ? { trace } : {}), ...(onFrame ? { onFrame } : {}) })
       } catch (e) {
         // the test could not run (a fault the scene cannot apply, a jam that caught nothing): not a verdict on the program
         return { report: { name, ok: false, error: e instanceof Error ? e.message : String(e) }, cargoMissed: [] }
@@ -100,7 +103,7 @@ export async function openProjectTests({ target, only, traceTags, cargoTimes, co
       if (context > 0 && failedChecks.length > 0) {
         lead = new TraceRecorder('all', failedChecks.map((c) => ({ from: Math.max(0, c.failedAt - context), to: c.failedAt })))
         try {
-          runProjectTest(Jolt, project, spec, { trace: lead })
+          runProjectTest(Jolt, project, spec, { trace: lead, ...(project.module ? { module: moduleOf(project.module) } : {}) })
         } catch {
           lead = null // it ran once; a second run failing to is no reason to lose the verdict
         }

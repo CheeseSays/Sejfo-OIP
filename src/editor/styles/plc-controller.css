@@ -1,3 +1,57 @@
+/* ===== The compiled program a project runs (components/plc/CompiledProgram.tsx), in place of the code ===== */
+.compiled-program {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px;
+  font: 12px/1.45 ui-sans-serif, system-ui, sans-serif;
+}
+
+/* over the text, when it is shown */
+.compiled-program.compact {
+  flex: none;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.compiled-program-title {
+  font-weight: 600;
+}
+
+.compiled-program-problem {
+  margin-top: 6px;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+.compiled-program-facts {
+  margin: 10px 0 0;
+}
+
+.compiled-program-facts > div {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px;
+  padding: 2px 0;
+}
+
+.compiled-program-facts dt {
+  opacity: 0.65;
+}
+
+.compiled-program-facts dd {
+  margin: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.compiled-program-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
 /* ===== Controller Properties (components/plc/ControllerDialog.tsx, ExternalPlcSection.tsx) ===== */
 /* Where the program runs, in the shared modal chrome (.author-dialog). The ctl-ext rules below are the section inside
    it. */

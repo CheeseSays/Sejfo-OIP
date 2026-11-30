@@ -333,12 +333,8 @@ const GATES = [
     why: 'the RELOAD path: on a persistent profile the second load has a WARM Dawn pipeline cache, so the cover lifts ~2.5s sooner and lands inside the load tail - zero uncaptured GPU errors and no black viewport there. Every other gate in this fleet runs a fresh profile and is therefore always COLD, which is how a freed shared geometry blanked ~73% of the canvas on every real reload with the whole fleet green (SKIPs without WebGPU)',
   },
   {
-    script: 'verify-agv-lane-pick.mjs',
-    why: 'a truck picks a staged load by putting its BLADES IN THE PALLET: no blade is ever under a staging lane\'s deck while inside its footprint, and the blade runs right THROUGH the fork pockets rather than reaching for the load from short of it. Both halves matter - a truck must never raise its forks from the floor to deck height with a metre of blade inside the roller bed, and a truck that lines up short still clears the conveyor and still gets the load, because the grab volume reaches',
-  },
-  {
     script: 'verify-agv-rack-putaway.mjs',
-    why: 'the demo trucks PUT loads away on the rack rather than drop them: each load comes to rest on the bottom shelf slab, centred in a free bay, stack intact, with the racked stock and the first delivery untouched by the second, which goes in beside it (~5 min - it watches the rack truck through two real deliveries)',
+    why: 'the demo trucks PUT loads away on the rack rather than drop them: each load comes to rest on the bottom shelf slab, centred in a free bay, stack intact, with the racked stock and the first delivery untouched by the second, which goes in beside it (~4 min - it watches the rack truck through two real deliveries). Each pick is checked on the way: no blade is ever under the deck of a staging lane while inside its footprint, and the blades run right THROUGH the fork pockets, since a truck that lines up short still gets the load (the grab volume reaches)',
   },
   {
     script: 'verify-no-spawn-before-attach.mjs',

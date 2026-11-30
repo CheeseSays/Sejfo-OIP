@@ -956,7 +956,7 @@ const AGV_REVERSE_RANGE = 3.5
  * leading face at x 6.224 against a beam at 6.200. One number for the lane, since it is the same lane speed,
  * load and eye, and the only measured quantity left in the trucks' geometry.
  *
- * If it drifts, e2e/verify-agv-lane-pick.mjs is what says so: it prints how far the blade ends up through the
+ * If it drifts, e2e/verify-agv-rack-putaway.mjs is what says so: it prints how far the blade ends up through the
  * pallet, and fails outright once a truck is lining up short enough to be reaching for the load rather than
  * carrying it. Re-measure by reading that number rather than by eye.
  */

@@ -22,6 +22,8 @@ const { port: PORT, vite } = await startServer()
 const HEADED = process.argv.includes('--headed')
 const SECONDS = Number((process.argv.find((a) => a.startsWith('--seconds=')) || '').split('=')[1] || 220)
 const URL = `http://localhost:${PORT}/app/`
+/** enough turns to see a skew that differs from one cycle to the next */
+const TURNS = 2
 const BUDGET_DEG = 0.5 // a carried load tracks the deck exactly; this is wobble, not slip
 
 let failures = 0
@@ -105,14 +107,17 @@ async function main() {
       const w = window.__oip.controller.plcWatch
       if (!w || !('Infeed' in w)) { const src = localStorage.getItem('oip-web/st-program') ?? ''; if (src) window.__oip.controller.runProgram(src) }
     })
-    await page.waitForTimeout(SECONDS * 1000)
+    // SECONDS is the limit, not the length: the run ends once TURNS turning crossings are in. A load the plate never
+    // lets go of makes no crossing, so that run goes the full length and reports the pin.
+    await page.waitForFunction((n) => window.__square.log.filter((e) => Math.abs(e.deckTurned) > 1).length >= n, TURNS, { timeout: SECONDS * 1000, polling: 500 })
+      .catch((e) => { if (e.name !== 'TimeoutError') throw e })
 
     const s = await page.evaluate(() => ({ log: window.__square.log, seized: window.__square.seizedWhileParked }))
     for (const e of s.log) console.log(`   pallet ${e.id}: deck turned ${e.deckTurned}°, pallet turned ${e.turned}°  → skew ${e.skew}°`)
     // a run that saw no crossing shows nothing, so say so rather than passing vacuously
     check('pallets crossed the plate in the window', s.log.length > 0, `${s.log.length} crossings`)
     const turns = s.log.filter((e) => Math.abs(e.deckTurned) > 1)
-    check('at least one crossing involved a real TURN (not just straight through)', turns.length > 0, `${turns.length} turning crossings`)
+    check(`at least ${TURNS} crossings involved a real TURN (not just straight through)`, turns.length >= TURNS, `${turns.length} turning crossings`)
     const worst = s.log.reduce((m, e) => Math.max(m, Math.abs(e.skew)), 0)
     check(`every load leaves at the deck angle (within ${BUDGET_DEG}°)`, s.log.every((e) => Math.abs(e.skew) <= BUDGET_DEG), `worst ${worst.toFixed(2)}°`)
     check('a PARKED plate never holds the load crossing it', s.seized === 0, `${s.seized} pallets pinned on a still deck`)

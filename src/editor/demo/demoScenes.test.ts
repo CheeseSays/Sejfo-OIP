@@ -1459,7 +1459,7 @@ describe('PLC demo scene', () => {
    *
    * The intended interpenetrations are skipped, not fudged: driving the blades into a load standing on a lane,
    * and reaching a load into a bay, are the whole point of those rows and are pinned above (and by
-   * e2e/verify-agv-lane-pick.mjs) at the height that makes them legal.
+   * e2e/verify-agv-rack-putaway.mjs) at the height that makes them legal.
    */
   it('never turns or hauls a truck within reach of a rack, a fence or a lane', () => {
     type Poly = [number, number][]

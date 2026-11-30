@@ -1,0 +1,96 @@
+# The live link
+
+The live link lets another program on this computer watch the program the simulator is running: an editor that shows
+live values on its own diagram, a plotter, a test. It is the app's own interface, for any client. It works for every
+program the app runs, its own text and [controller modules](controller-module.md) alike, and it knows nothing of any
+client's diagrams or languages. A client adapts to it on its own side, outside this repository.
+
+This is version 1. It only reads. It is experimental: it may change until this line is gone.
+
+Desktop only: a browser tab cannot be connected to. [scripts/live-link-client.mjs](../scripts/live-link-client.mjs) is a
+whole client in one file.
+
+## Connecting
+
+It is off until it is turned on in Settings > Live link, which asks first, then shows the address and a token. A client
+is given both by the person. The address is `http://127.0.0.1:5190`, and every request carries the token:
+
+```
+Authorization: Bearer <token>
+```
+
+A request without it is answered 401, and one that does not name this server in its `Host` header 403. A page of any
+site may connect once its user has given it the token. A new token, made in Settings, disconnects whoever has the old one.
+
+Answers are JSON. An error is `{ "error": "..." }`, in words for a person.
+
+## Requests
+
+### `GET /v1/hello`
+
+What is running now.
+
+```json
+{
+  "oip": 1,
+  "app": "Open Industry Project",
+  "version": "1.4.0",
+  "program": { "kind": "text", "id": "<sha256>", "source": "<sha256>", "variables": 412 },
+  "state": { "running": true, "paused": false, "speed": 1, "time": 12.3, "fault": null }
+}
+```
+
+`program` is null while there is none: the simulation is stopped, the first values have not arrived, or something other
+than the simulator runs the default controller. With [named controllers](projects.md), the program is the whole text
+and the variables are the default controller's and theirs.
+
+| Field | |
+|---|---|
+| `kind` | `text` for the app's own program text, `module` for a controller module |
+| `id` | changes whenever the program does |
+| `source` | SHA-256 of what the program was made from: the program's whole text as UTF-8 (from a project folder, its `plc/` files joined as [projects.md](projects.md) says), or the module manifest's `source.sha256`. Null when it is not known |
+| `variables` | how many it has |
+
+**A client shows live values over source only when `source` is the hash of that source.** Over any other source, or when
+`source` is null, it says that they do not match and draws none: values of another program on a diagram look true.
+
+### `GET /v1/variables`
+
+`{ "program": "<id>", "variables": [{ "name": "Line.Eye", "type": "BOOL" }] }`. Names are spelled as the program
+declares them, and a client uses that spelling.
+
+The list leaves out the elements of an array of more than 512, and what is inside a function block other than the outputs
+of one that is a variable itself: its inputs (`Line.Fill.PT`), its own variables, the blocks inside it, and a block inside
+an array or a structure (`Line.Zones[3].Timer.Q`). A stream that names one is sent it, in any case. `missing` says which
+names there are not: a controller module has only the variables it lists, and so has a program text that runs on the
+slower reference engine or beside named controllers.
+
+### `POST /v1/stream`
+
+The body says what to watch: `{ "names": ["Line.Eye", "Line.Run"] }`, or `{ "all": true }` for a program of at most
+5,000 variables. At most 5,000 names. The answer is an event stream (`text/event-stream`) that stays open. Each event has
+a name and one line of JSON:
+
+| Event | |
+|---|---|
+| `hello` | as `GET /v1/hello`. First, and again whenever the program changes. What was known of the last program is forgotten |
+| `state` | the `state` object, whenever it changes other than by its time |
+| `values` | `{ "time": 12.3, "values": { "Line.Eye": true } }`: the ones that changed, and every one of them the first time |
+| `missing` | `{ "names": [...] }`: asked for, and not in this program |
+| `error` | `{ "error": "..." }`. The stream ends |
+
+Values are sent up to 10 times a second of real time. A change that comes and goes between two sends is not seen, so
+this is for showing and not for timing. `time` is simulated seconds.
+
+A value is `true` or `false`, a number, or text. A REAL that is not a number or not finite is the text `NaN`, `Infinity`
+or `-Infinity`. A 64-bit integer past what a number holds exactly is its decimal digits.
+A `TIME` is milliseconds.
+
+A client that does not keep up is sent the newest value of each name, not every one. At most 8 streams are open at once.
+
+While a stream is open the simulation goes on when the app's window is covered or minimized. Otherwise it stops then.
+With several windows open, the link is to the one the person used last, and a stream moves with it: a `hello` says so.
+
+## Not in version 1
+
+Writing a value, forcing one, loading a program, and Run or Stop. Each will be a permission of its own.

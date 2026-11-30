@@ -194,6 +194,9 @@ Never hand-edit scene.json; these go through the same checks the editor does.
     them against the working tree (`--execute` = MATIEC only, `ed3 [--execute]` = STruC++ only; `all` runs both run
     tiers). The `:xml` and `:import` jobs stay CI-only. They need vite, which would need a Linux node_modules and
     so a second checkout that drifts.
+- **Live link client**: `node scripts/live-link-client.mjs [--url <url>] [--source <file>] [name ...]`, with the token
+  in `OIP_LIVE_TOKEN`, prints what the open desktop editor is running and its values as they change
+  ([live-link.md](live-link.md)). It is an example to copy, and imports nothing of the app.
 - **PLC in the loop** (see [src/plc/DEVICE-IO.md](../src/plc/DEVICE-IO.md)):
   - `npm run openplc-loop` - a real OpenPLC Runtime v4 polls the headless sim over Modbus TCP and must stop a box
     where the in-process program does, bits and analog (a REAL each way). Uses `OPENPLC_URL`, else the per-user

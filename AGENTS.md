@@ -153,6 +153,10 @@ eslint enforces both.
   Settings > Agent connections allows it (Help > Agent Connections... opens it there), on in the dev shell. Agent edits go through the store's own paths, one
   "Agent: ..." undo step each; a new tool is one entry in `AGENT_TOOLS`. Read [docs/agent-tools.md](docs/agent-tools.md)
   first. Gated by `verify-agent-mcp-electron.mjs`.
+- **The live link: [apps/desktop/liveLink.cjs](apps/desktop/liveLink.cjs)** and [links/liveLink.ts](src/editor/links/liveLink.ts),
+  read-only values of the running program for another program on this computer, off until Settings > Live link allows
+  it. [docs/live-link.md](docs/live-link.md) is the app's own interface: a client conforms to it, and nothing of any
+  client's is in the tree. Gated by `verify-live-link-electron.mjs` and `node --test apps/desktop/liveLink.test.cjs`.
 - **The PLC panel is [PlcPanel.tsx](src/editor/components/plc/PlcPanel.tsx)**: it owns the program file and the window
   (text editor, status lines, file menu, the organizer column with `PlcOrganizer` / `LadderView` / `LadderVariables`,
   and the controller's faults). It pops out only from the pop-out button in its header, and a dialog opened from the

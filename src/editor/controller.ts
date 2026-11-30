@@ -23,6 +23,8 @@ import type { AdsHost, EipHost, ExternalPlcLink, ExternalPlcStatus, OpcUaHost, P
 import { desktopOpcUaServerHost, OPC_UA_SERVER_OFF } from './links/opcUaServer'
 import type { OpcUaServerHost, OpcUaServerStatus, PublishedProgram } from './links/opcUaServer'
 import type { MqttPublisherStatus } from './links/mqttPublisherStatus'
+import type { LiveSource } from './links/liveLink'
+import { LiveSourceState } from './controller/liveSource'
 import { programOutOfDate, type ReloadBlocker } from './program/programReload'
 import { coverSceneSwapIfArriving } from './sceneSwapCover'
 import type { EditorState, EditorStore, LiveCargoPose, ToolMode, TransformSpace } from './store/store'
@@ -188,6 +190,7 @@ export class EditorController {
   lastFrame: BoxFrame | null = null
   // the attached ST program: what is attached and running, its status and faults, who it drives (controller/program.ts)
   private readonly program = new programOps.ProgramState()
+  private readonly liveSources = new LiveSourceState()
   /** The socket an external PLC connects through: the desktop shell's, or null in a browser tab (where the
    *  mode is not offered). Public so a test can hand in its own. */
   plcIoHost: PlcIoHost | null = desktopPlcIoHost()
@@ -800,6 +803,11 @@ export class EditorController {
    *  verify-no-spawn-before-attach reports correct spawns as births on a shut gate. */
   get plcWatch(): Readonly<Record<string, TagValue>> | null {
     return linkOps.plcImage(this.links, this.ownPlcWatch, this.lastFrame) ?? this.live.watch() // else a followed run's (liveView.ts)
+  }
+
+  /** What the simulator runs now, for the live link (links/liveLink.ts). */
+  liveSource(): LiveSource {
+    return this.liveSources.read(this.program, this)
   }
 
   /** The image of the program a write or force can reach: this app's program, else a followed run's. Unlike

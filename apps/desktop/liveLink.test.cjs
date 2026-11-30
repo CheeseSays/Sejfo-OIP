@@ -1,0 +1,329 @@
+// Tests for liveLink.cjs and liveLinkSetting.cjs with plain Node (no Electron): `node --test apps/desktop/liveLink.test.cjs`.
+// A stand-in page says what runs, and a real HTTP client watches it. The shell and the app together are in
+// e2e/verify-live-link-electron.mjs.
+
+const assert = require('node:assert/strict')
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
+const http = require('node:http')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
+const { test } = require('node:test')
+const { LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, startLiveLink } = require('./liveLink.cjs')
+const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
+
+const PROGRAM = { kind: 'text', id: 'a'.repeat(64), source: 'a'.repeat(64), variables: 2 }
+const RUN = { running: true, paused: false, speed: 1, time: 1, fault: null }
+
+function page(host, id) {
+  const p = { id, sent: [], awake: [], get want() { return p.sent.findLast(([c]) => c === 'livelink:want')?.[1] } }
+  p.attach = () => host.attach(id, {
+    send: (channel, msg) => {
+      p.sent.push([channel, msg])
+      if (channel === 'livelink:ask' && p.variables) setImmediate(() => host.answer(id, msg.n, p.variables))
+    },
+    keepAwake: (on) => p.awake.push(on),
+  })
+  p.attach()
+  return p
+}
+
+async function rig(run) {
+  let token = newToken()
+  const host = new LiveLinkHost({ version: '9.9.9', askTimeoutMs: 100 })
+  const link = await startLiveLink(host, { port: 0, token: () => token })
+  const call = (path, { method = 'GET', body, headers = {} } = {}) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(`${link.url}${path}`, { method, agent: false, headers: { Authorization: `Bearer ${token}`, ...headers } }, (res) => {
+        let text = ''
+        res.on('data', (c) => (text += c))
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: text ? JSON.parse(text) : null }))
+      })
+      // an answer that never ends (a stream that should have been refused) fails the test
+      const late = setTimeout(() => req.destroy(new Error(`${path} did not end`)), 5000)
+      req.on('close', () => clearTimeout(late))
+      req.on('error', reject)
+      req.end(body)
+    })
+  const streams = []
+  /** an open stream: what came, and `next(event)` for the next one of a kind */
+  const stream = (want) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(`${link.url}/v1/stream`, { method: 'POST', agent: false, headers: { Authorization: `Bearer ${token}` } }, (res) => {
+        const s = { status: res.statusCode, events: [], at: 0, res, ended: false, close: () => req.destroy() }
+        let text = ''
+        res.on('data', (c) => {
+          text += c
+          for (let i = text.indexOf('\n\n'); i >= 0; i = text.indexOf('\n\n')) {
+            const m = /^event: (\w+)\ndata: (.*)$/.exec(text.slice(0, i))
+            if (m) s.events.push([m[1], JSON.parse(m[2])])
+            text = text.slice(i + 2)
+          }
+        })
+        res.on('end', () => (s.ended = true))
+        res.on('error', () => (s.ended = true))
+        s.next = async (name) => {
+          for (let i = 0; i < 400; i++) {
+            while (s.at < s.events.length) {
+              const [n, data] = s.events[s.at++]
+              if (n === name) return data
+            }
+            await new Promise((r) => setTimeout(r, 5))
+          }
+          throw new Error(`no ${name} event; came: ${JSON.stringify(s.events)}`)
+        }
+        resolve(s)
+      })
+      req.on('error', reject)
+      req.end(JSON.stringify(want))
+      streams.push(req)
+    })
+  try {
+    await run({ host, link, call, stream, renew: () => (token = newToken()), token: () => token })
+  } finally {
+    for (const req of streams) req.on('error', () => {}).destroy()
+    // (closing it a second time does nothing, and a server left open would keep a failed run from ending)
+    await link.close()
+  }
+}
+const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms))
+
+test('a request needs the token, this server as its host, and the right method', () =>
+  rig(async ({ call, link }) => {
+    assert.equal((await call('/v1/hello')).status, 200)
+    for (const Authorization of ['', 'Bearer ', 'Bearer wrong', `Basic ${'x'.repeat(43)}`]) assert.equal((await call('/v1/hello', { headers: { Authorization } })).status, 401, Authorization)
+    assert.equal((await call('/v1/hello', { headers: { Host: 'evil.example:80' } })).status, 403)
+    assert.equal((await call('/v1/hello', { headers: { Host: `localhost:${link.port}` } })).status, 200)
+    assert.equal((await call('/v1/hello', { method: 'POST' })).status, 405)
+    assert.equal((await call('/v1/stream')).status, 405)
+    assert.equal((await call('/v1/nothing')).status, 404)
+    // the path is answered only to who has the token
+    assert.equal((await call('/v1/nothing', { headers: { Authorization: 'Bearer wrong' } })).status, 401)
+  }))
+
+test('a page of any origin may ask, but is told nothing without the token', () =>
+  rig(async ({ call }) => {
+    const asked = await call('/v1/stream', { method: 'OPTIONS', headers: { Authorization: '', Origin: 'https://example.org' } })
+    assert.equal(asked.status, 204)
+    assert.equal(asked.headers['access-control-allow-origin'], '*')
+    assert.equal(asked.headers['access-control-allow-private-network'], 'true')
+    assert.equal((await call('/v1/stream', { method: 'OPTIONS', headers: { Host: 'evil.example' } })).status, 403)
+  }))
+
+test('hello and the variables', () =>
+  rig(async ({ host, call }) => {
+    assert.deepEqual((await call('/v1/hello')).body, { oip: 1, app: 'Open Industry Project', version: '9.9.9', program: null, state: { running: false, paused: false, speed: 1, time: 0, fault: null } })
+    assert.deepEqual((await call('/v1/variables')).body, { program: null, variables: [] })
+    const p = page(host, 1)
+    host.program(1, PROGRAM)
+    host.state(1, RUN)
+    const hello = (await call('/v1/hello')).body
+    assert.deepEqual([hello.program, hello.state], [PROGRAM, RUN])
+    assert.equal((await call('/v1/variables')).status, 503, 'a page that does not answer')
+    p.variables = [{ name: 'A', type: 'BOOL' }]
+    assert.deepEqual((await call('/v1/variables')).body, { program: PROGRAM.id, variables: p.variables })
+    assert.equal(host.asks.size, 0)
+  }))
+
+test('a stream is told of the program, then each change of what it asked for', () =>
+  rig(async ({ host, stream }) => {
+    const p = page(host, 1)
+    host.program(1, PROGRAM)
+    const s = await stream({ names: ['A', 'Nope'] })
+    assert.deepEqual((await s.next('hello')).program, PROGRAM)
+    assert.deepEqual(p.want, { all: false, names: ['A', 'Nope'] })
+    host.values(1, { time: 2, values: [['A', 1], ['B', 1]], missing: ['Nope'] })
+    assert.deepEqual(await s.next('values'), { time: 2, values: { A: 1 } })
+    assert.deepEqual(await s.next('missing'), { names: ['Nope'] })
+    host.values(1, { time: 3, values: [['A', 1]], missing: ['Nope'] })
+    host.values(1, { time: 4, values: [['A', NaN]], missing: [] })
+    assert.deepEqual(await s.next('values'), { time: 4, values: { A: 'NaN' } }, 'a value it holds is not sent again')
+    host.values(1, { time: 5, values: [['A', -Infinity]], missing: [] })
+    assert.deepEqual((await s.next('values')).values, { A: '-Infinity' })
+    assert.equal(s.events.filter(([n]) => n === 'missing').length, 1)
+  }))
+
+test('a second stream is not given what the first last held', () =>
+  rig(async ({ host, stream }) => {
+    page(host, 1)
+    host.program(1, PROGRAM)
+    const first = await stream({ names: ['A'] })
+    await first.next('hello')
+    host.values(1, { time: 2, values: [['A', 1]], missing: [] })
+    const second = await stream({ names: ['A'] })
+    await second.next('hello')
+    await settle()
+    assert.equal(second.events.length, 1, JSON.stringify(second.events))
+    host.values(1, { time: 3, values: [['A', 1]], missing: [] })
+    assert.deepEqual(await second.next('values'), { time: 3, values: { A: 1 } })
+  }))
+
+test('state is an event only for more than its time', () =>
+  rig(async ({ host, stream, call }) => {
+    page(host, 1)
+    const s = await stream({ names: ['A'] })
+    host.state(1, RUN)
+    assert.deepEqual(await s.next('state'), RUN)
+    host.state(1, { ...RUN, time: 9 })
+    host.state(1, { ...RUN, time: 9, paused: true })
+    assert.equal((await s.next('state')).paused, true)
+    assert.equal(s.events.filter(([n]) => n === 'state').length, 2)
+    assert.equal((await call('/v1/hello')).body.state.time, 9)
+  }))
+
+test('another program starts every stream over', () =>
+  rig(async ({ host, stream }) => {
+    page(host, 1)
+    host.program(1, PROGRAM)
+    const s = await stream({ names: ['A'] })
+    await s.next('hello')
+    host.values(1, { time: 2, values: [['A', 1]], missing: [] })
+    await s.next('values')
+    host.program(1, { ...PROGRAM, id: 'b' })
+    assert.equal((await s.next('hello')).program.id, 'b')
+    host.values(1, { time: 0, values: [['A', 1]], missing: [] })
+    assert.deepEqual((await s.next('values')).values, { A: 1 }, 'the same value is sent again: it is another program\'s')
+    host.program(1, null)
+    assert.equal((await s.next('hello')).program, null)
+  }))
+
+test('the streams follow the window the person used last', () =>
+  rig(async ({ host, stream }) => {
+    const one = page(host, 1)
+    const two = page(host, 2)
+    host.program(1, PROGRAM)
+    host.program(2, { ...PROGRAM, id: 'two' })
+    const s = await stream({ names: ['A'] })
+    assert.equal((await s.next('hello')).program.id, PROGRAM.id)
+    assert.deepEqual(one.awake, [true])
+    host.focus(2)
+    assert.equal((await s.next('hello')).program.id, 'two')
+    assert.deepEqual([one.want, one.awake, two.awake], [null, [true, false], [true]])
+    host.values(1, { time: 1, values: [['A', 'of the first']], missing: [] })
+    host.values(2, { time: 1, values: [['A', 'of the second']], missing: [] })
+    assert.equal((await s.next('values')).values.A, 'of the second')
+    host.drop(2)
+    assert.equal((await s.next('hello')).program.id, PROGRAM.id)
+    host.drop(1)
+    assert.equal((await s.next('hello')).program, null)
+  }))
+
+test('a window is kept awake only while it is watched, across a reload too', () =>
+  rig(async ({ host, stream }) => {
+    const p = page(host, 1)
+    assert.deepEqual(p.awake, [])
+    const s = await stream({ names: ['A'] })
+    assert.deepEqual(p.awake, [true])
+    host.drop(1)
+    assert.deepEqual(p.awake, [true, false], 'a page that went does not leave its window awake')
+    p.attach()
+    assert.deepEqual(p.awake, [true, false, true])
+    s.close()
+    await settle()
+    assert.deepEqual([p.awake, p.want, host.streams.size], [[true, false, true, false], null, 0])
+  }))
+
+test('a stream asks for names or for all of a small program', () =>
+  rig(async ({ host, call, stream }) => {
+    const p = page(host, 1)
+    const post = (body) => call('/v1/stream', { method: 'POST', body })
+    for (const body of ['', '{', '[]', 'null', '{}', '{"names":[]}', '{"names":[1]}', '{"names":[""]}', '{"names":"A"}', '{"all":false}', '{"all":true,"names":["A"]}', JSON.stringify({ names: ['x'.repeat(1001)] }), JSON.stringify({ names: Array(MAX_NAMES + 1).fill('A') })]) {
+      const r = await post(body)
+      assert.equal(r.status, 400, body.slice(0, 40))
+      assert.equal(typeof r.body.error, 'string')
+    }
+    assert.equal((await post(JSON.stringify({ names: ['x'.repeat(1024 * 1024)] }))).status, 413)
+    host.program(1, { ...PROGRAM, variables: MAX_NAMES + 1 })
+    assert.equal((await post('{"all":true}')).status, 400)
+    host.program(1, PROGRAM)
+    const all = await stream({ all: true })
+    const some = await stream({ names: ['Big[3]'] })
+    assert.deepEqual(p.want, { all: true, names: ['Big[3]'] })
+    await all.next('hello')
+    host.program(1, { ...PROGRAM, variables: MAX_NAMES + 1 })
+    assert.match((await all.next('error')).error, /names the ones it wants/)
+    await settle()
+    assert.deepEqual([all.ended, some.ended, p.want], [true, false, { all: false, names: ['Big[3]'] }])
+  }))
+
+test('at most so many streams', () =>
+  rig(async ({ host, call, stream }) => {
+    page(host, 1)
+    const open = []
+    for (let i = 0; i < MAX_STREAMS; i++) open.push(await stream({ names: ['A'] }))
+    assert.equal((await call('/v1/stream', { method: 'POST', body: '{"names":["A"]}' })).status, 503)
+    open[0].close()
+    await settle()
+    assert.equal((await stream({ names: ['A'] })).status, 200)
+  }))
+
+test('a client that does not read gets the newest values, and holds little of the app\'s memory', () =>
+  rig(async ({ host, stream }) => {
+    page(host, 1)
+    const s = await stream({ names: ['A', 'Last'] })
+    await s.next('hello')
+    s.res.pause()
+    const big = 'x'.repeat(200000)
+    for (let i = 0; i < 400; i++) {
+      host.values(1, { time: i, values: [['A', `${i}${big}`]], missing: [] })
+      if (i % 20 === 0) await settle(1)
+    }
+    host.values(1, { time: 400, values: [['Last', true]], missing: [] })
+    const held = [...host.streams][0].res.writableLength
+    assert.ok(held < 2 * 1024 * 1024, `${held} bytes wait for it`)
+    s.res.resume()
+    for (let v; v?.Last !== true; ) v = (await s.next('values')).values
+    const got = s.events.filter(([n]) => n === 'values')
+    assert.ok(got.length < 400, `${got.length} of 400 sent`)
+    const lastA = got.map(([, d]) => d.values.A).filter(Boolean).at(-1)
+    assert.ok(lastA.startsWith('399x'), 'the newest one arrives')
+  }))
+
+test('a new token ends what the old one opened; turning it off ends all', async () => {
+  let after
+  await rig(
+    async ({ host, link, call, stream, renew, token }) => {
+      const p = page(host, 1)
+      const s = await stream({ names: ['A'] })
+      const old = token()
+      renew()
+      host.endAll('the token was replaced')
+      assert.match((await s.next('error')).error, /replaced/)
+      assert.equal((await call('/v1/hello', { headers: { Authorization: `Bearer ${old}` } })).status, 401)
+      assert.equal((await call('/v1/hello')).status, 200)
+      const again = await stream({ names: ['A'] })
+      await link.close()
+      assert.deepEqual([host.streams.size, p.want, p.awake.at(-1)], [0, null, false])
+      assert.match((await again.next('error')).error, /turned off/)
+      await settle()
+      assert.equal(again.ended, true)
+      host.values(1, { time: 1, values: [['A', 1]], missing: [] })
+      after = await call('/v1/hello').then(() => 'answered', () => 'nothing')
+    },
+  )
+  assert.equal(after, 'nothing')
+})
+
+test('what is remembered, and when it is served', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oip-live-'))
+  try {
+    const file = join(dir, 'live-link.json')
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined })
+    const token = newToken()
+    writeLiveLinkSetting(file, { enabled: true, token })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token })
+    writeFileSync(file, JSON.stringify({ enabled: 'yes', token: 'short' }))
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined })
+    writeFileSync(file, '{')
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined })
+    assert.equal(readFileSync(file, 'utf8'), '{')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  const at = (env, isolated, saved) => liveLinkAtStartup({ env, isolated, saved, defaultPort: 5190 })
+  assert.deepEqual(at({}, false, undefined), { serve: false, port: 5190 })
+  assert.deepEqual(at({}, false, true), { serve: true, port: 5190 })
+  assert.deepEqual(at({}, true, true), { serve: false, port: 5190 })
+  assert.deepEqual(at({ OIP_LIVE_PORT: '6000' }, true, undefined), { serve: true, port: 6000 })
+  assert.deepEqual(at({ OIP_LIVE_PORT: 'x' }, false, undefined), { serve: false, port: 5190 })
+  assert.deepEqual(at({ OIP_LIVE: '0', OIP_LIVE_PORT: '6000' }, false, true), { serve: false, port: 5190 })
+})

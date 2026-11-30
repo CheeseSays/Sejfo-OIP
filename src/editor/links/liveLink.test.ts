@@ -1,0 +1,203 @@
+import { describe, expect, it } from 'vitest'
+import { sha256Hex } from '../../core/sha256'
+import { markKeySet } from '../../core/watchKeys'
+import { memoryTable, type WatchValue } from '../../core/watchTable'
+import { compile } from '../../plc/interpreter'
+import { LiveSourceState } from '../controller/liveSource'
+import { LiveLinkSession, type LiveLinkApi, type LiveSource, type LiveWant } from './liveLink'
+
+type Table = Record<string, WatchValue>
+
+const STATE = { running: true, paused: false, speed: 1, time: 1.5, fault: null }
+const keyed = (table: Table, set: object): Table => {
+  markKeySet(table, set)
+  return table
+}
+
+function rig() {
+  const told: [string, unknown][] = []
+  let want: (w: LiveWant | null) => void = () => {}
+  let ask: (a: { n: number; what: string }) => void = () => {}
+  const api = {
+    attach: () => void told.push(['attach', null]),
+    detach: () => void told.push(['detach', null]),
+    program: (p) => void told.push(['program', p]),
+    state: (s) => void told.push(['state', s]),
+    values: (m) => void told.push(['values', m]),
+    answer: (m) => void told.push(['answer', m]),
+    onWant: (cb) => ((want = cb), () => {}),
+    onAsk: (cb) => ((ask = cb), () => {}),
+  } as Partial<LiveLinkApi> as LiveLinkApi
+  const now: LiveSource = { program: null, watch: null, state: { ...STATE } }
+  const session = new LiveLinkSession(api, () => now)
+  const take = (kind?: string): unknown[] => {
+    const out = told.filter(([k]) => kind === undefined || k === kind).map(([, v]) => v)
+    told.length = 0
+    return out
+  }
+  return { now, session, take, want: (w: LiveWant | null) => want(w), ask: (n: number, what: string) => ask({ n, what }) }
+}
+
+const text = (t: string): NonNullable<LiveSource['program']> => ({ text: t, module: null, typeOf: (n) => (n === 'A' ? 'INT' : undefined) })
+const names = (...n: string[]): LiveWant => ({ all: false, names: n })
+
+describe('the editor half of the live link', () => {
+  it('tells of a program when its first values are here', () => {
+    const r = rig()
+    const set = {}
+    r.now.program = text('one')
+    r.session.update()
+    expect(r.take('program')).toEqual([])
+    r.now.watch = keyed({ A: 1, B: true }, set)
+    r.session.update()
+    expect(r.take('program')).toEqual([{ kind: 'text', id: sha256Hex('one'), source: sha256Hex('one'), variables: 2 }])
+    // the same program's next table is no other program, and nor is an update with no table
+    r.now.watch = keyed({ A: 2, B: true }, set)
+    r.session.update()
+    r.now.watch = null
+    r.session.update()
+    expect(r.take('program')).toEqual([])
+    // a reload: the one before is not shown on while the new one's values are waited for
+    r.now.program = text('two')
+    r.session.update()
+    expect(r.take('program')).toEqual([null])
+    r.now.watch = keyed({ A: 1 }, {})
+    r.session.update()
+    expect(r.take('program')).toMatchObject([{ id: sha256Hex('two'), variables: 1 }])
+  })
+
+  it('says what a module was made from only when it is known', () => {
+    const r = rig()
+    r.now.program = { text: '', module: { id: 'f'.repeat(64), source: null }, typeOf: () => undefined }
+    r.now.watch = keyed({ A: 1 }, {})
+    r.session.update()
+    expect(r.take('program')).toEqual([{ kind: 'module', id: 'f'.repeat(64), source: null, variables: 1 }])
+  })
+
+  it('reads no value while nobody watches', () => {
+    const r = rig()
+    const set = {}
+    r.now.program = text('one')
+    r.now.watch = keyed({ A: 1 }, set)
+    r.session.update()
+    expect(r.take('values')).toEqual([])
+    r.want(names('A'))
+    expect(r.take('values')).toHaveLength(1)
+    r.want(null)
+    r.now.watch = keyed({ A: 2 }, set)
+    r.session.update()
+    expect(r.take('values')).toEqual([])
+  })
+
+  it('sends every wanted value once, then the ones that changed', () => {
+    const r = rig()
+    const set = {}
+    r.now.program = text('one')
+    r.now.watch = keyed({ A: 1, B: NaN, C: 1 }, set)
+    r.session.update()
+    r.take()
+    r.want(names('A', 'B', 'Nope'))
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['A', 1], ['B', NaN]], missing: ['Nope'] }])
+    r.now.watch = keyed({ A: 1, B: NaN, C: 2 }, set)
+    r.session.update()
+    expect(r.take('values')).toEqual([])
+    r.now.watch = keyed({ A: 2, B: NaN, C: 2 }, set)
+    r.session.update()
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['A', 2]], missing: [] }])
+    // another stream came: the shell keeps nothing, so all of it is sent again
+    r.want(names('A', 'C'))
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['A', 2], ['C', 2]], missing: [] }])
+    r.want({ all: true, names: ['A', 'Gone'] })
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['A', 2], ['B', NaN], ['C', 2]], missing: ['Gone'] }])
+  })
+
+  it("sends a function block's input that is asked for, though it is not listed", () => {
+    const program = compile('VAR Fill : TON; END_VAR\nFill(IN := TRUE, PT := T#5s);')
+    program.scan(0.1)
+    const plan = program.watchPlan!()!
+    const r = rig()
+    r.now.program = text('one')
+    r.now.watch = memoryTable(plan.layout, plan.memory.slice(0))
+    r.session.update()
+    r.take()
+    r.want(names('FILL.pt', 'Fill.start'))
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['FILL.pt', 5000]], missing: ['Fill.start'] }])
+    expect(r.session.variables().map((v) => v.name)).toEqual(['Fill.Q', 'Fill.ET'])
+  })
+
+  it('sends every wanted value of another program, the same as before or not', () => {
+    const r = rig()
+    r.now.program = text('one')
+    r.now.watch = keyed({ A: 1 }, {})
+    r.session.update()
+    r.want(names('A', 'Nope'))
+    r.take()
+    r.now.program = text('two')
+    r.now.watch = keyed({ A: 1 }, {})
+    r.session.update()
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['A', 1]], missing: ['Nope'] }])
+  })
+
+  it('tells of state changes, and of its time by the second', () => {
+    const r = rig()
+    r.take()
+    r.now.state = { ...STATE, time: 1.9 }
+    r.session.update()
+    expect(r.take('state')).toEqual([])
+    r.now.state = { ...STATE, time: 2.1 }
+    r.session.update()
+    expect(r.take('state')).toHaveLength(1)
+    r.now.state = { ...STATE, time: 2.1, fault: 'divided by zero' }
+    r.session.update()
+    expect(r.take('state')).toMatchObject([{ fault: 'divided by zero' }])
+  })
+
+  it('answers what the variables are', () => {
+    const r = rig()
+    r.now.program = text('one')
+    r.now.watch = keyed({ A: 1, B: true, S: 'x', F: 1.5 }, {})
+    r.take()
+    r.ask(7, 'variables')
+    r.ask(8, 'anything else')
+    expect(r.take('answer')).toEqual([
+      { n: 7, answer: [{ name: 'A', type: 'INT' }, { name: 'B', type: 'BOOL' }, { name: 'S', type: 'STRING' }, { name: 'F', type: 'LREAL' }] },
+      { n: 8, answer: null },
+    ])
+  })
+})
+
+describe('what the simulator runs, for the live link', () => {
+  type Args = Parameters<LiveSourceState['read']>
+  const link = (): unknown => ({ watch: {}, varInfo: () => undefined })
+  const program = (more: object): Args[0] => ({ plcAttached: true, uaProgram: link(), runningSource: 'one', runningModule: null, attached: null, lastFault: null, ...more }) as unknown as Args[0]
+  const app = (watch: Table | null): Args[1] => ({ store: { getState: () => ({ running: true, paused: false, timeScale: 1 }) }, sim: { plcState: watch && { watch } }, lastFrame: { simTime: 4 } }) as unknown as Args[1]
+
+  it('is the program that runs, not the one a refused reload asked for', () => {
+    const module = { hash: 'm', wasm: null, manifest: { source: 's' } }
+    const read = new LiveSourceState().read(program({ attached: { source: 'refused', module: { name: 'refused' } } }), app({ A: 1 }))
+    expect(read.program).toMatchObject({ text: 'one', module: null })
+    expect(new LiveSourceState().read(program({ runningModule: module, runningSource: null }), app({ A: 1 })).program).toMatchObject({ module: { id: 'm', source: 's' } })
+  })
+
+  it('leaves out the values of the program before a reload', () => {
+    const s = new LiveSourceState()
+    const [a, b] = [{}, {}]
+    const p = program({})
+    expect(s.read(p, app(keyed({ A: 1 }, a))).watch).toEqual({ A: 1 })
+    const next = { ...p, uaProgram: link(), runningSource: 'two' } as Args[0]
+    // the worker scans the first until the second has compiled, and the app already holds the second
+    for (let i = 0; i < 3; i++) expect(s.read(next, app(keyed({ A: 2 }, a)))).toMatchObject({ program: { text: 'two' }, watch: null })
+    expect(s.read(next, app({})).watch).toBeNull()
+    expect(s.read(next, app(keyed({ A: 3 }, b))).watch).toEqual({ A: 3 })
+    expect(s.read(next, app(keyed({ A: 4 }, b))).watch).toEqual({ A: 4 })
+  })
+
+  it('takes a key set again after a stop', () => {
+    const s = new LiveSourceState()
+    const a = {}
+    const p = program({})
+    s.read(p, app(keyed({ A: 1 }, a)))
+    expect(s.read({ ...p, plcAttached: false } as Args[0], app(null))).toMatchObject({ program: null, watch: null })
+    expect(s.read({ ...p, uaProgram: link() } as Args[0], app(keyed({ A: 1 }, a))).watch).toEqual({ A: 1 })
+  })
+})

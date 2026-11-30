@@ -3,7 +3,8 @@
 A controller module is a PLC program, or a whole soft PLC, compiled to WebAssembly so that it runs inside the simulator
 in place of the program text. This is the app's own interface. Any language, compiler or PLC may produce a module that
 conforms to it, and one that has another interface is adapted to this one by its own tools, outside this repository.
-The app makes no exception for any of them.
+The app makes no exception for any of them. A program outside the simulator that wants to watch what runs in it uses the
+[live link](live-link.md), which names the same variables the same way.
 
 A module is two files: the module (`.wasm`) and its manifest (JSON,
 [controller-module.schema.json](controller-module.schema.json)). `npm run check-module -- line.wasm line.json` says

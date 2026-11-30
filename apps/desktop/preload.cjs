@@ -320,6 +320,39 @@ contextBridge.exposeInMainWorld('oipAgent', {
   },
 })
 
+// The live link (liveLink.cjs, docs/live-link.md): what is running, for another program on this computer to watch.
+// src/editor/links/liveLink.ts is the typed twin.
+contextBridge.exposeInMainWorld('oipLiveLink', {
+  attach: () => ipcRenderer.send('livelink:attach'),
+  detach: () => ipcRenderer.send('livelink:detach'),
+  program: (p) => ipcRenderer.send('livelink:program', p),
+  state: (s) => ipcRenderer.send('livelink:state', s),
+  values: (m) => ipcRenderer.send('livelink:values', m),
+  /** @param {(want: {all: boolean, names: string[]} | null) => void} cb @returns {() => void} unsubscribe */
+  onWant: (cb) => {
+    const listener = (_event, want) => cb(want)
+    ipcRenderer.on('livelink:want', listener)
+    return () => ipcRenderer.removeListener('livelink:want', listener)
+  },
+  /** @param {(ask: {n: number, what: string}) => void} cb @returns {() => void} unsubscribe */
+  onAsk: (cb) => {
+    const listener = (_event, ask) => cb(ask)
+    ipcRenderer.on('livelink:ask', listener)
+    return () => ipcRenderer.removeListener('livelink:ask', listener)
+  },
+  answer: (m) => ipcRenderer.send('livelink:answer', m),
+  /** Settings > Live link. @returns {Promise<{enabled: boolean, url: string, token: string}>} */
+  linkState: () => ipcRenderer.invoke('livelink:linkState'),
+  /** Turn it on (main asks the person first) or off. @param {boolean} on */
+  setLink: (on) => ipcRenderer.invoke('livelink:setLink', on === true),
+  newToken: () => ipcRenderer.invoke('livelink:newToken'),
+  onLinkChange: (cb) => {
+    const listener = (_event, s) => cb(s)
+    ipcRenderer.on('livelink:linkChanged', listener)
+    return () => ipcRenderer.removeListener('livelink:linkChanged', listener)
+  },
+})
+
 // The native application menu (main.cjs buildMenu) can't reach the editor store directly, so its
 // app-level items (New / Open / Save / Undo / Run / …) send a `menu:command` string the renderer
 // dispatches. Kept on its own `oipMenu` surface so it stays orthogonal to the parts bridge above.

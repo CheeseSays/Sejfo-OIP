@@ -74,6 +74,7 @@ import { ViewportToolbar } from './components/ViewportToolbar'
 import { GuardOpeningsBanner } from './components/GuardOpeningsBanner'
 import { EditorController } from './controller'
 import { connectDesktopAgent } from './agent/desktopAgent'
+import { connectLiveLink } from './links/liveLink'
 import type { AgentSession } from './agent/agentSession'
 import { discardUnopenedProject, downloadProject, downloadUnopenedProject, savedWorkingCopyText } from './project/projectFile'
 import { DEMO_SCENE_NAME } from './demo/demoScenes'
@@ -973,6 +974,7 @@ export function App({ store, sim }: AppProps) {
       const pkgSource = connectDesktopPackages(store)
       // Desktop only: serve the agent tools to the shell's MCP server (agent/desktopAgent.ts, docs/agent-tools.md)
       const stopAgent = connectDesktopAgent(store, ctrl, setAgentSession)
+      const stopLiveLink = connectLiveLink(() => ctrl.liveSource())
       if (import.meta.env.DEV || new URLSearchParams(location.search).has('hook')) {
         const hook = (window.__oip ??= {})
         Object.assign(hook, {
@@ -1090,6 +1092,7 @@ export function App({ store, sim }: AppProps) {
       teardown = () => {
         pkgSource?.disconnect()
         stopAgent()
+        stopLiveLink()
         stopOpenRequests()
         stopFileOpens()
         stopDemoFork()

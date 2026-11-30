@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { liveLinkApi, type LiveLinkState } from '../links/liveLink'
 import { agentDoorApi, onAgentDoorReveal, takeAgentDoorReveal, type AgentDoorState } from '../agent/desktopAgent'
 import { collabServerPref, defaultCollabUrl, isCollabServerUrl, setCollabServerPref } from '../../collab/collabServer'
 import type { ReactElement } from 'react'
@@ -137,6 +138,15 @@ const M = defineMessages('settings', {
   shelfNotRead: 'not read yet',
   showFolder: 'Show folder',
   changeFolder: 'Change folder…',
+  liveLink: 'Live link',
+  liveLinkAllow: 'Let other programs watch the running program',
+  liveLinkHint: 'a program or web page you give the token to can see its values. It cannot change anything.',
+  liveLinkUrl: 'Address',
+  liveLinkUrlHint: 'give this and the token to the program that is to watch',
+  liveLinkToken: 'Token',
+  liveLinkTokenHint: 'whoever has it can watch. A new one disconnects them.',
+  liveLinkNewToken: 'New token',
+  liveLinkCouldNotStart: 'The live link could not start: {error}',
   agentConnections: 'Agent connections',
   allowAgents: 'Allow AI agents to connect',
   allowAgentsHint: 'lets an AI agent on this computer edit and run the open project. Any program on this computer can connect while it is on.',
@@ -392,6 +402,8 @@ function PreferencesSection({ store, state }: { store: EditorStore; state: Edito
       <PartsShelfGroup />
 
       <AgentConnectionsGroup />
+
+      <LiveLinkGroup />
 
       <section className="settings-group">
         <h3>{t(M.graphics)}</h3>
@@ -737,6 +749,74 @@ function AgentConnectionsGroup(): ReactElement | null {
                 {door.url}
               </span>
               <CopyButton text={door.url} testId="setting-agent-copy-url" />
+            </span>
+          </Row>
+        </>
+      )}
+    </section>
+  )
+}
+
+/** Whether another program on this computer may watch the running program (docs/live-link.md), and what to give it.
+ *  Desktop only. As with agent connections, main owns the server and asks the person itself. */
+function LiveLinkGroup(): ReactElement | null {
+  const [api] = useState(liveLinkApi)
+  const [link, setLink] = useState<LiveLinkState | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!api) return
+    let live = true
+    api
+      .linkState()
+      .then((s) => {
+        if (live) setLink(s)
+      })
+      .catch((e: unknown) => console.warn('[oip] reading the live link failed', e))
+    const off = api.onLinkChange((s) => setLink(s))
+    return () => {
+      live = false
+      off()
+    }
+  }, [api])
+  if (!api || !link) return null
+  const run = (what: Promise<LiveLinkState & { error?: string }>): void => {
+    setBusy(true)
+    setError('')
+    what
+      .then((s) => {
+        setLink({ enabled: s.enabled, url: s.url, token: s.token })
+        if (s.error) setError(t(M.liveLinkCouldNotStart, { error: s.error }))
+      })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(false))
+  }
+  return (
+    <section className="settings-group" data-testid="settings-live-link">
+      <h3>{t(M.liveLink)}</h3>
+      <Row label={t(M.liveLinkAllow)} hint={error || t(M.liveLinkHint)}>
+        <label className="setting-switch">
+          <input type="checkbox" data-testid="setting-live-link" checked={link.enabled} disabled={busy} onChange={(e) => run(api.setLink(e.target.checked))} />
+          <span>{t(link.enabled ? M.on : M.off)}</span>
+        </label>
+      </Row>
+      {link.enabled && (
+        <>
+          <Row label={t(M.liveLinkUrl)} hint={t(M.liveLinkUrlHint)}>
+            <span className="setting-control-pair">
+              <span className="setting-path" data-testid="setting-live-url" title={link.url}>
+                {link.url}
+              </span>
+              <CopyButton text={link.url} testId="setting-live-copy-url" />
+            </span>
+          </Row>
+          <Row label={t(M.liveLinkToken)} hint={t(M.liveLinkTokenHint)}>
+            {/* not shown: a screen is shared and recorded more often than a clipboard */}
+            <span className="setting-control-pair">
+              <CopyButton text={link.token} testId="setting-live-copy-token" />
+              <button type="button" className="setting-button" data-testid="setting-live-new-token" disabled={busy} onClick={() => run(api.newToken())}>
+                {t(M.liveLinkNewToken)}
+              </button>
             </span>
           </Row>
         </>

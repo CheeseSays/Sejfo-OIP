@@ -18,6 +18,8 @@ const { registerOpcUaIo } = require('./opcUaIo.cjs')
 const { registerEipIo, shutdownEip } = require('./eipIo.cjs')
 const { registerAdsIo, shutdownAds } = require('./adsIo.cjs')
 const { registerOpcUaServer } = require('./opcUaServer.cjs')
+const { DEFAULT_PORT: LIVE_DEFAULT_PORT, LiveLinkHost, newToken, registerLiveLink, startLiveLink } = require('./liveLink.cjs')
+const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
 const { AgentHost, DEFAULT_PORT: MCP_DEFAULT_PORT, readModel, registerAgentHost, startMcpServer } = require('./mcpServer.cjs')
 const { createProjectTools } = require('./agentProjects.cjs')
 const { guardIpc, isAppUrl, isTrustedSender, navigateDisposition, openDisposition, originOf } = require('./shellTrust.cjs')
@@ -997,6 +999,11 @@ function registerIpc() {
   registerOpcUaServer(ipcMain, { pkiRoot: join(app.getPath('userData'), 'opcua-pki'), consent: allows })
   // The agent door: tool calls from the MCP server (mcpServer.cjs) go to the editor window that serves them
   registerAgentHost(ipcMain, agentHost)
+  // The live link: the running program, for another program on this computer to watch (liveLink.cjs)
+  registerLiveLink(ipcMain, liveHost)
+  ipcMain.handle('livelink:linkState', () => liveLinkState())
+  ipcMain.handle('livelink:setLink', (event, on) => setLiveLink(appWindow(BrowserWindow.fromWebContents(event.sender)), on === true))
+  ipcMain.handle('livelink:newToken', () => newLiveToken())
   // The Inspector's USD import: a root layer the person picked, read with the layers and images beside it. USD layers
   // only, the one kind whose model is spread over its folder (editor/usdImport.ts)
   ipcMain.handle('model:readUsd', (_event, path) => (typeof path === 'string' && /\.(usd|usda|usdc)$/i.test(path) ? readModel(path) : { error: 'not a USD layer file' }))
@@ -1545,6 +1552,91 @@ async function setAgentDoor(win, on) {
   return agentDoorState()
 }
 
+// ── The live link (liveLink.cjs, docs/live-link.md) ──────────────────────────────────────────────
+// Read-only, off until Settings > Live link allows it, and every request carries a token: unlike the agent door it is
+// meant for other programs' pages too, so the token and not the origin is what lets one in.
+const LIVE_SETTING_FILE = join(app.getPath('userData'), 'live-link.json')
+const liveSetting = readLiveLinkSetting(LIVE_SETTING_FILE)
+let liveToken = liveSetting.token ?? newToken()
+// the person's answer, which a launch served by OIP_LIVE_PORT is not
+let liveAllowed = liveSetting.enabled
+const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken })
+const liveStart = liveLinkAtStartup({ env: process.env, isolated: app.commandLine.hasSwitch('user-data-dir'), saved: liveSetting.enabled, defaultPort: LIVE_DEFAULT_PORT })
+const liveHost = new LiveLinkHost({ version: app.getVersion() })
+/** the open link, { url, close }, or null while it is off */
+let liveLink = null
+
+function liveLinkState() {
+  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '' }
+}
+
+function broadcastLiveLink() {
+  const state = liveLinkState()
+  for (const w of appWindows()) w.webContents.send('livelink:linkChanged', state)
+}
+
+async function openLiveLink() {
+  if (liveLink) return {}
+  const started = await startLiveLink(liveHost, { port: liveStart.port, token: () => liveToken })
+  if (started.error) return { error: started.error }
+  liveLink = started
+  return {}
+}
+
+async function startLiveLinkAtLaunch() {
+  if (!liveStart.serve) return
+  const opened = await openLiveLink()
+  console.log(opened.error ? `[live] the live link is not served: ${opened.error}` : `[live] the live link is at ${liveLink.url}`)
+  // a token made this launch is the one a client is given, so it is kept
+  if (opened.error) return
+  rememberLiveLink()
+  broadcastLiveLink()
+}
+
+// As with the agent door, main asks the person itself: a page must not be able to open it on its own say.
+async function setLiveLink(win, on) {
+  if (!on) {
+    const link = liveLink
+    liveLink = null
+    if (link) await link.close()
+    liveAllowed = false
+    rememberLiveLink()
+    broadcastLiveLink()
+    return liveLinkState()
+  }
+  if (liveLink) return liveLinkState()
+  const opts = {
+    type: 'question',
+    title: 'Live Link',
+    message: 'Let other programs watch the program you run?',
+    detail:
+      'A program or a web page you give the token to can then see the names and values of your PLC program while the ' +
+      'simulation runs. It cannot change anything.\n\nThe simulation also goes on while this window is covered or ' +
+      'minimized, for as long as one is watching.',
+    buttons: ['Allow', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  }
+  const { response } = await (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+  if (response !== 0) return liveLinkState()
+  const opened = await openLiveLink()
+  if (opened.error) return { ...liveLinkState(), error: opened.error }
+  liveAllowed = true
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
+/** A new token, which whoever has the old one does not have: they are disconnected. */
+function newLiveToken() {
+  liveToken = newToken()
+  liveHost.endAll('the token was replaced')
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
 app.whenReady().then(() => {
   markLaunch('ready')
   // Electron grants every permission by default. Keep that for the app (pointer lock for walk mode, WebXR,
@@ -1558,6 +1650,7 @@ app.whenReady().then(() => {
   if (!packaged && process.env.DESKTOP_COI) enableCrossOriginIsolation()
   registerIpc()
   void startAgentDoor()
+  void startLiveLinkAtLaunch()
   // a promise either way, so a missing build reaches createWindow's error box instead of throwing here
   const url = prodMode ? Promise.resolve().then(prodUrl) : TARGET_URL
   appUrl = Promise.resolve(url)
@@ -1585,6 +1678,7 @@ app.whenReady().then(() => {
     lastAppWindow = owner
     const id = owner.webContents.id
     agentHost.focus(id)
+    liveHost.focus(id)
     if (menuWindowId === id) return
     menuWindowId = id
     lastEnabled = enabledByWindow.get(id) ?? {}

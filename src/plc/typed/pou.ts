@@ -15,7 +15,7 @@ import type { WatchRange, WatchShape } from '../../core/watchTable'
 import { Arena, watchKindOf } from './arena'
 import { blocksOver } from './blocks'
 import type { MotionChannel } from '../motionChannel'
-import { CLASS_FIELD, type Layouts, OWN_COPY, type PouLayout, type ScalarLayout, type TypeLayout, TypedUnsupported } from './layout'
+import { CLASS_FIELD, holdsInstance, type Layouts, OWN_COPY, type PouLayout, type ScalarLayout, type TypeLayout, TypedUnsupported } from './layout'
 
 /** What every typed POU of one program shares: its layouts, its arena (made once every POU has its region), where the
  *  globals are, and a runner per function block definition. */
@@ -844,7 +844,15 @@ export class TypedPou implements Pou {
   }
 
   rangesInto(out: WatchRange[], prefix: string, maxArray: number): void {
-    for (const f of this.layout.fields) if (!f.hidden && !f.ref && f.iface === undefined) planRanges(out, `${prefix}${f.name}`, f.layout, this.base + f.off, maxArray)
+    for (const f of this.layout.fields) {
+      if (f.hidden || f.ref || f.iface !== undefined) continue
+      const key = `${prefix}${f.name}`
+      // A variable that holds a block is one range: the block's inputs and variables are answered by name and not
+      // listed, and so is any long array beside them.
+      const shape = holdsInstance(f.layout) ? shapeOf(f.layout) : null
+      if (shape) out.push({ key, addr: this.base + f.off, shape })
+      else planRanges(out, key, f.layout, this.base + f.off, maxArray)
+    }
   }
 
   watchInto(out: Record<string, TagValue>, prefix: string, maxArray: number): void {
@@ -949,20 +957,20 @@ function planRanges(out: WatchRange[], key: string, layout: TypeLayout, addr: nu
 
 // one shape per layout: a range per element of an array of structures shares it, on the wire too
 const shapes = new WeakMap<TypeLayout, WatchShape | null>()
-/** What planLeaves would list under a place, as a shape (core/watchTable.ts); null when it would list nothing. */
+/** Every value under a place, as a shape (core/watchTable.ts): what planLeaves would list, and a function block's
+ *  outputs, inputs and own variables, which nothing writes but its body and its calls. Null when there are none. */
 function shapeOf(layout: TypeLayout): WatchShape | null {
   let shape = shapes.get(layout)
   if (shape !== undefined) return shape
   if (layout.kind === 'scalar') shape = layout.pointer ? null : { kind: watchKindOf(layout.scalar) }
   else if (layout.kind === 'struct') {
     const fields: { name: string; off: number; shape: WatchShape }[] = []
-    if (!layout.block && !layout.fb) {
-      for (const f of layout.fields) {
-        const s = !f.hidden && f.iface === undefined && !f.ref ? shapeOf(f.layout) : null
-        if (s) fields.push({ name: f.name, off: f.off, shape: s })
-      }
+    for (const f of layout.fields) {
+      const name = f.input ?? (f.hidden ? null : f.name)
+      const s = name !== null && f.iface === undefined && !f.ref ? shapeOf(f.layout) : null
+      if (s) fields.push({ name: name!, off: f.off, shape: s })
     }
-    shape = fields.length > 0 ? { fields } : null
+    shape = fields.length > 0 ? { fields, ...(layout.block || layout.fb ? { readOnly: true as const } : {}) } : null
   } else {
     const elem = shapeOf(layout.elem)
     shape = elem ? { dims: layout.dims.map((d, k) => ({ lo: d.lo, hi: d.hi, stride: layout.strides[k]! })), elem } : null

@@ -135,7 +135,8 @@ Computed once per definition ([typed/layout.ts](../src/plc/typed/layout.ts)), fr
 - **The globals**: one region, first after the guard. **A CONFIGURATION**: each program instance a region.
 - **A standard block** (TON, TOF, TP, R_TRIG, F_TRIG, CTU, CTD, CTUD and the typed counters, SR, RS): a record of its outputs, in the order the
   walker's objects list them, then its private state, hidden (a TON's `Q`, `ET`, then whether it runs and when it
-  started), then the inputs it keeps for a call that leaves them out, hidden too (a TON's `IN` and `PT`). An input
+  started), then the inputs it keeps for a call that leaves them out, hidden too (a TON's `IN` and `PT`). A hidden
+  field that keeps an input names it (`FieldLayout.input`), which is what the watch shows it by. An input
   the block already keeps as an edge's previous value (a trigger's `CLK`, a counter's `CU`) has no field of its own.
   They are re-implemented over the arena ([typed/blocks.ts](../src/plc/typed/blocks.ts)); runtime.ts's
   objects remain the walker's, so the oracle compares two implementations of each.
@@ -206,6 +207,11 @@ The editor reads a running program's values from a copy of the arena, not from a
   looks names up in its own index of the keys asks `watchElementKey` when the index misses, and `watchElementsUnder`
   for the first values under such an array (the Watch dock's rows). The elements are never listed, so nothing that
   walks the keys pays for them. When a program and its globals declare the same name, the program's is the one read. A table that travels as an object does not hold them.
+- **Function blocks.** An instance's outputs are keys. Its inputs, its own variables and the blocks inside it are not,
+  and neither is a block inside an array or a structure. They are in the memory already, so a variable that holds a
+  block is a range too, and the table answers them by name (`table['Fill.PT']`, `table['Zones[3].Timer.Q']`) at no cost
+  to a scan. A shape that is a block's is `readOnly`: a write by such a name reaches nothing, so the editor refuses it
+  and a force (`watchReadOnly`). Gated by `blockWatch.test.ts`.
 - **Where a table still travels.** A program on the walker, and several simulated controllers in one run (their
   tables are merged by name).
 

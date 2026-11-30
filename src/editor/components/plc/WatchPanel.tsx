@@ -16,7 +16,7 @@ import { ContextMenu, type MenuItem } from '../inspector/menu'
 import { canEditDisplay, displayedValues, displayListFull, setDisplayed } from '../../program/displayValues'
 import { MAX_DISPLAY_VALUES } from '../../../core/scene/sceneDisplay'
 import { defineMessages, t } from '../../../core/i18n'
-import { isWideDigits, watchKeysOf } from '../../../core/watchTable'
+import { isWideDigits, watchKeysOf, watchReadOnly } from '../../../core/watchTable'
 
 const M = defineMessages('plcWatch', {
   scanProgram: 'Scan: last {last}, average {avg}, max {max}, every {interval}',
@@ -356,9 +356,10 @@ export function WatchPanel({ store, state, controller }: WatchPanelProps): React
       return next
     })
   }
+  const isReadOnly = (key: string | null): boolean => key !== null && !!controller?.plcWatch && watchReadOnly(controller.plcWatch, key)
   // Force holds the value the row shows; Release gives it back to the program. Only for a value a write can change.
   const forceButton = (name: string, key: string | null, value: TagValue | undefined): ReactElement | null => {
-    if (!writable || key === null || !controller || value === undefined || typeof value === 'string') return null
+    if (!writable || key === null || !controller || value === undefined || typeof value === 'string' || isReadOnly(key)) return null
     const held = key in forces
     return (
       <button
@@ -462,7 +463,7 @@ export function WatchPanel({ store, state, controller }: WatchPanelProps): React
                         {t(attached ? M.notInProgram : M.noValue)}
                       </td>
                     ) : (
-                      <ValueCell name={r.name} rowKey={r.key} value={r.value} type={type} live={writable} flash={flashing(r.key)} forced={r.key !== null && r.key in forces} controller={controller} onError={setError} />
+                      <ValueCell name={r.name} rowKey={r.key} value={r.value} type={type} live={writable && !isReadOnly(r.key)} flash={flashing(r.key)} forced={r.key !== null && r.key in forces} controller={controller} onError={setError} />
                     )}
                     <td className="plc-watch-type ld-vars-dim" data-testid="plc-watch-type">
                       {type ?? ''}
@@ -482,7 +483,7 @@ export function WatchPanel({ store, state, controller }: WatchPanelProps): React
                       return (
                         <tr key={m.key} data-testid="plc-watch-member" data-name={m.key}>
                           <td className="plc-watch-name plc-watch-member">{m.key}</td>
-                          <ValueCell name={m.key} rowKey={m.key} value={m.value} type={mType} live={writable} flash={flashing(m.key)} forced={m.key in forces} controller={controller} onError={setError} />
+                          <ValueCell name={m.key} rowKey={m.key} value={m.value} type={mType} live={writable && !isReadOnly(m.key)} flash={flashing(m.key)} forced={m.key in forces} controller={controller} onError={setError} />
                           <td className="plc-watch-type ld-vars-dim">{mType ?? ''}</td>
                           {wiredCell(m.key, m.key)}
                           <td className="plc-watch-actions">{forceButton(m.key, m.key, m.value)}</td>

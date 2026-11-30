@@ -3,7 +3,9 @@ import { markKeySet } from '../../core/watchKeys'
 import type { TagValue } from '../../plc'
 import { forceKeyOf } from './plcForces'
 import { resolveWatch } from './plcWatchList'
-import { keysByUpper } from './stLang'
+import { memoryTable } from '../../core/watchTable'
+import { compile } from '../../plc/interpreter'
+import { imageKey, keysByUpper } from './stLang'
 
 // A running program's table is a new object on every send, with the same keys (core/watchKeys.ts). What these readers
 // derive from the keys must be built once per key set: on a large program each listing of the keys is hundreds of
@@ -83,5 +85,17 @@ describe('readers of the value table list its keys once per key set', () => {
     // a reloaded program: another key set, with a key the old index never had
     const reloaded = counted({ 'Line.Go': true }, {}, count)
     expect(keysByUpper(reloaded).get('LINE.GO')).toBe('Line.Go')
+  })
+
+  it("finds a function block's input for the text, under the name as spelled only", () => {
+    const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s);')
+    program.scan(0.1)
+    const plan = program.watchPlan!()!
+    const table = memoryTable(plan.layout, plan.memory.slice(0))
+    expect([imageKey(table, 'FILL.PT'), imageKey(table, 'FILL.Q'), imageKey(table, 'ZONES[2].PT')]).toEqual(['Fill.PT', 'Fill.Q', 'Zones[2].PT'])
+    expect([imageKey(table, 'PT'), imageKey(table, 'FILL.START'), imageKey(table, 'BITS.3'), imageKey(table, 'FILL')]).toEqual([null, null, null, null])
+    const one = compile('PROGRAM P\nVAR Fill : TON; END_VAR\nFill(IN := TRUE, PT := T#1s);\nEND_PROGRAM\nCONFIGURATION C\nTASK k(INTERVAL := T#20ms, PRIORITY := 1);\nPROGRAM A WITH k : P;\nEND_CONFIGURATION').watchPlan!()!
+    const other = memoryTable(one.layout, one.memory.slice(0))
+    expect([imageKey(other, 'A.FILL.PT'), imageKey(other, 'FILL.PT')]).toEqual(['A.Fill.PT', null])
   })
 })

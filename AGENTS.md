@@ -210,7 +210,7 @@ eslint enforces both.
   ([core/watchTable.ts](src/core/watchTable.ts), docs/plc-typed-storage.md "The watch table"). `table[key]` and
   `key in table` are fine. Never `Object.keys`, `Object.entries`, spread or `for..in` one: a large program holds
   half a million values. Use `watchKeysOf` / `forEachWatchValue` / `watchKeyCount` / `overlayTable`, and
-  `withWatchValue` to show a written value. Keep what you derive from the keys per key set (`keySetOf`,
+  `withWatchValue` to show a written value. A block's inputs and own variables are answered by name and not listed. Keep what you derive from the keys per key set (`keySetOf`,
   core/watchKeys.ts), since the table is a new object on every send. Gated by `largeWatchBudget.test.ts` and
   `watchPlan.test.ts`.
 - **Two I/O binding rules are ours, not IEC's** ([src/plc/DEVICE-IO.md](src/plc/DEVICE-IO.md)): the first PLC scan

@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { memoryTable } from '../../core/watchTable'
+import { compile } from '../../plc/interpreter'
 import { announceDroppedForces, forcePlcValue, keptForces, ProgramState, releasePlcForces, togglePlcBit, writePlcValue, type PlcWriteDeps } from './program'
 
 // The controller's side of forcing (controller/program.ts): what a write to a forced variable does, and which forces
@@ -109,5 +111,22 @@ describe('64-bit values, controller side', () => {
     // bit 63 would take the held word past what a force carries: the force stays as it is
     expect(togglePlcBit(d, 'Mask.63')).toBe(true)
     expect(d.ec.sim.forces).toEqual({ Mask: 2 ** 35 + 1 })
+  })
+
+  it("refuses to write, force or toggle a function block's value, which no write reaches", () => {
+    const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s);')
+    program.scan(0.1)
+    const plan = program.watchPlan!()!
+    const table = memoryTable(plan.layout, plan.memory.slice(0))
+    const d = deps(table as Record<string, number | boolean>)
+    for (const key of ['Fill.PT', 'Fill.ET', 'Fill.ET.0', 'Zones[2].PT']) {
+      expect(writePlcValue(d, key, '1'), key).toMatch(/inside a function block/)
+      expect(forcePlcValue(d, key), key).toMatch(/inside a function block/)
+      expect(forcePlcValue(d, key, '1'), key).toMatch(/inside a function block/)
+    }
+    expect([togglePlcBit(d, 'Fill.IN'), togglePlcBit(d, 'Fill.Q'), togglePlcBit(d, 'Fill.ET.0')]).toEqual([false, false, false])
+    expect([d.writes, d.ec.sim.forces]).toEqual([[], {}])
+    expect(writePlcValue(d, 'Bits', '3')).toBeNull()
+    expect(forcePlcValue(d, 'Nope')).toMatch(/not a value/)
   })
 })

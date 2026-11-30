@@ -58,18 +58,20 @@ export interface WatchLayout {
   keys: string[]
   addrs: Uint32Array
   kinds: Uint8Array
-  /** The arrays too long to list (plc/pou.ts WATCH_ARRAY_MAX). Their elements are not in `keys`: a table answers one
-   *  by name, from the array's shape, when it is asked. */
+  /** The arrays too long to list (plc/pou.ts WATCH_ARRAY_MAX), and the variables that hold a function block. What
+   *  `keys` leaves out of them (the elements, a block's inputs and own variables) a table answers by name, from the
+   *  shape, when it is asked. */
   ranges?: WatchRange[]
 }
 
-/** What a place of an unlisted array holds: one value (its WATCH_KIND), a structure's fields, or an array. */
+/** What a place of a range holds: one value (its WATCH_KIND), a structure's fields, or an array. `readOnly`: a function
+ *  block's instance, whose values only its body and its calls set. */
 export type WatchShape =
   | { kind: number }
-  | { fields: readonly { name: string; off: number; shape: WatchShape }[] }
+  | { fields: readonly { name: string; off: number; shape: WatchShape }[]; readOnly?: true }
   | { dims: readonly { lo: number; hi: number; stride: number }[]; elem: WatchShape }
 
-/** One array left out of a layout's keys: the key its elements are written under (`Main.Big`), and where it starts. */
+/** One variable not listed whole in a layout's keys: the key its values are under (`Main.Big`), and where it starts. */
 export interface WatchRange {
   key: string
   addr: number
@@ -90,6 +92,8 @@ interface WatchSource {
   elementsUnder?(name: string, max: number): { keys: string[]; more: number } | null
   /** whether `key` is one of `keys`, when the source can say without searching them ({@link watchLists}) */
   lists?(key: string): boolean
+  /** whether `name` is inside a function block ({@link watchReadOnly}) */
+  readOnly?(name: string): boolean
   /** every value of an unlisted array of single values into `out` ({@link readUnlistedArray}) */
   readArray?(name: string, out: WatchValue[]): boolean
 }
@@ -117,23 +121,38 @@ function rangeIndexOf(layout: WatchLayout): { roots: Map<string, WatchRange>; ta
 /** Where the unlisted element `name` is: its key as the table spells it, its address and its kind. Names compare
  *  without case, as the engine resolves them. `tails`: also a name written without its program instance, when one
  *  instance holds it. Null when `name` is no single value of a range. */
-function locate(layout: WatchLayout, name: string, tails: boolean): { key: string; addr: number; kind: number } | null {
+function locate(layout: WatchLayout, name: string, tails: boolean): { key: string; addr: number; kind: number; readOnly: boolean } | null {
   const at = placeOf(layout, name, tails)
-  return at && 'kind' in at.shape ? { key: at.key, addr: at.addr, kind: at.shape.kind } : null
+  return at && 'kind' in at.shape ? { key: at.key, addr: at.addr, kind: at.shape.kind, readOnly: at.readOnly } : null
 }
 
-/** Where `name` is in a range, whatever it holds: an unlisted array itself, one of its elements, a member of one. */
-function placeOf(layout: WatchLayout, name: string, tails: boolean): { key: string; addr: number; shape: WatchShape } | null {
+interface Found {
+  key: string
+  addr: number
+  shape: WatchShape
+  /** it is inside a function block */
+  readOnly: boolean
+}
+
+/** Where `name` is in a range, whatever it holds: the variable itself, one of its elements, a member of one. */
+function placeOf(layout: WatchLayout, name: string, tails: boolean): Found | null {
   if (!layout.ranges || layout.ranges.length === 0) return null
   const ix = rangeIndexOf(layout)
   const upper = name.toUpperCase()
-  const rangeAt = (head: string): WatchRange | undefined => ix.roots.get(head) ?? ((tails ? ix.tails.get(head) : undefined) || undefined)
-  for (let at = upper.indexOf('['); at > 0; at = upper.indexOf('[', at + 1)) {
-    const range = rangeAt(upper.slice(0, at))
+  // The name as written first: a variable's name without its instance (`Line`) may also be another instance's name.
+  return under(ix.roots, upper, name) ?? (tails ? under(ix.tails, upper, name) : null)
+}
+
+/** {@link placeOf} in one index: the range is under the name up to one of its dots or brackets, or the whole of it. */
+function under(ranges: ReadonlyMap<string, WatchRange | null>, upper: string, name: string): Found | null {
+  for (let at = 1; at < upper.length; at++) {
+    const c = upper.charCodeAt(at)
+    if (c !== 46 && c !== 91) continue // a dot, a bracket
+    const range = ranges.get(upper.slice(0, at))
     if (range) return descend(range, name.slice(at))
   }
-  const whole = rangeAt(upper)
-  return whole ? { key: whole.key, addr: whole.addr, shape: whole.shape } : null
+  const whole = ranges.get(upper)
+  return whole ? descend(whole, '') : null
 }
 
 /** how many values a shape holds */
@@ -161,8 +180,9 @@ function keysUnder(out: string[], key: string, shape: WatchShape, max: number): 
   }
 }
 
-function descend(range: WatchRange, rest: string): { key: string; addr: number; shape: WatchShape } | null {
+function descend(range: WatchRange, rest: string): Found | null {
   let shape = range.shape
+  let readOnly = 'fields' in shape && shape.readOnly === true
   let addr = range.addr
   let key = range.key
   let i = 0
@@ -193,8 +213,9 @@ function descend(range: WatchRange, rest: string): { key: string; addr: number; 
       shape = field.shape
       i = end
     } else return null // text after a value: one bit of a word, which its reader takes from the word
+    if ('fields' in shape && shape.readOnly) readOnly = true
   }
-  return { key, addr, shape }
+  return { key, addr, shape, readOnly }
 }
 
 // the position of each key of a layout, built when a key is first looked up and kept for the program's life
@@ -264,7 +285,12 @@ class MemorySource implements WatchSource {
   }
 
   elementKey(name: string): string | null {
-    return locate(this.#layout, name, true)?.key ?? null
+    const key = locate(this.#layout, name, true)?.key
+    return key !== undefined && !this.lists(key) ? key : null
+  }
+
+  readOnly(name: string): boolean {
+    return locate(this.#layout, name, true)?.readOnly ?? false
   }
 
   elementsUnder(name: string, max: number): { keys: string[]; more: number } | null {
@@ -298,7 +324,7 @@ class MemorySource implements WatchSource {
   put(key: string, value: WatchValue): boolean {
     const i = indexOf(this.#layout).get(key)
     const at = i === undefined ? locate(this.#layout, key, false) : null
-    if (i === undefined && !at) return false
+    if (i === undefined && (!at || at.readOnly)) return false
     const addr = at ? at.addr : this.#layout.addrs[i!]!
     const kind = at ? at.kind : this.#layout.kinds[i!]!
     if (kind === WATCH_KIND.I64 || kind === WATCH_KIND.U64) {
@@ -392,6 +418,10 @@ class OverlaySource implements WatchSource {
   readArray(name: string, out: WatchValue[]): boolean {
     return readUnlistedArray(this.over, name, out)
   }
+
+  readOnly(name: string): boolean {
+    return watchReadOnly(this.over, name)
+  }
 }
 
 const SOURCE = Symbol('watch source')
@@ -449,6 +479,12 @@ class LazySource implements WatchSource {
   }
   elementKey(name: string): string | null {
     return watchElementKey(this.#built(), name)
+  }
+  elementsUnder(name: string, max: number): { keys: string[]; more: number } | null {
+    return watchElementsUnder(this.#built(), name, max)
+  }
+  readOnly(name: string): boolean {
+    return watchReadOnly(this.#built(), name)
   }
   readArray(name: string, out: WatchValue[]): boolean {
     return readUnlistedArray(this.#built(), name, out)
@@ -508,17 +544,23 @@ export function watchLists(table: Readonly<Record<string, WatchValue>>, key: str
   return source.lists ? source.lists(key) : source.keys.includes(key)
 }
 
+/** Is `name` inside a function block (`Fill.PT`, `Zones[3].Timer.Q`)? Its body and its calls set those, so a write or
+ *  a force does not reach one. A table that is a plain object does not know, and says no. */
+export function watchReadOnly(table: Readonly<Record<string, WatchValue>>, name: string): boolean {
+  return sources.get(table)?.readOnly?.(name) ?? false
+}
+
 /** The table's key for `name` when `name` is a value the table answers but does not list: an element of an array too
- *  long to list (`Big[700]`, `Recs[900].Ok`). The name may be in any case, and without the program instance its
+ *  long to list (`Big[700]`, `Recs[900].Ok`), or an input or variable of a function block (`Fill.PT`). The name may be in any case, and without the program instance its
  *  variable is under when one instance holds it. Null for anything else, a listed key included: a reader looks a name
  *  up in its own index of the keys first, and asks here when that misses. */
 export function watchElementKey(table: Readonly<Record<string, WatchValue>>, name: string): string | null {
   return sources.get(table)?.elementKey?.(name) ?? null
 }
 
-/** The values under `name` that the table answers but does not list, when `name` is an array too long to list, one
- *  of its elements or a structure inside one: the first `max` keys in the order a listed array's are, and how many
- *  more there are. Null for anything else. `name` is read as {@link watchElementKey} reads one. */
+/** The values under `name` when not all of them are listed: an array too long to list, one of its elements, a structure
+ *  inside one, or a variable that holds a function block. The first `max` keys in the order a listed array's are, and
+ *  how many more there are. Null for anything else. `name` is read as {@link watchElementKey} reads one. */
 export function watchElementsUnder(table: Readonly<Record<string, WatchValue>>, name: string, max: number): { keys: string[]; more: number } | null {
   return sources.get(table)?.elementsUnder?.(name, max) ?? null
 }

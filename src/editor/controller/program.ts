@@ -4,7 +4,7 @@
 // and the link-side hooks come in as narrow dependencies (ProgramDeps).
 
 import { controllerOf, controllerTag, partsForController } from '../../core/io/controllerTag'
-import { isWideDigits, lazyTable, watchBit } from '../../core/watchTable'
+import { isWideDigits, lazyTable, watchBit, watchReadOnly } from '../../core/watchTable'
 import type { SceneJSON } from '../../core/types'
 import type { PlcFault, SimClient } from '../../sim/client'
 import { commsTags, ControllerError, controllerRuns, LocalPlcLink, runnableSource, StError, unhandledProgramTags } from '../../plc'
@@ -464,9 +464,16 @@ function currentValue(watch: Readonly<Record<string, TagValue>> | null, key: str
   return watch?.[key] ?? (bit ? watchBit(word, Number(bit[2])) : undefined)
 }
 
+/** Is `key`, or the word it is a bit of, inside a function block? A write by that name reaches nothing. */
+function insideBlock(watch: Readonly<Record<string, TagValue>> | null, key: string): boolean {
+  return watch !== null && (watchReadOnly(watch, key) || watchReadOnly(watch, key.replace(/\.[0-9]+$/, '')))
+}
+const blockRefusal = (key: string): string => `'${key}' is inside a function block, which sets it itself`
+
 export function togglePlcBit(deps: PlcWriteDeps, key: string): boolean {
   const { ec } = deps
   const watch = ec.plcProgramWatch
+  if (insideBlock(watch, key)) return false
   const cur = watch?.[key]
   // `Status.3`: one bit of a word. The watch holds the word, so the bit is read out of it here and
   // the write goes by the bit's own name, which the program's setInput understands (interpreter.ts)
@@ -492,6 +499,7 @@ function parsePlcValue(watch: Readonly<Record<string, TagValue>> | null, key: st
   if (!watch) return { error: 'The program is not running' }
   const cur = currentValue(watch, key)
   if (cur === undefined) return { error: `'${key}' is not a value of the running program` }
+  if (insideBlock(watch, key)) return { error: blockRefusal(key) }
   const t = text.trim()
   if (typeof cur === 'boolean') {
     if (/^(1|true|on)$/i.test(t)) return { value: true }
@@ -537,6 +545,7 @@ export function forcePlcValue(deps: PlcWriteDeps, key: string, text?: string): s
     if (!watch) return 'The program is not running'
     const cur = currentValue(watch, key)
     if (cur === undefined) return `'${key}' is not a value of the running program`
+    if (insideBlock(watch, key)) return blockRefusal(key)
     if (isWideDigits(cur)) return `'${key}' is past 2^53, and a force holds a value that is exact only up to there`
     if (typeof cur === 'string') return 'Text is set in the declaration, not while running'
     value = cur

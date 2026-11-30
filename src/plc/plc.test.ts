@@ -299,7 +299,7 @@ empty := c.Q; n := c.CV;`
     expect(p.watch['t.ET']).toBeCloseTo(500, 5) // ET is TIME, so milliseconds
     for (let k = 0; k < 6; k++) p.scan(0.1)
     expect(p.watch['t.Q']).toBe(true) // >= 1s
-    expect('t.IN' in p.watch).toBe(false) // inputs aren't retained on the instance
+    expect('t.IN' in p.watch).toBe(false) // an input is answered by name, not listed (blockWatch.test.ts)
   })
 })
 

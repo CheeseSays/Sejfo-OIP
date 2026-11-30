@@ -359,6 +359,27 @@ export function keysByUpper(values: Readonly<Record<string, TagValue>>): Map<str
   return m
 }
 
+// per key set: the names asked of the table, upper-cased, and the keys it gave for them
+const askedKeys = new WeakMap<object, Map<string, string | null>>()
+/** The image's key for a name, in any case. One that is not among the keys (an element of an array too long to list, a
+ *  function block's input) is asked of the table, and taken only under the name as it is spelled.
+ *  @internal exported for watchKeySetReaders.test.ts */
+export function imageKey(values: Readonly<Record<string, TagValue>>, name: string): string | null {
+  const upper = name.toUpperCase()
+  const listed = keysByUpper(values).get(upper)
+  if (listed !== undefined) return listed
+  if (!/[.[]/.test(upper)) return null
+  const set = keySetOf(values)
+  let asked = askedKeys.get(set)
+  if (!asked) askedKeys.set(set, (asked = new Map()))
+  let key = asked.get(upper)
+  if (key === undefined) {
+    const found = watchElementKey(values, name)
+    asked.set(upper, (key = found !== null && found.toUpperCase() === upper ? found : null))
+  }
+  return key
+}
+
 /** has the image any value (without listing its keys) */
 function hasValues(values: Readonly<Record<string, TagValue>>): boolean {
   return !watchIsEmpty(values)
@@ -503,11 +524,10 @@ const watchField = StateField.define<LiveImage>({
       const types = docTypes(state.doc)
       const refs = docValueRefs(state.doc)
       const { keys, shared } = docWatchKeys(state.doc, live)
-      const upper = keysByUpper(values)
       for (let i = 0; i < refs.length; i++) {
         const want = keys[i]
-        const key = want == null ? undefined : upper.get(want.toUpperCase())
-        if (key !== undefined) ranges.push(Decoration.widget({ widget: new ValueWidget(values[key]!, refType(types, refs[i]!.name)), side: 1 }).range(refs[i]!.to))
+        const key = want == null ? null : imageKey(values, want)
+        if (key !== null) ranges.push(Decoration.widget({ widget: new ValueWidget(values[key]!, refType(types, refs[i]!.name)), side: 1 }).range(refs[i]!.to))
       }
       for (const program of shared) {
         if (program.start > state.doc.length) continue
@@ -524,11 +544,9 @@ function untakenMarks(view: EditorView): DecorationSet {
   if (!hasValues(values)) return Decoration.none
   const { branches } = docWatchKeys(view.state.doc, live)
   if (!branches) return Decoration.none
-  const upper = keysByUpper(values)
-  // (an element of an array too long to be among the keys is asked of the table: core/watchTable.ts)
   const read = (name: string): TagValue | undefined => {
-    const key = upper.get(name) ?? (name.includes('[') ? watchElementKey(values, name) : null)
-    return key == null ? undefined : values[key]
+    const key = imageKey(values, name)
+    return key === null ? undefined : values[key]
   }
   const length = view.state.doc.length
   const spans = untakenSpans(branches, read, view.viewport.from, view.viewport.to).filter((span) => span.to <= length)

@@ -5,7 +5,7 @@
 
 import { useEffect, useState } from 'react'
 import { keySetOf } from '../../core/watchKeys'
-import { isWatchWord, watchElementKey, watchKeysOf } from '../../core/watchTable'
+import { isWatchWord, watchElementKey, watchKeysOf, watchReadOnly } from '../../core/watchTable'
 import type { TagValue } from '../../plc'
 import { deviceTags, devicesForTag, type DeviceTags, type DeviceTagUse, type TaggedPart } from '../../plc/bindings'
 
@@ -63,17 +63,19 @@ function aliasTarget(tag: string, aliases: Aliases | undefined): string {
  * the link binds it, by its exact name or the link's own alias for it (never by a suffix guess: a struct field or one
  * of two instances that happens to end in the name is not what the part reads). One bit of a word (`Status.3`) is its
  * word's key and the bit. Null when there is none to force: stopped, an empty field, a direct address such as %IX0.0
- * (no program variable), a name the program does not bind, or a STRING (which cannot be forced).
+ * (no program variable), a name the program does not bind, a STRING (which cannot be forced), or a function block's
+ * value (which only the block and its calls set).
  */
 export function forceKeyOf(tag: string, watch: Readonly<Record<string, TagValue>> | null | undefined, aliases?: Aliases): string | null {
   const t = tag.trim()
   if (!watch || t === '' || t.startsWith('%')) return null
   const name = aliasTarget(t, aliases)
   const key = upperKey(watch, name)
+  if (watchReadOnly(watch, key ?? name)) return null
   if (key !== undefined) return typeof watch[key] === 'string' ? null : key
   const bit = /^(.+)\.([0-9]+)$/.exec(name)
   const word = bit ? upperKey(watch, bit[1]!) : undefined
-  return word !== undefined && isWatchWord(watch[word]) && Number(bit![2]) < 64 ? `${word}.${bit![2]}` : null
+  return word !== undefined && !watchReadOnly(watch, word) && isWatchWord(watch[word]) && Number(bit![2]) < 64 ? `${word}.${bit![2]}` : null
 }
 
 /**

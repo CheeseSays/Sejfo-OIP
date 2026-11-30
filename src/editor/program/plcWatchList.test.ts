@@ -140,4 +140,14 @@ Wide[1].Grid[2,0] := 9;`)
     expect(whole.members[0]!.key).toBe('Wide[0].Ok')
     expect(whole.more).toBe(5000 - MAX_MEMBERS)
   })
+
+  it('shows a function block with its inputs, and a block in an array', () => {
+    const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s);')
+    program.scan(0.1)
+    const plan = program.watchPlan!()!
+    const table = memoryTable(plan.layout, plan.memory.slice(0))
+    expect(resolveWatch('fill', table).members.map((m) => [m.key, m.value])).toEqual([['Fill.Q', false], ['Fill.ET', 0], ['Fill.IN', true], ['Fill.PT', 5000]])
+    expect(resolveWatch('FILL.pt', table)).toMatchObject({ key: 'Fill.PT', value: 5000 })
+    expect(resolveWatch('Zones[2].pt', table)).toMatchObject({ key: 'Zones[2].PT', value: 2000 })
+  })
 })

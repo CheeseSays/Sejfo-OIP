@@ -148,6 +148,17 @@ export function editStack(s: EditorState): EditTarget[] {
   return t ? [t] : []
 }
 
+/**
+ * What a linked-folder error is, for the banner's buttons (FolderLinkBanner.tsx):
+ * - `retry`: the folder could not be reached, read or written, which can clear on its own (a drive remounted).
+ * - `broken`: the folder's changes do not make a project (a file half-written, or a mistake). The app's copy is
+ *   intact, so it can be written over them.
+ * - `splitOff`: the folder became an older multi-scene project, which reopening it splits.
+ * - `noFolder`: the project could not be given its first folder; there is nothing to unlink.
+ * - null: any other error; Unlink is the only way out offered.
+ */
+export type FolderErrorKind = 'retry' | 'broken' | 'splitOff' | 'noFolder' | null
+
 export interface EditorState {
   scene: SceneJSON
   /**
@@ -415,6 +426,8 @@ export interface EditorState {
    *  Sticky like {@link autosaveError}: the folder is the source of truth while linked, so a failed
    *  read means what is on screen no longer matches the disk, and that must not be missable. */
   folderError: string | null
+  /** What kind of failure {@link folderError} is, so the banner offers the way out that fits (FolderErrorKind). */
+  folderErrorKind: FolderErrorKind
   /** non-fatal note about the linked folder (files it holds that project.json never references).
    *  Separate from folderError: a warning must never gate the link the way an error does. */
   folderNote: string | null
@@ -434,6 +447,10 @@ export interface EditorState {
   /** Files changed both here and in that folder since the two last agreed, differently. While set, the
    *  folder is neither written nor read; the banner asks which version to keep. */
   folderConflict: string[] | null
+  /** Files the folder changed while the project is shared. A load would replace the project under the room, so
+   *  they are not loaded, and the folder is neither written nor read until the banner's choice: stop sharing (the
+   *  sync then takes them as usual) or overwrite them with the shared project. */
+  folderHeldWhileShared: string[] | null
   /** what an explicit Save did, and where the work is: "Saved", "Saved in this browser", "Saved as a
    *  folder" (auto-dismissed). editor/project/saveProject.ts, and the desktop folder flows. */
   saveNotice: Notice | null
@@ -539,10 +556,12 @@ export function initialEditorState(scene: SceneJSON | undefined, stProgram: stri
     testCount: 0,
     linkedFolder: null,
     folderError: null,
+    folderErrorKind: null,
     folderNote: null,
     pausedFolder: null,
     folderPath: null,
     folderConflict: null,
+    folderHeldWhileShared: null,
     saveNotice: null,
   }
 }

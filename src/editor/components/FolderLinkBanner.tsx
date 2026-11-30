@@ -1,4 +1,5 @@
 import { defineMessages, t } from '../../core/i18n'
+import type { FolderErrorKind } from '../store/storeState'
 
 const M = defineMessages('folderLink', {
   notInSync: '⚠ Folder not in sync',
@@ -22,7 +23,28 @@ const M = defineMessages('folderLink', {
   reconnect: 'Reconnect',
   forget: 'Forget folder',
   ignoredTitle: 'Some files were ignored',
+  heldTitle: '⚠ Folder changed while shared',
+  held: {
+    one: 'This file changed in the folder "{folder}": {files}. It is not loaded while the project is shared, and edits made here are not saved to the folder until you choose.',
+    other:
+      'These files changed in the folder "{folder}": {files}. They are not loaded while the project is shared, and edits made here are not saved to the folder until you choose.',
+  },
+  stopSharing: 'Stop sharing',
+  stopSharingRunning: 'Stop the simulation first',
+  overwrite: 'Overwrite folder',
+  overwriteTip: 'Replace those files with the shared version. The folder changes are lost.',
+  overwriteBrokenTip: "Replace the folder's changed files with the project as it is here. The folder changes are lost.",
+  retry: 'Try again',
+  reopen: 'Reopen and split',
+  chooseFolder: 'Choose folder…',
+  appOnly: 'Keep in app only',
 })
+
+/** the first three paths, and how many more */
+function fileList(paths: readonly string[]): string {
+  const listed = paths.slice(0, 3).join(', ')
+  return paths.length > 3 ? t(M.moreFiles, { list: listed, count: paths.length - 3 }) : listed
+}
 
 /**
  * Sticky banner for the linked folder's states: it could not be read, it is remembered but waiting on
@@ -39,15 +61,31 @@ const M = defineMessages('folderLink', {
 export function FolderLinkBanner({
   folder,
   error,
+  errorKind = null,
   note = null,
   paused = null,
   conflict = null,
+  heldWhileShared = null,
+  canStopSharing = false,
   onResolve,
   onReconnect,
+  onStopSharing,
+  onOverwrite,
+  onRetry,
+  onOverwriteBroken,
+  onReopen,
+  onChooseFolder,
   onUnlink,
 }: {
   folder: string | null
   error: string | null
+  /** what kind of failure `error` is, which picks its buttons (storeState.ts FolderErrorKind). A kind whose handler
+   *  is not passed (reopening needs the desktop) shows only the Unlink button. */
+  errorKind?: FolderErrorKind
+  onRetry?: () => void
+  onOverwriteBroken?: () => void
+  onReopen?: () => void
+  onChooseFolder?: () => void
   /**
    * A non-fatal note about the last load - today, files the manifest does not reference, which
    * therefore did nothing. Shown only when there is no error, because an error is the bigger problem
@@ -75,25 +113,74 @@ export function FolderLinkBanner({
    */
   conflict?: string[] | null
   onResolve?: (side: 'disk' | 'mine') => void
+  /**
+   * Files the folder changed while the project is shared (projectFolderSync.ts). They are not loaded, and the folder
+   * is not written, until the user stops sharing (the sync then loads them) or overwrites them with the shared
+   * version. Unlink is not offered: it fixes neither side, and a shared project cannot link a folder again.
+   */
+  heldWhileShared?: string[] | null
+  /** Stop sharing is possible now (the `file.stopSharing` command's enablement: not while running) */
+  canStopSharing?: boolean
+  onStopSharing?: () => void
+  onOverwrite?: () => void
   onReconnect?: () => void
   onUnlink: () => void
 }) {
   if (error) {
+    const action = (label: string, run: (() => void) | undefined, tip?: string) =>
+      run && (
+        <button type="button" className="autosave-banner-action" title={tip} onClick={run}>
+          {label}
+        </button>
+      )
     return (
-      <div className="autosave-banner" role="alert">
+      <div className="autosave-banner" role="alert" data-testid="folder-error" data-kind={errorKind ?? undefined}>
         {/* "in sync", not "loading": the project and the folder are synced both ways, so a failed
             write is as much a reason as a failed read */}
         <span className="autosave-banner-title">{t(M.notInSync)}</span>
         <span className="autosave-banner-body">{folder !== null ? t(M.inFolder, { folder, text: error }) : error}</span>
-        <button type="button" className="autosave-banner-action" onClick={onUnlink}>
-          {t(M.unlink)}
-        </button>
+        {errorKind === 'retry' && action(t(M.retry), onRetry)}
+        {errorKind === 'broken' && action(t(M.overwrite), onOverwriteBroken, t(M.overwriteBrokenTip))}
+        {errorKind === 'splitOff' && action(t(M.reopen), onReopen)}
+        {errorKind === 'noFolder' ? (
+          <>
+            {action(t(M.chooseFolder), onChooseFolder)}
+            {action(t(M.appOnly), onUnlink)}
+          </>
+        ) : (
+          action(t(M.unlink), onUnlink)
+        )}
+      </div>
+    )
+  }
+  if (heldWhileShared && heldWhileShared.length > 0) {
+    return (
+      <div className="autosave-banner" role="alert" data-testid="folder-held-while-shared">
+        <span className="autosave-banner-title">{t(M.heldTitle)}</span>
+        <span className="autosave-banner-body">
+          {t(M.held, { count: heldWhileShared.length, folder: folder ?? '', files: fileList(heldWhileShared) })}
+        </span>
+        {onStopSharing && (
+          <button
+            type="button"
+            className="autosave-banner-action"
+            disabled={!canStopSharing}
+            title={canStopSharing ? undefined : t(M.stopSharingRunning)}
+            onClick={onStopSharing}
+          >
+            {t(M.stopSharing)}
+          </button>
+        )}
+        {onOverwrite && (
+          <button type="button" className="autosave-banner-action" title={t(M.overwriteTip)} onClick={onOverwrite}>
+            {t(M.overwrite)}
+          </button>
+        )}
       </div>
     )
   }
   if (conflict && conflict.length > 0) {
-    const listed = conflict.slice(0, 3).join(', ')
-    const shown = conflict.length > 3 ? t(M.moreFiles, { list: listed, count: conflict.length - 3 }) : listed
+    const shown = fileList(conflict)
     return (
       <div className="autosave-banner" role="alert" data-testid="folder-conflict">
         <span className="autosave-banner-title">{t(M.conflictTitle)}</span>

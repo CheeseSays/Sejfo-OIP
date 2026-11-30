@@ -8,6 +8,8 @@ import {
   detachProjectFolder,
   flushFolderSyncNow,
   noteForUnreferenced,
+  overwriteBrokenFolderChanges,
+  overwriteHeldFolderChanges,
   resetFolderSyncForTests,
   resolveFolderConflict,
   restoreFolderSync,
@@ -342,6 +344,67 @@ describe('an edit made in the folder', () => {
     expect(shell.text(ROOT, 'scene.json')).toContain('made-here')
   })
 
+  it("overwrites folder changes that do not load with the app's version, and carries on", async () => {
+    const { store } = await openedFromFolder()
+    const manifest = shell.text(ROOT, PROJECT_MANIFEST)!
+    shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
+    store.commit('Add group', { ...store.getState().scene, parts: [group('made-here')] })
+    await syncFolderNow()
+    expect(store.getState().folderErrorKind).toBe('broken')
+    await overwriteBrokenFolderChanges(() => true)
+    expect(store.getState().folderError).toBeNull()
+    expect(store.getState().folderErrorKind).toBeNull()
+    expect(JSON.parse(shell.text(ROOT, PROJECT_MANIFEST)!)).toMatchObject({ ...JSON.parse(manifest), version: expect.any(Number) }) // the app's rendering of it
+    expect(shell.text(ROOT, 'scene.json')).toContain('made-here')
+  })
+
+  it('shows the conflict, not the earlier error, when an edit meets a folder that does not load', async () => {
+    const { store } = await openedFromFolder()
+    shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
+    await syncFolderNow()
+    expect(store.getState().folderErrorKind).toBe('broken')
+    store.renameProject('Renamed')
+    await syncFolderNow()
+    expect(store.getState().folderConflict).toEqual([PROJECT_MANIFEST])
+    expect(store.getState().folderError).toBeNull()
+  })
+
+  it('overwriting a folder that does not load leaves a file changed on both sides for the conflict to ask about', async () => {
+    const { store } = await openedFromFolder()
+    shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
+    await syncFolderNow()
+    store.commitProgram('Edit', { source: RUN.replace('Run', 'Mine') })
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Theirs'))
+    await overwriteBrokenFolderChanges(() => true)
+    expect(store.getState().folderConflict).toEqual(['plc/program.st'])
+    expect(shell.text(ROOT, 'plc/program.st')).toContain('Theirs')
+  })
+
+  it('says again that the folder does not load, once a conflict beside it is settled', async () => {
+    for (const side of ['mine', 'disk'] as const) {
+      const { store } = await openedFromFolder()
+      shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
+      shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Theirs'))
+      await syncFolderNow()
+      expect(store.getState().folderErrorKind).toBe('broken')
+      store.commitProgram('Edit', { source: RUN.replace('Run', 'Mine') })
+      await syncFolderNow()
+      expect(store.getState().folderConflict).toEqual(['plc/program.st'])
+      await resolveFolderConflict(side)
+      expect(store.getState().folderConflict).toBeNull()
+      expect(store.getState().folderErrorKind).toBe('broken')
+    }
+  })
+
+  it('writes no file as the window closes while the folder does not load', async () => {
+    const { store } = await openedFromFolder()
+    shell.put(ROOT, PROJECT_MANIFEST, '{ "half-written": ')
+    await syncFolderNow()
+    store.commit('Add group', { ...store.getState().scene, parts: [group('last-second')] })
+    flushFolderSyncNow()
+    expect(shell.written).toEqual([])
+  })
+
   // The folder became an older multi-scene project under the app (a `git checkout` of an old commit, say). Taking only
   // the scene that was active would make the next write delete the others' files, so the round holds instead.
   it('holds, loading and writing nothing, when the folder turns into a multi-scene project', async () => {
@@ -364,6 +427,7 @@ describe('an edit made in the folder', () => {
     store.commit('Add group', { ...store.getState().scene, parts: [group('made-here')] })
     await syncFolderNow()
     expect(store.getState().folderError).toMatch(/holds 2 scenes/)
+    expect(store.getState().folderErrorKind).toBe('splitOff')
     expect(shell.written).toEqual([])
     expect(store.getState().scene.parts.map((p) => p.id)).toEqual(['made-here']) // nothing loaded over it
     expect(store.getState().projectName).toBe('Line')
@@ -402,10 +466,102 @@ describe("a shared project's folder", () => {
     await syncFolderNow()
     expect(store.getState().stProgram).not.toContain('Ready')
     expect(shell.written).toEqual([])
-    expect(store.getState().folderError).toMatch(/changed while the project is shared/)
+    expect(store.getState().folderHeldWhileShared).toEqual(['plc/program.st'])
+    expect(store.getState().folderError).toBeNull()
     store.setCollabMode(false) // Stop sharing: the project is the user's alone again
     await syncFolderNow()
     expect(store.getState().stProgram).toContain('Ready')
+    expect(store.getState().folderHeldWhileShared).toBeNull()
+  })
+
+  it('writes no file as the window closes while it holds a change', async () => {
+    const { store } = await openedFromFolder()
+    share(store)
+    startWriteBack(store, { docId: DOC, room: 'e-room', project: 'Line', server: null })
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Ready'))
+    await syncFolderNow()
+    store.commit('Add group', { ...store.getState().scene, parts: [group('last-second')] })
+    await vi.advanceTimersByTimeAsync(1050) // the write-back has run; the folder's write has not
+    flushFolderSyncNow()
+    expect(shell.written).toEqual([])
+  })
+
+  it('asks with every file an overwrite would lose, as the folder is now, and a no changes nothing', async () => {
+    const { store } = await openedFromFolder()
+    share(store)
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Ready'))
+    shell.put(ROOT, 'notes.txt', 'only here')
+    await syncFolderNow()
+    shell.put(ROOT, PROJECT_MANIFEST, '{ "newer than the banner": 1 }')
+    const ask = vi.fn(() => false)
+    await overwriteHeldFolderChanges(ask)
+    expect(ask).toHaveBeenCalledWith([
+      { path: 'plc/program.st', deleted: false },
+      { path: PROJECT_MANIFEST, deleted: false },
+    ])
+    expect(shell.written).toEqual([])
+    await syncFolderNow()
+    expect(store.getState().folderHeldWhileShared).toEqual(['notes.txt', 'plc/program.st', PROJECT_MANIFEST])
+  })
+
+  it('does not overwrite a file that changes after the question', async () => {
+    const { store } = await openedFromFolder()
+    share(store)
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Ready'))
+    await syncFolderNow()
+    await overwriteHeldFolderChanges(() => {
+      shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Newest'))
+      return true
+    })
+    await syncFolderNow()
+    expect(shell.text(ROOT, 'plc/program.st')).toContain('Newest')
+    expect(store.getState().folderHeldWhileShared).toEqual(['plc/program.st'])
+  })
+
+  it('says which file an overwrite would delete: one the app deleted and the folder changed', async () => {
+    const { store } = await openedFromFolder()
+    share(store)
+    store.commitProgram('Move', { source: 'PROGRAM Other\nEND_PROGRAM\n' }) // its file is plc/Other.st now
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Ready'))
+    await syncFolderNow()
+    const ask = vi.fn(() => false)
+    await overwriteHeldFolderChanges(ask)
+    expect(ask).toHaveBeenCalledWith([{ path: 'plc/program.st', deleted: true }])
+  })
+
+  it('clears an earlier folder error when it holds a change, so the choice is not hidden behind it', async () => {
+    const { store } = await openedFromFolder()
+    share(store)
+    const signature = shell.api.signature
+    shell.api.signature = async () => ({ error: 'ENOENT' })
+    await syncFolderNow()
+    expect(store.getState().folderErrorKind).toBe('retry')
+    shell.api.signature = signature
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Ready'))
+    await syncFolderNow()
+    expect(store.getState().folderHeldWhileShared).toEqual(['plc/program.st'])
+    expect(store.getState().folderError).toBeNull()
+  })
+
+  it("overwrites the folder's held change with the shared project, and follows the room again", async () => {
+    const { store } = await openedFromFolder()
+    share(store)
+    startWriteBack(store, { docId: DOC, room: 'e-room', project: 'Line', server: null })
+    shell.put(ROOT, 'plc/program.st', RUN.replace('Run', 'Ready'))
+    shell.put(ROOT, 'notes.txt', 'mine, not the project') // a file the project does not have stays
+    await syncFolderNow()
+    expect(store.getState().folderHeldWhileShared).toEqual(['notes.txt', 'plc/program.st'])
+    await overwriteHeldFolderChanges(() => true)
+    expect(store.getState().folderHeldWhileShared).toBeNull()
+    expect(shell.text(ROOT, 'plc/program.st')).not.toContain('Ready')
+    expect(store.getState().stProgram).not.toContain('Ready')
+    expect(shell.text(ROOT, 'notes.txt')).toBe('mine, not the project')
+    // the room's next edit reaches the folder again
+    store.commit('Add group', { ...store.getState().scene, parts: [group('after-overwrite')] })
+    await vi.advanceTimersByTimeAsync(1100)
+    await syncFolderNow()
+    expect(shell.text(ROOT, 'scene.json')).toContain('after-overwrite')
+    expect(store.getState().folderHeldWhileShared).toBeNull()
   })
 
   it("writes nothing for someone else's room", async () => {
@@ -569,9 +725,14 @@ describe('saving into a folder and unlinking', () => {
 
   it('says so, and stops looking, when the folder is gone', async () => {
     const { store } = await openedFromFolder()
+    const signature = shell.api.signature
     shell.api.signature = async () => ({ error: 'ENOENT: no such directory' })
     await syncFolderNow()
     expect(store.getState().folderError).toMatch(/Lost access/)
+    expect(store.getState().folderErrorKind).toBe('retry')
+    shell.api.signature = signature // the drive is back: Try again picks the folder up
+    await syncFolderNow()
+    expect(store.getState().folderError).toBeNull()
   })
 })
 

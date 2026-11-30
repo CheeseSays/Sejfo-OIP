@@ -171,9 +171,13 @@ export function advanceBaseline(
 }
 
 /**
- * Settle conflicted paths by picking a side, as a baseline change rather than as a second code path:
- * 'disk' forgets that the app changed them (so the next plan loads them), 'mine' forgets that the disk
- * did (so the next plan writes them). The ordinary round then does the rest, guards included.
+ * Settle paths by picking a side, as a baseline change rather than as a second code path: 'disk' forgets
+ * that the app changed them (so the next plan loads them), 'mine' forgets that the disk did (so the next
+ * plan writes them). The ordinary round then does the rest, guards included.
+ *
+ * The winning side is also marked changed where it holds the file. A conflicted path is changed on both sides
+ * already, but a path only the other side changed would otherwise read as changed by neither and stay as it is.
+ * A file only the losing side holds is left alone: keeping "mine" never deletes a file the folder added.
  */
 export function resolveConflicts(
   baseline: FolderBaseline,
@@ -183,12 +187,15 @@ export function resolveConflicts(
   theirs: readonly ProjectFolderFile[],
 ): FolderBaseline {
   const next: FolderBaseline = { disk: { ...baseline.disk }, mine: { ...baseline.mine } }
-  const source = syncable(side === 'disk' ? mine : theirs)
-  const target = side === 'disk' ? next.mine : next.disk
+  const loser = syncable(side === 'disk' ? mine : theirs)
+  const winner = syncable(side === 'disk' ? theirs : mine)
+  const loserBase = side === 'disk' ? next.mine : next.disk
+  const winnerBase = side === 'disk' ? next.disk : next.mine
   for (const path of paths) {
-    const contents = source.get(path)
-    if (contents === undefined) delete target[path]
-    else target[path] = hashContents(contents)
+    const contents = loser.get(path)
+    if (contents === undefined) delete loserBase[path]
+    else loserBase[path] = hashContents(contents)
+    if (winner.has(path)) delete winnerBase[path]
   }
   return next
 }

@@ -39,8 +39,8 @@ import { SceneTree } from './components/SceneTree'
 import { PlcPanel } from './components/plc/PlcPanel'
 import type { SettingsTab } from './components/SettingsOverlay'
 import { ProjectsOverlay } from './components/ProjectsOverlay'
-import { FolderLinkBanner } from './components/FolderLinkBanner'
-import { beginFolderLink, reconnectProjectFolder, restoreFolderLink, saveProjectToFolderHandle, unlinkProjectFolder } from './project/projectFolderLink'
+import { FolderLinkBannerHost } from './components/FolderLinkBannerHost'
+import { beginFolderLink, restoreFolderLink, saveProjectToFolderHandle, unlinkProjectFolder } from './project/projectFolderLink'
 import { resolveFolderConflict, restoreFolderSync, syncFolderNow, syncedFolderPath } from './project/projectFolderSync'
 import { splitFiling } from './project/projectSplit'
 import { connectDesktopOpenRequests } from './desktop/desktopProjectBridge'
@@ -1650,16 +1650,7 @@ export function App({ store, sim }: AppProps) {
       )}
       {/* sticky "the linked folder no longer loads" warning - the folder is the source of truth while
           linked, so a failed sweep means the screen and the disk have diverged */}
-      <FolderLinkBanner
-        folder={state.linkedFolder}
-        error={state.folderError}
-        note={state.folderNote}
-        paused={state.pausedFolder}
-        conflict={state.folderConflict}
-        onReconnect={() => void reconnectProjectFolder(store, controller)}
-        onResolve={(side) => void resolveFolderConflict(side)}
-        onUnlink={() => unlinkProjectFolder(store)}
-      />
+      <FolderLinkBannerHost store={store} controller={controller} state={state} />
       {/* "new version available - Reload" toast; also owns SW registration + update polling. Not in the
           desktop app: it carries its build and is updated as an app, and a service worker there would be
           a second cache able to serve the build an update just replaced */}

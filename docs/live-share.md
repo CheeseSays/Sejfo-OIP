@@ -149,8 +149,11 @@ Sharing one of the user's projects keeps it their project, as a shared document 
 - On the desktop, a shared project's folder keeps following it, from the room
   ([projectFolderSync.ts](../src/editor/project/projectFolderSync.ts)): git, backups and agents see every change. It
   is one way while shared. A change made to the folder meanwhile is not loaded, because a load replaces the project
-  under the room rather than editing it: the sync waits, with a banner saying why, moving nothing, and when the project
-  stops being shared it takes the change, or asks about it, as it always does.
+  under the room rather than editing it: the sync waits, moving nothing in either direction, and a banner lists the
+  files and offers two ways out. Stop sharing, and the sync takes the change, or asks about it, as it always does. Or
+  overwrite them with the shared version (`overwriteHeldFolderChanges`), which asks with the list of files that would
+  be lost, and the folder follows the room again. A file the folder added that the project does not have is left in
+  place. One the project deleted is deleted from the folder too.
 
 Which projects are shared, and with which room, is this browser's record (`oip-web/shared-projects`). Closing a room
 cannot rest on the edit secret, since every editor holds it, so the browser that shares a project mints an owner token,

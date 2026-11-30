@@ -49,7 +49,7 @@ import * as library from './storePackages'
 import type { LibraryAreas } from './storePackages'
 import { openingSpecsToRows, removeFromWall, rowsToOpeningSpecs } from '../../core/guards/guardOpeningEdit'
 import { deepFreeze, guardOpeningsTarget, initialEditorState, rigNodeKey } from './storeState'
-import type { EditorState, FollowState, GridSnap, ListSelectMenu, Notice, ToolMode, TransformSpace } from './storeState'
+import type { EditorState, FolderErrorKind, FollowState, GridSnap, ListSelectMenu, Notice, ToolMode, TransformSpace } from './storeState'
 import { COALESCE_MS, UndoHistory } from './storeHistory'
 import type { CommitOptions, EditEvent, EditEventInput, EditHistory, HistoryEntry, ProgramDoc, ProgramEntry, UndoDelegate } from './storeHistory'
 import { documentSceneOf, livePackagesFor, RunOwnership } from './storeDocument'
@@ -84,7 +84,7 @@ export { USERPKG_KEY } from './storePackages'
 // Each gets only what it needs (a callback, an argument), never the store. What stays here is what spans them: the
 // state and its one write path (setState), the edit gate (commit), applying an undo step, the project and the demo
 // session, and the part library.
-export type { EditTarget, EditorState, FollowState, GridSnap, ListSelectItem, ListSelectMenu, Notice, PartBuildNotice, SceneFileContents, ToolMode, TransformSpace } from './storeState'
+export type { EditTarget, EditorState, FolderErrorKind, FollowState, GridSnap, ListSelectItem, ListSelectMenu, Notice, PartBuildNotice, SceneFileContents, ToolMode, TransformSpace } from './storeState'
 export { editStack, editTarget, editTargetFocusId, guardOpeningsTarget, rigNodeKey } from './storeState'
 export type { CommitOptions, EditEvent, EditEventInput, EditHistory } from './storeHistory'
 export type { LiveCargoHost, LiveCargoPose } from './storeDocument'
@@ -2090,9 +2090,10 @@ export class EditorStore {
   /** Publish the linked-folder status (projectFolderLink.ts owns the handle and the sweep; the store
    *  only carries what a surface renders). Writes only on a change, so a sweep that finds nothing new
    * (the common case, once a second) never re-renders the app. */
-  setFolderLink(name: string | null, error: string | null, note: string | null = null): void {
-    if (name === this.state.linkedFolder && error === this.state.folderError && note === this.state.folderNote) return
-    this.setState({ linkedFolder: name, folderError: error, folderNote: note })
+  setFolderLink(name: string | null, error: string | null, note: string | null = null, kind: FolderErrorKind = null): void {
+    const errorKind = error === null ? null : kind
+    if (name === this.state.linkedFolder && error === this.state.folderError && note === this.state.folderNote && errorKind === this.state.folderErrorKind) return
+    this.setState({ linkedFolder: name, folderError: error, folderNote: note, folderErrorKind: errorKind })
   }
 
   /** Publish a remembered-but-unpermitted folder (see {@link EditorState.pausedFolder}). Same
@@ -2114,6 +2115,11 @@ export class EditorStore {
       a === b || (a !== null && b !== null && a.length === b.length && a.every((p, i) => p === b[i]))
     if (same(paths, this.state.folderConflict)) return
     this.setState({ folderConflict: paths })
+  }
+
+  /** Publish (or clear) the folder's changes held while shared (see {@link EditorState.folderHeldWhileShared}). */
+  setFolderHeldWhileShared(paths: string[] | null): void {
+    if (paths?.join('\n') !== this.state.folderHeldWhileShared?.join('\n')) this.setState({ folderHeldWhileShared: paths })
   }
 
   /**

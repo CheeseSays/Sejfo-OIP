@@ -5,6 +5,7 @@
 // typed in desktopProjectApi.ts); the format lives in core/project/projectFolder.ts, shared with the browser and
 // the CLIs. On the web getOipProjectApi() returns null and none of this is reachable.
 
+import { defineMessages, t } from '../../core/i18n'
 import { folderFilesToProject, projectToFolderFiles } from '../../core/project/projectFolder'
 import type { ProjectJSON } from '../../core/project/project'
 import { bakePart } from '../parts/bakePart'
@@ -23,12 +24,17 @@ import {
 } from '../project/documentStore'
 import { folderDisplayName, getOipProjectApi } from './desktopProjectApi'
 import type { FolderRead } from './desktopProjectApi'
-import { saveIntoFolder, saveToFolderNow, syncFolderNow, syncedFolderPath } from '../project/projectFolderSync'
+import { hasUnwrittenEdits, releaseFolder, restoreFolderSync, saveIntoFolder, saveToFolderNow, syncFolderNow, syncedFolderPath } from '../project/projectFolderSync'
 import type { SceneSwapGuard } from '../project/projectFolderLink'
 import type { EditorStore } from '../store/store'
 
 export { getOipProjectApi } from './desktopProjectApi'
 export type { OipProjectApi } from './desktopProjectApi'
+
+const M = defineMessages('desktopProject', {
+  reopenLosesEdits:
+    'You made edits here that are not in the folder. Reopening replaces them with the folder version, and they are lost. To keep them, cancel and use Export Project first.\n\nReopen anyway?',
+})
 
 /** File > Open Project Folder…: pick a folder and open the project in it. */
 export async function openProjectFromFolder(store: EditorStore): Promise<void> {
@@ -159,6 +165,24 @@ export async function openFolderDocument(store: EditorStore, docId: string, root
   const result = folderFilesToProject(read.files, { bakePart })
   if (!result.ok) return `Couldn't open ${root}:\n${result.errors.join('\n')}`
   return adoptFolderProject(store, root, docId, result)
+}
+
+/**
+ * Open the project on screen again from its folder, which has become an older multi-scene project (the folder
+ * banner's FolderErrorKind 'splitOff'). The same open the projects list does: the boot then asks to split it into a
+ * folder per scene (projectSplit.ts). Asks first when edits here never reached the folder, since the folder's version
+ * replaces them. Returns an error, or null (the page reloads, or the person kept their edits).
+ */
+export async function reopenFolderToSplit(store: EditorStore, controller: SceneSwapGuard): Promise<string | null> {
+  const docId = currentDocumentId()
+  const root = syncedFolderPath()
+  if (docId === null || root === null) return 'This project is not kept in a folder.'
+  if (hasUnwrittenEdits() && !confirm(t(M.reopenLosesEdits))) return null
+  // Let go of the folder first: the unload flush must not write the replaced project.
+  releaseFolder(store)
+  const error = await openFolderDocument(store, docId, root)
+  if (error !== null) await restoreFolderSync(store, controller)
+  return error
 }
 
 /**

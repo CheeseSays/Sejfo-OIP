@@ -65,17 +65,20 @@ export const syncFolder: AgentTool = {
     'files that came into the editor (empty: nothing had changed). `stoppedRun` is true when loading them stopped the ' +
     'run: a change to the scene, the program or a part rebuilds the scene, so `run` again after it. `conflict` lists ' +
     'files changed both in the folder and in the editor, which nothing moves until the person picks a side; ' +
+    '`heldWhileShared` lists folder files not loaded because the project is shared, until the person stops sharing ' +
+    'or overwrites them; ' +
     "`folderError` is why the folder did not load (often a file still being written). Edits made with this door's " +
     'tools are written to the folder too, a moment after.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   run: async ({ store }) => {
     const report = await syncFolderAndReport()
     if (report === null) return { folder: null, note: 'this project is not kept in a folder' }
-    const { folderPath, folderConflict, folderError } = store.getState()
+    const { folderPath, folderConflict, folderHeldWhileShared, folderError } = store.getState()
     return {
       folder: folderPath,
       ...report,
       ...(folderConflict && folderConflict.length > 0 ? { conflict: folderConflict } : {}),
+      ...(folderHeldWhileShared && folderHeldWhileShared.length > 0 ? { heldWhileShared: folderHeldWhileShared } : {}),
       ...(folderError ? { folderError } : {}),
     }
   },

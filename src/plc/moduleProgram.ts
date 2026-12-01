@@ -32,6 +32,10 @@ interface ModuleVar {
   constant: boolean
   /** the characters a STRING or WSTRING holds; 0 for any other type */
   length: number
+  /** how a text is stored ({@link TEXT_FORMS}); '' for any other type */
+  form: string
+  /** what a time counts ({@link TIME_UNITS}); '' for any other type */
+  unit: string
 }
 
 /** One dimension of an array, its elements `stride` bytes apart. */
@@ -104,7 +108,11 @@ const TYPES: ReadonlyMap<string, { store: Store; size: number; kind: number; sca
   ['STRING', { store: 'text8', size: 2, kind: WATCH_KIND.STRING }],
   ['WSTRING', { store: 'text16', size: 2, kind: WATCH_KIND.STRING }],
 ])
-const NS_PER_MS = 1e6
+/** A time's milliseconds are what is stored times the first, over the second: one of them is 1, so it rounds once. */
+const TIME_UNITS: ReadonlyMap<string, readonly [number, number]> = new Map([['ns', [1, 1e6]], ['us', [1, 1e3]], ['ms', [1, 1]], ['s', [1e3, 1]], ['d', [864e5, 1]]])
+export const CONTROLLER_UNITS: readonly string[] = [...TIME_UNITS.keys()]
+/** A text: a 16-bit length and then its units, its units up to a zero, or room for its units and a zero and then the length. */
+export const TEXT_FORMS: readonly string[] = ['length', 'zero', 'after']
 /** what a part can be wired to: a bit, or a number a tag holds exactly */
 const isWide = (type: string): boolean => type === 'LINT' || type === 'ULINT' || type === 'LWORD'
 const isTime = (type: string): boolean => TYPES.get(type)!.kind === WATCH_KIND.F64 && TYPES.get(type)!.store === 'i64'
@@ -112,16 +120,20 @@ const isText = (type: string): boolean => TYPES.get(type)!.kind === WATCH_KIND.S
 /** an integer or a bit string, whose bits a name can reach */
 const isWord = (type: string): boolean => !isTime(type) && !isText(type) && !['BOOL', 'REAL', 'LREAL'].includes(type)
 const wirable = (type: string): boolean => !isWide(type) && !isTime(type) && !isText(type)
+type Stored = Pick<ModuleVar, 'type' | 'length' | 'form'>
+const isString = (v: Stored): boolean => v.length > 0
+const unitBytes = (v: Stored): number => (v.type === 'WSTRING' ? 2 : 1)
+/** where a text's length is, past its units and the zero */
+const afterAt = (v: Stored): number => Math.ceil(((v.length + 1) * unitBytes(v)) / 2) * 2
 /** the bytes one value takes in the module */
-const bytesOf = (v: Pick<ModuleVar, 'type' | 'length'>): number => {
-  const { store, size } = TYPES.get(v.type)!
-  return store === 'text8' ? 2 + v.length : store === 'text16' ? 2 + v.length * 2 : size
+const bytesOf = (v: Stored): number => {
+  if (!isString(v)) return TYPES.get(v.type)!.size
+  return v.form === 'zero' ? (v.length + 1) * unitBytes(v) : v.form === 'after' ? afterAt(v) + 2 : 2 + v.length * unitBytes(v)
 }
+/** what its address is a multiple of */
+const alignOf = (v: Stored): number => (isString(v) && v.form === 'zero' ? unitBytes(v) : TYPES.get(v.type)!.size)
 /** and how far apart an array's elements are, so that each is aligned */
-const strideOf = (v: Pick<ModuleVar, 'type' | 'length'>): number => {
-  const { size } = TYPES.get(v.type)!
-  return Math.ceil(bytesOf(v) / size) * size
-}
+const strideOf = (v: Stored): number => Math.ceil(bytesOf(v) / alignOf(v)) * alignOf(v)
 /** the UTF-16 units a text is shown with: what the watch copy has room for */
 const unitsOf = (v: ModuleVar): number => (v.length > 0 ? v.length : 1)
 
@@ -155,12 +167,13 @@ function arrayCount(dims: unknown): number | null {
   return n
 }
 
-/** The bounds with how far apart each one's elements are: the last index is the fastest. */
-function stridesOf(dims: readonly { lo: number; hi: number }[], element: number): ModuleDim[] {
+/** The bounds with how far apart each one's elements are: what it says, or one after another, the last index the fastest. */
+function stridesOf(dims: readonly { lo: number; hi: number; stride?: number }[], element: number): ModuleDim[] {
   const out: ModuleDim[] = []
   let stride = element
   for (let k = dims.length - 1; k >= 0; k--) {
     const { lo, hi } = dims[k]!
+    stride = dims[k]!.stride ?? stride
     out.unshift({ lo, hi, stride })
     stride *= hi - lo + 1
   }
@@ -170,9 +183,8 @@ function stridesOf(dims: readonly { lo: number; hi: number }[], element: number)
 /** Every element of an array, in the order it is stored. */
 function* elementsOf(a: ModuleArray): Generator<ModuleVar> {
   const index = a.dims.map((d) => d.lo)
-  const stride = strideOf(a.base)
   for (let n = 0; n < a.count; n++) {
-    yield { ...a.base, name: `${a.base.name}[${index.join(',')}]`, at: a.base.at + n * stride }
+    yield { ...a.base, name: a.base.name.includes('[]') ? a.base.name.replace('[]', `[${index.join(',')}]`) : `${a.base.name}[${index.join(',')}]`, at: a.dims.reduce((at, d, k) => at + (index[k]! - d.lo) * d.stride, a.base.at) }
     for (let k = index.length - 1; k >= 0 && ++index[k]! > a.dims[k]!.hi; k--) index[k] = a.dims[k]!.lo
   }
 }
@@ -234,24 +246,34 @@ export function readControllerManifest(json: unknown): ControllerManifest {
       if (!whole(v.length) || v.length === 0 || v.length > MAX_TEXT) return bad(`does not say how long a text is, from 1 to ${MAX_TEXT} (${v.name})`)
       length = v.length
     }
-    const one: ModuleVar = { name: v.name, type: v.type, at: v.at, bit, dir, address, constant: v.constant === true, length }
+    const form = v.form ?? (length > 0 ? 'length' : '')
+    if (length > 0 ? !TEXT_FORMS.includes(form as string) : form !== '') return bad(`has a text form that cannot be read (${v.name})`)
+    const unit = v.unit ?? (isTime(v.type) ? 'ns' : '')
+    if (isTime(v.type) ? !TIME_UNITS.has(unit as string) : unit !== '') return bad(`has a unit that cannot be read (${v.name})`)
+    const one: ModuleVar = { name: v.name, type: v.type, at: v.at, bit, dir, address, constant: v.constant === true, length, form: form as string, unit: unit as string }
+    // where an index goes in an array's name, when not after it: a field of an array of structures
+    const inside = v.name.split('[]').length - 1
+    if (inside > (v.dims === undefined ? 0 : 1)) return bad(`has a name that cannot be read (${v.name})`)
     if (v.dims === undefined) {
       vars.push(one)
       continue
     }
     const count = arrayCount(v.dims)
     if (count === null) return bad(`has an array whose bounds cannot be read (${v.name})`)
+    const apart = (v.dims as { stride?: unknown }[]).map((d) => d.stride).filter((s) => s !== undefined)
+    if (apart.some((s) => !whole(s) || s === 0 || s > MAX_MODULE_BYTES || s % alignOf(one) !== 0)) return bad(`has elements whose distance cannot be (${v.name})`)
     if (bit !== null || address !== null) return bad(`gives an array a bit or an address (${v.name})`)
     elements += count
     if (elements > MAX_VARS) return bad('lists too many variables')
     const bytes = count * (isText(one.type) ? 2 + 2 * unitsOf(one) : TYPES.get(one.type)!.size)
-    if (shown + bytes > MAX_SHOWN_BYTES) {
+    // (one found by name is found by what stands before its index)
+    if (shown + bytes > MAX_SHOWN_BYTES || (inside > 0 && listed + count > MAX_LISTED)) {
       skipped++
       continue
     }
     shown += bytes
-    const array: ModuleArray = { base: one, dims: stridesOf(v.dims as { lo: number; hi: number }[], strideOf(one)), count }
-    if (count > WATCH_ARRAY_MAX || listed + count > MAX_LISTED) {
+    const array: ModuleArray = { base: one, dims: stridesOf(v.dims as { lo: number; hi: number; stride?: number }[], strideOf(one)), count }
+    if (inside === 0 && (count > WATCH_ARRAY_MAX || listed + count > MAX_LISTED)) {
       arrays.push(array)
       continue
     }
@@ -560,9 +582,8 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     if (version !== CONTROLLER_INTERFACE) throw new ModuleError(`the module is for interface version ${String(version)}; this app runs version ${CONTROLLER_INTERFACE}`)
     edges = plc.manifest.tasks.map(() => false)
     ran = plc.manifest.tasks.map(() => false)
-    for (const [v, n] of [...plc.manifest.vars.map((v) => [v, 1] as const), ...plc.manifest.arrays.map((a) => [a.base, a.count] as const)]) {
-      const { size } = TYPES.get(v.type)!
-      if (v.at + (n - 1) * strideOf(v) + bytesOf(v) > m.bytes.byteLength || v.at % size !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
+    for (const [v, n] of [...plc.manifest.vars.map((v) => [v, 0] as const), ...plc.manifest.arrays.map((a) => [a.base, a.dims.reduce((n, d) => n + (d.hi - d.lo) * d.stride, 0)] as const)]) {
+      if (v.at + n + bytesOf(v) > m.bytes.byteLength || v.at % alignOf(v) !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
     }
     runTask = fn('oip_run_task')
     fn('oip_init')()
@@ -573,7 +594,10 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     const a = addrOf(v)
     if (v.bit !== null) return ((m.u8[a]! >> v.bit) & 1) === 1
     if (v.type === 'BOOL') return m.u8[a] !== 0
-    if (isTime(v.type)) return Number(m.i64[a >>> 3]!) / NS_PER_MS
+    if (isTime(v.type)) {
+      const [times, over] = TIME_UNITS.get(v.unit)!
+      return (Number(m.i64[a >>> 3]!) * times) / over
+    }
     if (isText(v.type)) return textOf(v, a)
     switch (TYPES.get(v.type)!.store) {
       case 'i8': return m.i8[a]!
@@ -593,24 +617,41 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
   const textOf = (v: ModuleVar, a: number): string => {
     if (v.type === 'CHAR') return m.u8[a] === 0 ? '' : String.fromCharCode(m.u8[a]!)
     if (v.type === 'WCHAR') return m.u16[a >>> 1] === 0 ? '' : String.fromCharCode(m.u16[a >>> 1]!)
-    const n = Math.min(m.u16[a >>> 1]!, v.length)
-    if (v.type === 'STRING') return decoder.decode(m.u8.subarray(a + 2, a + 2 + n))
+    const n = unitsIn(v, a)
+    const from = textAt(v, a)
+    if (v.type === 'STRING') return decoder.decode(m.u8.subarray(from, from + n))
     let s = ''
-    for (let k = 0; k < n; k++) s += String.fromCharCode(m.u16[(a >>> 1) + 1 + k]!)
+    for (let k = 0; k < n; k++) s += String.fromCharCode(m.u16[(from >>> 1) + k]!)
     return s
+  }
+  /** where a text's units start, and how many of them there are */
+  const textAt = (v: ModuleVar, a: number): number => (v.form === 'length' ? a + 2 : a)
+  const unitsIn = (v: ModuleVar, a: number): number => {
+    if (v.form !== 'zero') return Math.min(m.u16[(v.form === 'after' ? a + afterAt(v) : a) >>> 1]!, v.length)
+    let n = 0
+    if (v.type === 'STRING') while (n < v.length && m.u8[a + n] !== 0) n++
+    else while (n < v.length && m.u16[(a >>> 1) + n] !== 0) n++
+    return n
   }
   const putText = (v: ModuleVar, a: number, s: string): void => {
     if (v.type === 'CHAR') {
       const c = s === '' ? 0 : s.charCodeAt(0)
       if (c < 256) m.u8[a] = c
     } else if (v.type === 'WCHAR') m.u16[a >>> 1] = s === '' ? 0 : s.charCodeAt(0)
-    else if (v.type === 'STRING') {
+    else {
+      const to = textAt(v, a)
+      let n: number
       // encodeInto never splits a character, so a text too long is cut before the one that does not fit
-      m.u16[a >>> 1] = encoder.encodeInto(s, m.u8.subarray(a + 2, a + 2 + v.length)).written
-    } else {
-      const n = Math.min(s.length, v.length)
-      for (let k = 0; k < n; k++) m.u16[(a >>> 1) + 1 + k] = s.charCodeAt(k)
-      m.u16[a >>> 1] = n
+      if (v.type === 'STRING') n = encoder.encodeInto(s, m.u8.subarray(to, to + v.length)).written
+      else {
+        n = Math.min(s.length, v.length)
+        for (let k = 0; k < n; k++) m.u16[(to >>> 1) + k] = s.charCodeAt(k)
+      }
+      if (v.form !== 'length') {
+        if (v.type === 'STRING') m.u8[to + n] = 0
+        else m.u16[(to >>> 1) + n] = 0
+      }
+      if (v.form !== 'zero') m.u16[(v.form === 'after' ? a + afterAt(v) : a) >>> 1] = n
     }
   }
   const write = (v: ModuleVar, value: TagValue): void => {
@@ -632,7 +673,8 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       let big: bigint
       if (isTime(v.type)) {
         if (!Number.isFinite(n)) return
-        big = BigInt(Math.round(n * NS_PER_MS))
+        const [times, over] = TIME_UNITS.get(v.unit)!
+        big = BigInt(v.unit === 'd' ? Math.floor(n / times) : Math.round((n * over) / times))
       } else if (typeof value === 'string') {
         if (!/^[+-]?[0-9]+$/.test(value)) return
         big = BigInt(value.replace('+', ''))
@@ -690,7 +732,7 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       top = Math.ceil(top / 8) * 8
       const addr = top
       top += a.count * room(a.base)
-      return { key: a.base.name, addr, shape: { dims: stridesOf(a.dims, room(a.base)), elem: { kind: TYPES.get(a.base.type)!.kind } } }
+      return { key: a.base.name, addr, shape: { dims: stridesOf(a.dims.map(({ lo, hi }) => ({ lo, hi })), room(a.base)), elem: { kind: TYPES.get(a.base.type)!.kind } } }
     })
     const copy = viewsOf(new ArrayBuffer(Math.max(8, Math.ceil(top / 8) * 8)))
     const layout: WatchLayout = { keys: list.map((v) => v.name), addrs: addrsOut, kinds, ...(ranges.length > 0 ? { ranges } : {}) }
@@ -698,10 +740,11 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       const out = to >>> 1
       if (v.type === 'STRING') {
         // plain characters are copied as they are, and one that is not is left to the decoder
-        const size = Math.min(m.u16[from >>> 1]!, v.length)
+        const size = unitsIn(v, from)
+        const start = textAt(v, from)
         let k = 0
         for (; k < size; k++) {
-          const c = m.u8[from + 2 + k]!
+          const c = m.u8[start + k]!
           if (c > 127) break
           copy.u16[out + 1 + k] = c
         }
@@ -728,25 +771,43 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       room: number
     }
     const runs: Run[] = []
-    const add = (v: ModuleVar, to: number, count: number): void => {
+    const add = (v: ModuleVar, to: number, count: number, stride = strideOf(v)): void => {
       const how = v.bit !== null ? 'bit' : isTime(v.type) ? 'time' : isText(v.type) ? 'text' : 'bytes'
       const last = runs[runs.length - 1]
-      const [stride, size] = [strideOf(v), room(v)]
-      const follows = last && how !== 'bit' && last.how === how && last.v.type === v.type && last.v.length === v.length && v.at === last.from + last.count * stride && to === last.to + last.count * size
+      const size = room(v)
+      const follows = last && how !== 'bit' && last.how === how && last.v.type === v.type && last.v.length === v.length && last.v.form === v.form && last.v.unit === v.unit && last.stride === stride && v.at === last.from + last.count * stride && to === last.to + last.count * size
       if (follows) last.count += count
       else runs.push({ how, v, from: v.at, to, count, stride, room: size })
     }
     list.forEach((v, i) => add(v, addrsOut[i]!, 1))
-    ranges.forEach((r, i) => add(plc.manifest.arrays[i]!.base, r.addr, plc.manifest.arrays[i]!.count))
+    ranges.forEach((r, i) => {
+      // a row at a time: its elements are one distance apart, and the rows may be another
+      const a = plc.manifest.arrays[i]!
+      const last = a.dims[a.dims.length - 1]!
+      const row = last.hi - last.lo + 1
+      for (let n = 0; n < a.count; n += row) {
+        let at = a.base.at
+        let left = n / row
+        for (let k = a.dims.length - 2; k >= 0; k--) {
+          const d = a.dims[k]!
+          const size = d.hi - d.lo + 1
+          at += (left % size) * d.stride
+          left = Math.floor(left / size)
+        }
+        add({ ...a.base, at }, r.addr + n * room(a.base), row, last.stride)
+      }
+    })
     const refresh = (): void => {
       for (const { how, v, from, to, count, stride, room: size } of runs) {
-        if (how === 'bytes') copy.u8.set(m.u8.subarray(from, from + count * stride), to)
+        if (how === 'bytes' && stride === size) copy.u8.set(m.u8.subarray(from, from + count * stride), to)
+        else if (how === 'bytes') for (let k = 0; k < count; k++) for (let b = 0; b < size; b++) copy.u8[to + k * size + b] = m.u8[from + k * stride + b]!
         else if (how === 'bit') copy.u8[to] = (m.u8[from]! >> v.bit!) & 1
         else if (how === 'text') for (let k = 0; k < count; k++) putCopy(v, from + k * stride, to + k * size)
         else {
           // the two halves as numbers are exact, so their sum rounds once, as the whole integer would; and no bigint is made
-          const [at, out] = [from >>> 2, to >>> 3]
-          for (let k = 0; k < count; k++) copy.f64[out + k] = (m.i32[at + 2 * k + 1]! * 4294967296 + m.u32[at + 2 * k]!) / NS_PER_MS
+          const [at, out, step] = [from >>> 2, to >>> 3, stride >>> 2]
+          const [times, over] = TIME_UNITS.get(v.unit)!
+          for (let k = 0; k < count; k++) copy.f64[out + k] = ((m.i32[at + step * k + 1]! * 4294967296 + m.u32[at + step * k]!) * times) / over
         }
       }
     }

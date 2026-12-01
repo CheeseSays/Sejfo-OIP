@@ -105,8 +105,10 @@ Only a periodic task has an interval, and only an event task a `trigger`.
 | `dir` | `in`: the app writes it before each scan. `out`: the app reads it after. Absent: the parts wired to it decide |
 | `address` | an I/O address a part may be wired to it by. `%I` is written and `%Q` read |
 | `constant` | `true`: it is shown and never written |
-| `dims` | `[{ "lo": 0, "hi": 9 }]` for an array. The elements follow one another, the last index fastest, each at a multiple of its size. An array has no `bit` and no `address`. Past 512 elements, or 50,000 listed in all, an element is found by name and not wired. Past 16 MB in all, an array is left out |
+| `dims` | `[{ "lo": 0, "hi": 9 }]` for an array. The elements follow one another, the last index fastest, each at a multiple of its size, unless a dimension says how many bytes apart they are: `{ "lo": 0, "hi": 9, "stride": 12 }`. The index comes after the name, or where `[]` is in it: `Line.Belts[].Speed`, whose `stride` is the size of the structure. An array has no `bit` and no `address`. Past 512 elements, or 50,000 listed in all, an element is found by name and not wired. One with `[]` in its name is listed at any size, and past 50,000 in all is left out. Past 16 MB in all, an array is left out |
 | `length` | what a STRING or a WSTRING holds: bytes of UTF-8, or UTF-16 units. 1 to 32,767 |
+| `form` | how a text is stored: `length` (the default), `zero` or `after`, below |
+| `unit` | what a time or a date counts: `ns` (the default), `us`, `ms`, `s` or `d` |
 
 | Types | Stored as |
 |---|---|
@@ -116,11 +118,11 @@ Only a periodic task has an interval, and only an event task a `trigger`.
 | `DINT` `UDINT` `DWORD` | 32 bits |
 | `LINT` `ULINT` `LWORD` | 64 bits. Shown, and not wired to a part, whose values do not hold one exactly |
 | `REAL` `LREAL` | IEEE 754, 32 and 64 bits |
-| `TIME` `LTIME` | nanoseconds, a signed 64-bit integer. Shown in milliseconds, and not wired to a part, as are the next two rows |
+| `TIME` `LTIME` | nanoseconds, or its `unit`, a signed 64-bit integer. Shown in milliseconds, and not wired to a part, as are the next two rows |
 | `DATE` `LDATE` `DT` `LDT` | nanoseconds since 1970-01-01 00:00, a signed 64-bit integer. A date is its midnight |
 | `TOD` `LTOD` | nanoseconds since midnight, a signed 64-bit integer |
-| `STRING` | an unsigned 16-bit length in bytes, then room for `length` bytes of UTF-8. Aligned to 2. Text is not wired to a part |
-| `WSTRING` | an unsigned 16-bit length in units, then room for `length` UTF-16 units. Aligned to 2 |
+| `STRING` | UTF-8, by its `form`. `length`: an unsigned 16-bit length in bytes, then room for `length` of them, aligned to 2. `zero`: up to a zero byte, with room for `length` and the zero, at any address. `after`: room for `length` bytes and a zero, then the length at the next even address, aligned to 2. Text is not wired to a part |
+| `WSTRING` | the same of UTF-16 units, aligned to 2 |
 | `CHAR` `WCHAR` | one byte, or 16 bits: a code from 0 to 255, or a UTF-16 unit. 0 is none |
 
 ## One by hand

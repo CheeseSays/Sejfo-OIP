@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { memoryTable } from '../core/watchTable'
 import { aliasesOfProgram, LocalPlcLink, soleInstanceAliases } from './link/plcLink'
 import { fixtureModule, fixtureManifest, type FixtureOptions } from './moduleFixture'
-import { CONTROLLER_TYPES, MAX_MODULE_BYTES, moduleDeclarations, moduleOf, ModuleFault, moduleProgram, readControllerManifest, type PlcModule } from './moduleProgram'
+import { CONTROLLER_TYPES, CONTROLLER_UNITS, MAX_MODULE_BYTES, moduleDeclarations, moduleOf, ModuleFault, moduleProgram, readControllerManifest, TEXT_FORMS, type PlcModule } from './moduleProgram'
 import { seeded } from './scanEngineOracle'
 import { surfaceOf } from './programSurface'
 import type { TagValue } from './types'
@@ -225,7 +225,9 @@ describe('what a manifest says beyond where a variable is', () => {
     const schema = JSON.parse(readFileSync(new URL('../../docs/controller-module.schema.json', import.meta.url), 'utf8')) as { properties: { oip: { const: number } }; required: string[]; $defs: { variable: { properties: Record<string, { enum?: string[] }>; required: string[] }; task: { properties: Record<string, unknown>; required: string[] } } }
     expect(schema.properties.oip.const).toBe(1)
     expect([...schema.$defs.variable.properties.type!.enum!].sort()).toEqual([...CONTROLLER_TYPES].sort())
-    expect(Object.keys(schema.$defs.variable.properties).sort()).toEqual(['address', 'at', 'bit', 'constant', 'dims', 'dir', 'length', 'name', 'type'])
+    expect(Object.keys(schema.$defs.variable.properties).sort()).toEqual(['address', 'at', 'bit', 'constant', 'dims', 'dir', 'form', 'length', 'name', 'type', 'unit'])
+    expect(schema.$defs.variable.properties.form!.enum).toEqual(TEXT_FORMS)
+    expect([...schema.$defs.variable.properties.unit!.enum!].sort()).toEqual([...CONTROLLER_UNITS].sort())
     // what the schema requires, the reader does
     for (const key of schema.required) expect(manifest((s) => delete s[key]), key).toThrow()
     for (const key of schema.$defs.variable.required) expect(manifest((s) => delete (s.variables as Record<string, unknown>[])[0]![key]), key).toThrow()
@@ -538,6 +540,173 @@ describe('one bit of a word', () => {
     link.setForces({})
     for (let i = 0; i < 16; i++) link.stepTask(0, {}, 0.01)
     expect(bit()).toBe(16)
+  })
+})
+
+describe('memory as a compiler lays it out', () => {
+  const plcWith = (...vars: object[]): PlcModule => ({ ...plc(), manifest: manifest((s) => (s.variables = [...(s.variables as object[]), ...vars]))() })
+  // (the bytes under them are compared through what lies on them)
+  const keys = new WeakMap<object, string[]>()
+  /** the watch copy holds what the program does, and a write to any of it is read back and shown */
+  const same = (p: ReturnType<typeof moduleProgram>): void => {
+    const plan = p.watchPlan!()!
+    plan.refresh!()
+    const table = memoryTable(plan.layout, plan.memory)
+    for (const k of keys.get(p) ?? keys.set(p, Object.keys(p.memory).filter((n) => !n.startsWith('raw'))).get(p)!) {
+      const v = p.get(k)
+      if (!Object.is(table[k], v)) expect.fail(`${k}: shown ${String(table[k])}, is ${String(v)}`)
+    }
+  }
+  const filled = (m: PlcModule, rand = seeded(4)): ReturnType<typeof moduleProgram> => {
+    const p = moduleProgram(m)
+    const words = Array.from({ length: 6000 }, (_, i) => p.port(`rawWord[${i}]`))
+    for (const w of words) w.set(Math.floor(rand() * 4294967296))
+    return p
+  }
+  const raw = { name: 'raw', type: 'BYTE', at: 4096, dims: [{ lo: 0, hi: 63 }] }
+  const words = { name: 'rawWord', type: 'DWORD', at: 4096, dims: [{ lo: 0, hi: 5999 }] }
+
+  it('finds elements as far apart as they say, of every type, listed or long, in one dimension or two', () => {
+    for (const type of CONTROLLER_TYPES) {
+      const text = /STRING/.test(type)
+      const size = text ? 12 : 8
+      for (const dims of [[{ lo: 0, hi: 5, stride: size * 3 }], [{ lo: 0, hi: 599, stride: size * 2 }], [{ lo: 1, hi: 2, stride: size * 40 }, { lo: 0, hi: 9, stride: size * 3 }], [{ lo: 0, hi: 1, stride: 10_000 }, { lo: 0, hi: 299, stride: size * 2 }], [{ lo: 0, hi: 2, stride: size * 301 }, { lo: 0, hi: 299 }]]) {
+        const p = filled(plcWith(words, { name: 'A', type, at: 4096, dims, ...(text ? { length: type === 'STRING' ? 5 : 4 } : {}) }))
+        same(p)
+        for (const index of dims.length === 1 ? [[dims[0]!.lo], [dims[0]!.hi]] : [[dims[0]!.lo, 0], [dims[0]!.hi, dims[1]!.hi]]) {
+          const inner = dims[dims.length - 1]! as { stride?: number }
+          const step = inner.stride ?? (type === 'STRING' ? 8 : type === 'WSTRING' ? 10 : 0)
+          if (step === 0) continue
+          const at = dims.length === 1 ? (index[0]! - dims[0]!.lo) * step : (index[0]! - dims[0]!.lo) * (dims[0] as { stride: number }).stride + index[1]! * step
+          const one = filled(plcWith(words, { name: 'A', type, at: 4096, dims, ...(text ? { length: type === 'STRING' ? 5 : 4 } : {}) }, { name: 'B', type, at: 4096 + at, ...(text ? { length: type === 'STRING' ? 5 : 4 } : {}) }))
+          const name = `A[${index.join(',')}]`
+          one.setInput(name, type === 'BOOL' ? true : text || type.endsWith('CHAR') ? 'Z' : 7)
+          expect(one.get(name), `${type} ${JSON.stringify(dims)} ${name}`).toEqual(one.get('B'))
+          same(one)
+        }
+      }
+    }
+  })
+
+  it('tells neighbours apart by their distance and their unit, and finds every row of three dimensions', () => {
+    const p = filled(
+      plcWith(
+        words,
+        // each starts where the one before would go on
+        { name: 'Near', type: 'INT', at: 4096, dims: [{ lo: 0, hi: 3 }] }, { name: 'Far', type: 'INT', at: 4104, dims: [{ lo: 0, hi: 3, stride: 6 }] }, { name: 'Last', type: 'INT', at: 4128 },
+        { name: 'Pair', type: 'INT', at: 4200, dims: [{ lo: 0, hi: 0, stride: 6 }] }, { name: 'Next', type: 'INT', at: 4206, dims: [{ lo: 0, hi: 1 }] },
+        { name: 'T0', type: 'TIME', at: 4304 }, { name: 'T1', type: 'TIME', at: 4312, unit: 's' }, { name: 'T2', type: 'TIME', at: 4320 },
+        { name: 'S0', type: 'STRING', at: 4400, length: 4, form: 'after' }, { name: 'S1', type: 'STRING', at: 4408, length: 4, form: 'length' },
+        { name: 'Cube', type: 'INT', at: 5000, dims: [{ lo: 0, hi: 2, stride: 6000 }, { lo: 1, hi: 4, stride: 700 }, { lo: 0, hi: 99, stride: 6 }] },
+        { name: 'Packed', type: 'DINT', at: 6000, dims: [{ lo: 0, hi: 2 }, { lo: 1, hi: 4 }, { lo: 0, hi: 99 }] },
+      ),
+    )
+    same(p)
+    p.setInput('Cube[2,3,50]', 1234)
+    const word = Math.floor((2 * 6000 + 2 * 700 + 50 * 6 + 5000 - 4096) / 4)
+    expect(BigInt(p.get(`rawWord[${word}]`) as number) >> (BigInt((5000 - 4096 + 13_700) % 4) * 8n) & 0xffffn).toBe(1234n)
+    same(p)
+  })
+
+  it('puts the index where the name has it, for a field of an array of structures', () => {
+    const field = (name: string, type: string, off: number, hi = 2): object => ({ name: `L1.Pts[].${name}`, type, at: 4096 + off, dims: [{ lo: 1, hi: 2, stride: (hi + 1) * 12 }, { lo: 0, hi, stride: 12 }] })
+    const p = filled(plcWith(words, field('X', 'INT', 0), field('Y', 'REAL', 4), field('Z.On', 'BOOL', 10)))
+    same(p)
+    const q = filled(plcWith(words, field('X', 'INT', 0), field('Z.On', 'BOOL', 10), { name: 'Flat', type: 'INT', at: 4096 + 36 + 12 }))
+    q.setInput('l1.pts[2,1].x', 77)
+    expect([q.get('Flat'), q.get('L1.Pts[2,1].X')]).toEqual([77, 77])
+    for (const bad of ['L1.Pts[].X', 'L1.Pts.X[2,1]', 'L1.Pts[3,0].X', 'L1.Pts[2].X']) expect(q.get(bad), bad).toBeUndefined()
+    same(q)
+    const many = filled(plcWith(words, field('X', 'INT', 0, 599)))
+    expect(many.get('L1.Pts[2,599].X')).not.toBeUndefined()
+    same(many)
+    const over = manifest((s) => (s.variables = [{ name: 'A[].X', type: 'BYTE', at: 0, dims: [{ lo: 0, hi: 49_999 }] }, { name: 'B[].X', type: 'BYTE', at: 0, dims: [{ lo: 0, hi: 0 }] }]))()
+    expect([over.vars.length, over.skipped]).toEqual([50_000, 1])
+    for (const v of [{ name: 'A[].X' }, { name: 'A[][]', dims: [{ lo: 0, hi: 1 }] }, { name: 'A[]' }]) expect(withVar(v), JSON.stringify(v)).toThrow(/a name that cannot be read/)
+  })
+
+  it('refuses a distance that cannot be, and a last element outside its memory', () => {
+    const far = (type: string, stride: unknown, hi = 3): (() => unknown) => () => moduleProgram(plcWith({ name: 'A', type, at: 4096, dims: [{ lo: 0, hi, stride }] }))
+    for (const stride of [0, -4, 1.5, '4', NaN, MAX_MODULE_BYTES + 4]) expect(far('DINT', stride), String(stride)).toThrow(/whose distance cannot be/)
+    expect(far('DINT', 6)).toThrow(/whose distance cannot be/)
+    expect(far('INT', 6)).not.toThrow()
+    expect(far('DINT', 20_476)).not.toThrow()
+    expect(far('DINT', 20_480)).toThrow(/outside/)
+    expect(far('DINT', 4, 15_359)).not.toThrow()
+    expect(far('DINT', 4, 15_360)).toThrow(/outside/)
+    expect(far('DINT', 64, 1000)).toThrow(/outside/)
+  })
+
+  it('keeps a text in each form, whole, cut, empty and spoiled', () => {
+    for (const type of ['STRING', 'WSTRING'] as const) for (const form of TEXT_FORMS) for (const length of [1, 4, 5, 12]) {
+      const m = plcWith({ ...raw, dims: [{ lo: 0, hi: 63 }] }, { name: 'S', type, at: 4096, length, form }, { name: 'L', type, at: 8192, length, form, dims: [{ lo: 0, hi: 599 }] })
+      const p = moduleProgram(m)
+      const room = type === 'STRING' ? new TextEncoder() : null
+      for (const s of ['', 'a', 'abcd', 'abcde', 'twelve chars', 'thirteen char', '\u20ac', 'ab\u20ac', '\u{1f600}x']) for (const name of ['S', 'L[599]', 'L[3]']) {
+        p.setInput(name, s)
+        let fits = ''
+        for (const c of type === 'STRING' ? s : s.split('')) {
+          if ((room ? room.encode(fits + c).length : (fits + c).length) > length) break
+          fits += c
+        }
+        expect(p.get(name), `${type} ${form} ${length} ${s}`).toBe(fits)
+        same(p)
+      }
+      const rand = seeded(length)
+      for (let k = 0; k < 60; k++) {
+        for (let i = 0; i < 30; i++) p.setInput(`raw[${i}]`, Math.floor(rand() * (k % 3 === 0 ? 256 : k % 3 === 1 ? 128 : 3)))
+        expect((p.get('S') as string).length).toBeLessThanOrEqual(length)
+        same(p)
+      }
+    }
+  })
+
+  it('stores each form where the interface says', () => {
+    const put = (v: object, s: string): number[] => {
+      const p = moduleProgram(plcWith(raw, { name: 'S', ...v }))
+      for (let i = 0; i < 20; i++) p.setInput(`raw[${i}]`, 255)
+      p.setInput('S', s)
+      return Array.from({ length: 10 }, (_, i) => p.get(`raw[${i}]`) as number)
+    }
+    expect(put({ type: 'STRING', at: 4096, length: 4 }, 'ab')).toEqual([2, 0, 97, 98, 255, 255, 255, 255, 255, 255])
+    expect(put({ type: 'STRING', at: 4097, length: 4, form: 'zero' }, 'ab')).toEqual([255, 97, 98, 0, 255, 255, 255, 255, 255, 255])
+    expect(put({ type: 'STRING', at: 4096, length: 4, form: 'zero' }, 'abcdef')).toEqual([97, 98, 99, 100, 0, 255, 255, 255, 255, 255])
+    expect(put({ type: 'STRING', at: 4096, length: 4, form: 'after' }, 'abcd')).toEqual([97, 98, 99, 100, 0, 255, 4, 0, 255, 255])
+    expect(put({ type: 'WSTRING', at: 4096, length: 2, form: 'after' }, 'a')).toEqual([97, 0, 0, 0, 255, 255, 1, 0, 255, 255])
+    expect(put({ type: 'WSTRING', at: 4096, length: 2, form: 'zero' }, 'ab')).toEqual([97, 0, 98, 0, 0, 0, 255, 255, 255, 255])
+    const at = (v: object): (() => unknown) => () => moduleProgram(plcWith({ name: 'S', type: 'STRING', length: 4, ...v }))
+    expect(at({ at: 65531, form: 'zero' })).not.toThrow()
+    expect(at({ at: 65532, form: 'zero' })).toThrow(/outside/)
+    expect(at({ at: 65528, form: 'after' })).not.toThrow()
+    expect(at({ at: 65530, form: 'after' })).toThrow(/outside/)
+    expect(at({ at: 4097, form: 'after' })).toThrow(/outside/)
+    expect(at({ type: 'WSTRING', at: 4097, form: 'zero' })).toThrow(/outside/)
+    for (const form of ['nul', '', 5]) expect(withVar({ type: 'STRING', at: 4096, length: 4, form }), String(form)).toThrow(/text form/)
+    expect(withVar({ type: 'INT', at: 4096, form: 'zero' })).toThrow(/text form/)
+    expect(withVar({ type: 'CHAR', at: 4096, form: 'zero' })).toThrow(/text form/)
+  })
+
+  it('counts a time in its unit, both ways', () => {
+    const units = { ns: [1_500_000_000, 1500], us: [1_500_000, 1500], ms: [1500, 1500], s: [2, 2000], d: [19_781, 1_709_078_400_000] } as const
+    for (const [unit, [stored, ms]] of Object.entries(units)) for (const type of ['TIME', 'DATE', 'LDT', 'TOD']) {
+      const p = moduleProgram(plcWith({ name: 'D', type, at: 4096, unit }, { name: 'W', type: 'LINT', at: 4096 }, { name: 'A', type, at: 4096, unit, dims: [{ lo: 0, hi: 599 }] }))
+      p.setInput('W', stored)
+      expect([p.get('D'), p.get('A[0]')], `${type} ${unit}`).toEqual([ms, ms])
+      same(p)
+      p.setInput('W', 0)
+      p.setInput('D', ms)
+      expect(p.get('W')).toBe(stored)
+      p.setInput('D', -ms)
+      expect(p.get('W')).toBe(-stored)
+      same(p)
+    }
+    const p = moduleProgram(plcWith({ name: 'D', type: 'DATE', at: 4096, unit: 'd' }, { name: 'W', type: 'LINT', at: 4096 }))
+    p.setInput('D', 86_400_000 * 3 - 1)
+    expect(p.get('W')).toBe(2) // a moment of a day is of that day
+    p.setInput('D', -1)
+    expect(p.get('W')).toBe(-1)
+    for (const unit of ['h', '', 5]) expect(withVar({ type: 'DATE', at: 4096, unit }), String(unit)).toThrow(/a unit that cannot be read/)
+    expect(withVar({ type: 'DINT', at: 4096, unit: 's' })).toThrow(/a unit that cannot be read/)
   })
 })
 

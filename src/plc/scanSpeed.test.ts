@@ -107,6 +107,17 @@ const WIDE = (() => {
   return `PROGRAM Main VAR ${decls} END_VAR ${body} END_PROGRAM`
 })()
 
+/** Real arithmetic through the standard functions: fast only while scanWasmMath.ts writes them as instructions. */
+const MATH = `PROGRAM Main
+VAR i : DINT; n : DINT; x : LREAL; y : LREAL; s : LREAL; END_VAR
+n := n + 1; s := 0.0;
+FOR i := 1 TO 200 DO
+  x := DINT_TO_LREAL(i) * 0.01 + DINT_TO_LREAL(n);
+  y := SQRT(x) * 1.5 - x / 3.0;
+  s := s + ABS(y) * 0.25 + LIMIT(0.0, y, 100.0);
+END_FOR;
+END_PROGRAM`
+
 function build(engine: ScanEngine, src: string): CompiledProgram {
   const was = setScanEngine(engine)
   try {
@@ -157,6 +168,7 @@ function gatedRatio(name: string, src: string, floor: number, batch: number): nu
 //   calls   8.6 - 14x | a FUNCTION's region reset through initDecls on every call (no starting snapshot) 2.9 - 3.6x
 //   long    32 - 59x (slow CI runners 23.9 - 25x) | every store coerced again 12 - 20x, sub-function splitting off 5.2 - 7.6x
 //   wide   102 - 172x | every store coerced again 29 - 55x, sub-function splitting off 7.5 - 64x
+//   math   650 - 832x | every standard function called in the host 9.9 - 13.6x (four runs)
 // Raise a floor with a measurement, as the build budgets are; lowering one means something got slower, which is the
 // question this file exists to ask - unless the floor was set from too few readings. The ratio moves with the CPU (a
 // slow CI runner overlaps the regressed band a fast laptop reads), so wide's floor of 45 is provisional until the
@@ -168,6 +180,9 @@ describe('the typed engine keeps its speed over the walker (a silent regression 
   })
   it('calls: a FUNCTION reset from its starting snapshot, builtins dispatched once', { timeout: 60_000 }, () => {
     expect(gatedRatio('calls', CALLS, 6, 150)).toBeGreaterThanOrEqual(6)
+  })
+  it('real arithmetic: the standard functions written as instructions, not called', { timeout: 60_000 }, () => {
+    expect(gatedRatio('math', MATH, 60, 150)).toBeGreaterThanOrEqual(60)
   })
   it('a long body: split into sub-functions V8 optimises, no needless coercion', { timeout: 120_000 }, () => {
     expect(gatedRatio('long', LONG, 21, 40)).toBeGreaterThanOrEqual(21)

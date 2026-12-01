@@ -53,7 +53,10 @@ instruction at an address worked out when the body is written.
   in the first second, in three browser engines.
 - **One module per body.** A user block's body is called through a table the bodies of one program share
   (`publishWasmBody`), with no JavaScript between caller and callee. Everything else a body needs from the host is
-  an import: the standard blocks, the builtin functions, faults, methods, texts. A long statement list is split into
+  an import: the standard blocks, the builtin functions, faults, methods, texts. Real arithmetic and the conversions
+  between numbers are written as instructions instead, and the math set is imported with nothing between
+  ([scanWasmMath.ts](../src/plc/scanWasmMath.ts)), since a call of a helper costs ten times the arithmetic around it.
+  A long statement list is split into
   functions of a few kilobytes, and a statement's temporaries go back to a pool when it ends, since a function with
   thousands of locals is slow to compile.
 - **The clock goes by a global.** A scan's clock is a whole number of nanoseconds, past 2^31 after two seconds. A

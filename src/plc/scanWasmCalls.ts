@@ -6,6 +6,7 @@ import { identKey } from './program'
 import { big, FB_INPUT_TYPES, FB_INPUTS, is64 } from './runtime'
 import type { MethodRunner } from './scanCodegen'
 import type { Emitter } from './scanWasm'
+import { nativeBuiltin } from './scanWasmMath'
 import { INPUT_ALIASES } from './held'
 import { no, type Kind, type Held, I32, I64, F64, VOID, isWidth, isLong, kindOf, placeOf, type Address, type Host, textOf, readsOnly } from './scanWasmBase'
 import type { FieldLayout, TypeLayout } from './typed/layout'
@@ -17,6 +18,8 @@ import { StError, isStringType } from './types'
  *  goes and comes back as an i64, which the helper sees as the bigint the walker hands the same function ('l'; 'L'
  *  one read unsigned). */
 export function builtin(em: Emitter, e: Extract<Expr, { node: 'call' }>, textOut: boolean | 'T' = false): Kind {
+  const native = textOut ? null : nativeBuiltin(em, e)
+  if (native) return native
   const w = em.w
   let sig = ''
   // a comparison function with a 64-bit integer among its arguments takes them in one form (builtins.ts)

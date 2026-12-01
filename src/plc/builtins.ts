@@ -4,7 +4,8 @@
 //
 // Each builtin is wired into two surfaces, kept side by side here so they can't drift:
 //   - the type checker -> `builtinResultType` (validates args, returns the result type)
-//   - both scan engines -> `evalBuiltin`      (computes the value; a WebAssembly body calls it as an import)
+//   - both scan engines -> `evalBuiltin`      (computes the value; a WebAssembly body calls it as an import,
+//     or works it out itself: scanWasmMath.ts)
 // The non-trivial semantics (width-correct shifts/rotates, rounding conversions) live as
 // helpers in runtime.ts.
 
@@ -143,6 +144,8 @@ function parseConv(name: string): { src: ScalarType; dst: ScalarType } | null {
   }
   return r
 }
+/** The types a conversion's name spells (`DINT_TO_LREAL`), or null for any other function. */
+export const numericConversion = (name: string): { src: ScalarType; dst: ScalarType } | null => parseConv(name)
 function parseConvUncached(name: string): { src: ScalarType; dst: ScalarType } | null {
   // the calendar types' long names spell the same conversions: DATE_AND_TIME_TO_TIME_OF_DAY is DT_TO_TOD
   const m = name.replace(/DATE_AND_TIME/g, 'DT').replace(/TIME_OF_DAY/g, 'TOD').match(/^([A-Z]+)_TO_([A-Z]+)$/)

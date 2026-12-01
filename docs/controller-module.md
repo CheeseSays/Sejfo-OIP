@@ -47,6 +47,12 @@ from nowhere else, so the same inputs at the same times give the same run.
 **A scan.** Before a scan the app writes the program's inputs into memory, and after it reads the outputs. A held force
 is written on both sides of it, and not within it: what the module does between the two is its own. The app calls `oip_run_task` when a task is due, the highest priority first.
 
+**The app decides what is due.** Each call of `oip_run_task` scans that task once and no other, whatever the time is and
+however long it has been since the last call. A module does not skip a call, or make up for one it thinks was missed. A
+soft PLC with a scheduler of its own runs the task it is asked for and leaves its scheduler out of it. `check-module`
+warns of a task that seems to skip calls. It can tell only where a listed integer counts the task's scans, and it does
+not find every case.
+
 **A restart** is a new instance on new memory. A module keeps nothing outside its memory.
 
 **A fault** stops the program until it is restarted. The app reads nothing it wrote in that scan.

@@ -4,7 +4,7 @@
 //
 // The files are read first, which runs nothing. Then the module is run on a worker, which is ended if it does not
 // answer: that its scans return, that a restart puts it back, that it goes by the clock it is given, and that the same
-// inputs give the same run. `--stamp` writes the module's SHA-256 into the manifest before any of it.
+// inputs give the same run. A task that seems to skip calls is a warning, and fails nothing. `--stamp` writes the module's SHA-256 into the manifest before any of it.
 //
 // Exit 0 = it conforms, 1 = it does not, 2 = usage/IO error.
 
@@ -83,7 +83,9 @@ if (read) {
       } else if (m.next) {
         what = m.next
         wait(8_000)
-      } else say(m.ok, m.what, m.why)
+      } else if (m.warn) console.log(`! ${m.warn}`)
+      else if (m.note) console.log(`- ${m.note}`)
+      else say(m.ok, m.what, m.why)
     })
     worker.on('error', (e) => {
       clearTimeout(late)

@@ -140,7 +140,7 @@ Never hand-edit scene.json; these go through the same checks the editor does.
 - **`npm run check-module -- <module.wasm> <manifest.json> [--stamp]`** - whether a compiled program conforms to the
   controller module interface ([controller-module.md](controller-module.md)): what it exports and imports, where its
   variables are, and, run on a worker that is ended if it hangs, that it goes by the clock it is given and gives the same
-  run twice. `--stamp` writes the module's hash into the manifest first.
+  run twice. It warns of a task that seems to skip calls. `--stamp` writes the module's hash into the manifest first.
 - **`npm run assign-io -- <project-folder> [--list <io-list.csv>] [--poll <inputBase>,<outputBase>]`** - the PLC
   panel's Assign I/O: each tag a part is wired to by name is declared at an I/O address (`Eye AT %IX0.0 : BOOL`) and
   its parts are rewired to the address. `--list` takes the addresses from an I/O list; `--poll` addresses for a PLC

@@ -471,6 +471,76 @@ describe('what is copied and found in one go', () => {
   })
 })
 
+describe('one bit of a word', () => {
+  const WORDS = ['SINT', 'USINT', 'BYTE', 'INT', 'UINT', 'WORD', 'DINT', 'UDINT', 'DWORD', 'LINT', 'ULINT', 'LWORD']
+  const m = manifest((s) => {
+    s.variables = [
+      ...(s.variables as object[]),
+      ...CONTROLLER_TYPES.map((type, i) => ({ name: `V${type}`, type, at: 4096 + i * 16, ...(/STRING/.test(type) ? { length: 4 } : {}) })),
+      { name: 'Arr', type: 'INT', at: 8192, dims: [{ lo: 0, hi: 3 }] },
+      { name: 'Long', type: 'DINT', at: 12000, dims: [{ lo: 0, hi: 999 }] },
+      { name: 'K', type: 'INT', at: 8300, constant: true },
+      { name: 'Named', type: 'INT', at: 8304 },
+      { name: 'Named.7', type: 'BOOL', at: 8310 },
+      { name: 'Out', type: 'WORD', at: 8400, address: '%MW4' },
+    ]
+  })()
+  const rig = () => moduleProgram({ ...plc(), manifest: m })
+
+  it('is set, cleared and read where it is, and leaves the others', () => {
+    for (const type of WORDS) {
+      const size = /^(U?SINT|BYTE)$/.test(type) ? 8 : /^U?INT$|^WORD$/.test(type) ? 16 : /^(U?DINT|DWORD)$/.test(type) ? 32 : 64
+      const p = rig()
+      for (let n = 0; n < size; n++) {
+        p.setInput(`v${type.toLowerCase()}.${n}`, true)
+        const top = n === size - 1 && /^[SDL]?INT$/.test(type)
+        expect(BigInt(p.get(`V${type}`) as number | string), `${type}.${n}`).toBe(top ? -(2n ** BigInt(n)) : 2n ** BigInt(n))
+        for (let k = 0; k < size; k++) if ((p.get(`V${type}.${k}`) === true) !== (k === n)) expect.fail(`${type}.${k} while ${n} is set`)
+        p.setInput(`V${type}.${n}`, false)
+        expect(p.get(`V${type}`)).toBe(0)
+      }
+      expect(p.get(`V${type}.${size}`), type).toBeUndefined()
+    }
+  })
+
+  it('is one of no other type, of no constant, and gives way to a variable of its name', () => {
+    const p = rig()
+    for (const type of CONTROLLER_TYPES.filter((t) => !WORDS.includes(t))) expect(p.get(`V${type}.0`), type).toBeUndefined()
+    for (const bad of ['VINT.', 'VINT.-1', 'VINT.1.1', 'VINT.016', 'VINT.x', '.1', 'Nope.1', 'Arr.1', 'Arr[9].1', '%MW4.1']) expect(p.get(bad), bad).toBeUndefined()
+    p.setInput('K.1', true)
+    expect(p.get('K')).toBe(0)
+    p.setInput('Named.7', true)
+    expect([p.get('Named'), p.get('Named.7')]).toEqual([0, true])
+    expect(p.get('VINT.3')).toBe(false)
+    expect([p.varInfo('Named.7')?.type, p.varInfo('VINT.3'), p.varInfo('In3')?.type]).toEqual(['BOOL', undefined, 'BOOL'])
+    for (const list of [p.inputs, p.outputs, p.bindable, Object.keys(p.watch)]) expect(list.some((n) => n.startsWith('V') && n.includes('.'))).toBe(false)
+  })
+
+  it('is written once, and held against the program, in a variable or an element', () => {
+    for (const word of ['L1.Grown', 'Arr[2]', 'Long[999]']) {
+      const p = rig()
+      const link = new LocalPlcLink(p)
+      link.force(`${word}.3`, true)
+      link.stepTask(0, {}, 0.01)
+      expect(p.get(word), word).toBe(8)
+    }
+    const p = rig()
+    const link = new LocalPlcLink(p)
+    const bit = (): number => (p.get('L1.Count') as number) & 16
+    link.setForces({ 'L1.Count.4': true })
+    for (let i = 0; i < 3; i++) link.stepTask(0, {}, 0.01)
+    expect(bit()).toBe(16)
+    link.setForces({ 'L1.Count.4': false })
+    for (let i = 0; i < 40; i++) {
+      link.stepTask(0, {}, 0.01)
+      expect(bit()).toBe(0)
+    }
+    link.setForces({})
+    for (let i = 0; i < 16; i++) link.stepTask(0, {}, 0.01)
+    expect(bit()).toBe(16)
+  })
+})
+
 describe('tasks that are not periodic', () => {
   /** the fixture's one task, as `task` says, on a step of 1/60 s */
   const rig = (task: object) => {

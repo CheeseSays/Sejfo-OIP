@@ -109,6 +109,8 @@ const NS_PER_MS = 1e6
 const isWide = (type: string): boolean => type === 'LINT' || type === 'ULINT' || type === 'LWORD'
 const isTime = (type: string): boolean => TYPES.get(type)!.kind === WATCH_KIND.F64 && TYPES.get(type)!.store === 'i64'
 const isText = (type: string): boolean => TYPES.get(type)!.kind === WATCH_KIND.STRING
+/** an integer or a bit string, whose bits a name can reach */
+const isWord = (type: string): boolean => !isTime(type) && !isText(type) && !['BOOL', 'REAL', 'LREAL'].includes(type)
 const wirable = (type: string): boolean => !isWide(type) && !isTime(type) && !isText(type)
 /** the bytes one value takes in the module */
 const bytesOf = (v: Pick<ModuleVar, 'type' | 'length'>): number => {
@@ -396,10 +398,18 @@ function declarations(manifest: ControllerManifest) {
     }
     return { ...a.base, name: `${a.base.name}[${index.map(Number).join(',')}]`, at }
   }
+  // One bit of a word (`L1.Status.3`), as a BOOL that is a bit of one of its bytes. Memory is little-endian.
+  const bitOf = (name: string): ModuleVar | undefined => {
+    const m = /^([^%].*)\.([0-9]{1,2})$/.exec(name)
+    const word = m ? (vars.get(m[1]!) ?? folded.get(m[1]!.toUpperCase()) ?? element(m[1]!)) : undefined
+    const n = Number(m?.[2])
+    if (!word || !isWord(word.type) || n >= TYPES.get(word.type)!.size * 8) return undefined
+    return { ...word, name, type: 'BOOL', at: word.at + (n >> 3), bit: n & 7, dir: null, address: null }
+  }
   // A force or a write finds its element again on every scan, so what was found is kept, up to a number of them.
   const found = new Map<string, ModuleVar>()
   const kept = (name: string): ModuleVar | undefined => {
-    const v = folded.get(name.toUpperCase()) ?? element(name)
+    const v = folded.get(name.toUpperCase()) ?? element(name) ?? bitOf(name)
     if (v) {
       if (found.size >= MAX_FOUND) found.clear()
       found.set(name, v)
@@ -424,7 +434,8 @@ function declarations(manifest: ControllerManifest) {
     manifest.vars.flatMap((v) => (!free(v) ? [] : [...(v.address?.startsWith(area) ? [v.address] : []), ...(v.dir === dir ? [v.name] : [])]))
   const varInfo = (name: string): VarInfo | undefined => {
     const v = find(name)
-    return v ? { type: scalarOf(v.type), constant: v.constant } : undefined
+    // (a word's bit is no variable: what publishes the variables lists the word)
+    return v && (v.bit === null || vars.has(v.name)) ? { type: scalarOf(v.type), constant: v.constant } : undefined
   }
   return {
     vars,

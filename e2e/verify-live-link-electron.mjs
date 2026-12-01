@@ -143,7 +143,7 @@ try {
   await script([1])
   await click('setting-live-link')
   check('the switch asks first', !!(await until(async () => (await asked()).length === 1)), (await asked())[0])
-  check('...says it cannot change anything, and what goes on under a covered window', /cannot change anything/.test((await asked())[0]) && /covered or minimized/.test((await asked())[0]))
+  check('...says it cannot change anything on its own, and what goes on under a covered window', /cannot change anything/.test((await asked())[0]) && /covered or minimized/.test((await asked())[0]))
   check('Cancel opens nothing', (await get('/v1/hello', 'x')) === null)
   await script([0])
   await page.waitForFunction(() => !document.querySelector('[data-testid="setting-live-link"]').disabled)
@@ -244,6 +244,62 @@ try {
   check('...and all of its values arrive', !!(await until(() => mod.values['L1.Count'] > 20)), Object.keys(mod.values).join(', '))
   check('...under the names and types it declares', (await names())?.variables.some((v) => v.name === 'L1.Count'))
 
+  // --- changing things, each by its own permission ---
+  const post = (path, body, t = token) => fetch(`${base}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${t}` }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }))
+  const id = () => mod.last('hello').program.id
+  const set = (values) => ({ program: id(), values })
+  check('nothing may be changed until it is allowed', (await Promise.all([post('/v1/write', set({ 'L1.Grown': 5 })), post('/v1/force', set({ 'L1.Grown': 5 })), post('/v1/release', { program: id(), all: true }), post('/v1/control', { action: 'stop' })])).every((r) => r.status === 403))
+  const allow = async (what, answer) => {
+    await script([answer])
+    return page.evaluate((w) => window.oipLiveLink.setAllowed(w, true), what)
+  }
+  check('each is asked for, and Cancel allows nothing', (await allow('write', 1)).allowed.write === false && (await asked()).length === 1 && (await post('/v1/write', set({ 'L1.Grown': 5 }))).status === 403)
+  await allow('write', 0)
+  check('a write sets the value, and says what it could not set', JSON.stringify(Object.keys((await post('/v1/write', set({ 'L1.Grown': 5, Nope: 1 }))).body.refused)) === '["Nope"]' && !!(await until(() => mod.values['L1.Grown'] === 5)))
+  check('...and to write is not to force or to stop', (await post('/v1/force', set({ 'L1.Grown': 6 }))).status === 403 && (await post('/v1/control', { action: 'stop' })).status === 403)
+  check('...and not of another program', (await post('/v1/write', { program: 'other', values: { 'L1.Grown': 9 } })).status === 409)
+  await allow('force', 0)
+  await post('/v1/force', set({ 'L1.Grown': 7 }))
+  check('a force holds', !!(await until(() => mod.values['L1.Grown'] === 7)) && (await page.evaluate(() => window.__oip.controller.plcForces['L1.Grown'])) === 7)
+  await post('/v1/release', { program: id(), names: ['L1.Grown'] })
+  check('...until it is released', (await page.evaluate(() => Object.keys(window.__oip.controller.plcForces).length)) === 0)
+  await allow('control', 0)
+  check('all three are remembered', JSON.stringify(remembered().allowed) === '{"write":true,"force":true,"control":true}', JSON.stringify(remembered()))
+  check('pause and resume', (await post('/v1/control', { action: 'pause' })).status === 200 && !!(await until(() => mod.last('state')?.paused === true)) && (await post('/v1/control', { action: 'resume' })).status === 200 && !!(await until(() => mod.last('state')?.paused === false)))
+  check('stop and run', (await post('/v1/control', { action: 'stop' })).status === 200 && !!(await until(() => mod.last('state')?.running === false)) && (await post('/v1/control', { action: 'run' })).status === 200 && !!(await until(() => mod.last('hello')?.program?.kind === 'module', 60000)))
+  check('...and not what is done already', (await post('/v1/control', { action: 'run' })).status === 409)
+
+  // --- a new build of the two files ---
+  const at = { wasm: join(profileDir, 'built.wasm'), json: join(profileDir, 'built.json') }
+  const build = (extra) => {
+    const bytes = Buffer.from(fixtureModule({ pages: extra }))
+    writeFileSync(at.wasm, bytes)
+    writeFileSync(at.json, JSON.stringify(fixtureManifest(sha(bytes))))
+    return sha(bytes)
+  }
+  build(1)
+  const held = () => page.evaluate(() => window.__oip.store.getState().plcModule?.sha256)
+  const chooser = page.waitForEvent('filechooser', { timeout: 20000 })
+  await app.evaluate(({ Menu, BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows()[0]
+    Menu.getApplicationMenu().getMenuItemById('plc.loadModule').click({}, w, w.webContents)
+  })
+  await (await chooser).setFiles([at.wasm, at.json])
+  check('File > Load Compiled Program loads the two files', !!(await until(async () => (await page.evaluate(() => window.__oip.store.getState().plcModule?.name)) === 'built')))
+  await sleep(1200)
+  const runsNow = (await get('/v1/hello', token)).body.program.id
+  const two = build(2)
+  check('a new build of them is loaded by itself', !!(await until(async () => (await held()) === two, 15000)))
+  check('...and does not run until Reload', (await get('/v1/hello', token)).body.program.id === runsNow)
+  check('...which a client may ask for', (await post('/v1/control', { action: 'reload' })).status === 200 && !!(await until(async () => { const p = (await get('/v1/hello', token)).body.program; return p && p.id !== runsNow }, 60000)))
+  await page.evaluate(() => window.__oip.store.setPlcModule(null))
+  build(3)
+  await sleep(2500)
+  check('a program taken out is not put back by a new build', (await held()) === undefined)
+  await page.evaluate(() => window.__oip.controller.stop())
+  await page.evaluate(({ data, sha256, m }) => window.__oip.store.setPlcModule({ name: 'line', sha256, data, manifest: m }), { data: wasm.toString('base64'), sha256: sha(wasm), m: manifest })
+  await page.evaluate(() => window.__oip.controller.run())
+
   // --- taking it back ---
   await page.evaluate(() => window.oipLiveLink.newToken())
   check('a new token ends what the old one opened', !!(await until(() => mod.ended)) && /replaced/.test(mod.last('error')?.error ?? '') && (await get('/v1/hello', token)).status === 401)
@@ -256,6 +312,7 @@ try {
   await script([])
   await page.evaluate(() => window.oipLiveLink.setLink(false))
   check('turning it off ends every stream, and asks nothing', !!(await until(() => last.ended)) && (await asked()).length === 0)
+  check('...and takes every permission back', Object.values(remembered().allowed).every((v) => v === false))
   check('no page errors', errors.length === 0, errors.join(' | '))
 
   {

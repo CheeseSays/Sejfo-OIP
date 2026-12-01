@@ -12,6 +12,7 @@ const { LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, startLiveLink } = requir
 const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
 
 const PROGRAM = { kind: 'text', id: 'a'.repeat(64), source: 'a'.repeat(64), variables: 2 }
+const NONE = { write: false, force: false, control: false }
 const RUN = { running: true, paused: false, speed: 1, time: 1, fault: null }
 
 function page(host, id) {
@@ -19,6 +20,7 @@ function page(host, id) {
   p.attach = () => host.attach(id, {
     send: (channel, msg) => {
       p.sent.push([channel, msg])
+      if (channel === 'livelink:ask' && p.answer) setImmediate(() => host.answer(id, msg.n, p.answer(msg)))
       if (channel === 'livelink:ask' && p.variables) setImmediate(() => host.answer(id, msg.n, p.variables))
     },
     keepAwake: (on) => p.awake.push(on),
@@ -29,7 +31,8 @@ function page(host, id) {
 
 async function rig(run) {
   let token = newToken()
-  const host = new LiveLinkHost({ version: '9.9.9', askTimeoutMs: 100 })
+  const may = { write: false, force: false, control: false }
+  const host = new LiveLinkHost({ version: '9.9.9', askTimeoutMs: 100, allowed: () => may })
   const link = await startLiveLink(host, { port: 0, token: () => token })
   const call = (path, { method = 'GET', body, headers = {} } = {}) =>
     new Promise((resolve, reject) => {
@@ -78,7 +81,7 @@ async function rig(run) {
       streams.push(req)
     })
   try {
-    await run({ host, link, call, stream, renew: () => (token = newToken()), token: () => token })
+    await run({ may, host, link, call, stream, renew: () => (token = newToken()), token: () => token })
   } finally {
     for (const req of streams) req.on('error', () => {}).destroy()
     // (closing it a second time does nothing, and a server left open would keep a failed run from ending)
@@ -111,7 +114,7 @@ test('a page of any origin may ask, but is told nothing without the token', () =
 
 test('hello and the variables', () =>
   rig(async ({ host, call }) => {
-    assert.deepEqual((await call('/v1/hello')).body, { oip: 1, app: 'Open Industry Project', version: '9.9.9', program: null, state: { running: false, paused: false, speed: 1, time: 0, fault: null } })
+    assert.deepEqual((await call('/v1/hello')).body, { oip: 1, app: 'Open Industry Project', version: '9.9.9', allowed: NONE, program: null, state: { running: false, paused: false, speed: 1, time: 0, fault: null } })
     assert.deepEqual((await call('/v1/variables')).body, { program: null, variables: [] })
     const p = page(host, 1)
     host.program(1, PROGRAM)
@@ -307,14 +310,14 @@ test('what is remembered, and when it is served', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oip-live-'))
   try {
     const file = join(dir, 'live-link.json')
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE })
     const token = newToken()
     writeLiveLinkSetting(file, { enabled: true, token })
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token, allowed: NONE })
     writeFileSync(file, JSON.stringify({ enabled: 'yes', token: 'short' }))
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE })
     writeFileSync(file, '{')
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE })
     assert.equal(readFileSync(file, 'utf8'), '{')
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -326,4 +329,95 @@ test('what is remembered, and when it is served', () => {
   assert.deepEqual(at({ OIP_LIVE_PORT: '6000' }, true, undefined), { serve: true, port: 6000 })
   assert.deepEqual(at({ OIP_LIVE_PORT: 'x' }, false, undefined), { serve: false, port: 5190 })
   assert.deepEqual(at({ OIP_LIVE: '0', OIP_LIVE_PORT: '6000' }, false, true), { serve: false, port: 5190 })
+})
+
+const CHANGES = [
+  ['/v1/write', 'write', { program: PROGRAM.id, values: { A: true, B: 2 } }],
+  ['/v1/force', 'force', { program: PROGRAM.id, values: { A: true } }],
+  ['/v1/release', 'force', { program: PROGRAM.id, names: ['A'] }],
+  ['/v1/release', 'force', { program: PROGRAM.id, all: true }],
+  ['/v1/control', 'control', { action: 'stop' }],
+]
+
+test('a change needs its own permission, and no other gives it', () =>
+  rig(async ({ may, host, call }) => {
+    const p = page(host, 1)
+    host.program(1, PROGRAM)
+    p.answer = () => ({ done: true })
+    const asks = () => p.sent.filter(([c]) => c === 'livelink:ask').map(([, m]) => m)
+    for (const [path, needs, body] of CHANGES) {
+      Object.assign(may, { write: true, force: true, control: true, [needs]: false })
+      const before = asks().length
+      assert.equal((await call(path, { method: 'POST', body: JSON.stringify(body) })).status, 403, path)
+      assert.equal(asks().length, before, path)
+      // and a body is not read of one that may not
+      assert.equal((await call(path, { method: 'POST', body: '{' })).status, 403, path)
+      Object.assign(may, NONE, { [needs]: true })
+      assert.deepEqual((await call('/v1/hello')).body.allowed, { ...NONE, [needs]: true })
+      assert.equal((await call(path, { method: 'POST', body: JSON.stringify(body) })).status, 200, path)
+      assert.deepEqual([asks().at(-1).what, asks().at(-1).data], [path.slice(4), body])
+      assert.equal((await call(path, { method: 'POST', body: JSON.stringify(body), headers: { Authorization: 'Bearer no' } })).status, 401)
+      assert.equal((await call(path)).status, 405)
+    }
+  }))
+
+test('a change of another program, or a body it cannot read, does nothing', () =>
+  rig(async ({ may, host, call }) => {
+    Object.assign(may, { write: true, force: true, control: true })
+    const p = page(host, 1)
+    p.answer = () => ({ done: true })
+    const post = async (path, body) => (await call(path, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })).status
+    const id = PROGRAM.id
+    for (const [path, , body] of CHANGES) if (body.program) assert.equal(await post(path, body), 409, path)
+    host.program(1, PROGRAM)
+    for (const [path, , body] of CHANGES) if (body.program) assert.equal(await post(path, { ...body, program: 'b' }), 409, path)
+    const bad = { program: id, values: { A: 'text' } }
+    for (const b of ['{', [], null, {}, { values: { A: 1 } }, { program: id }, { program: id, values: {} }, { program: id, values: [1] }, bad, { program: id, values: { A: null } }, { program: id, values: { '': 1 } }, { program: 5, values: { A: 1 } }]) assert.equal(await post('/v1/write', b), 400, JSON.stringify(b))
+    assert.equal(await post('/v1/write', `{"program":"${id}","values":{"A":1e999}}`), 400)
+    for (const b of [{}, { program: id }, { program: id, names: [] }, { program: id, names: ['A'], all: true }, { program: id, all: false }, { program: id, names: [1] }]) assert.equal(await post('/v1/release', b), 400, JSON.stringify(b))
+    for (const b of [{}, { action: 'load' }, { action: 5 }]) assert.equal(await post('/v1/control', b), 400)
+    assert.equal(p.sent.filter(([c]) => c === 'livelink:ask').length, 0)
+  }))
+
+for (const [what, take, want] of [['a permission taken back', (r) => (r.may.write = false), 403], ['a token replaced', (r) => r.renew(), 401]]) test(`${what} while a body is on its way counts`, () =>
+  rig(async (r) => {
+    const { may, host, link, token } = r
+    may.write = true
+    const p = page(host, 1)
+    p.answer = () => ({ done: true })
+    host.program(1, PROGRAM)
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request(`${link.url}/v1/write`, { method: 'POST', agent: false, headers: { Authorization: `Bearer ${token()}` } }, (res) => resolve(res.resume().statusCode))
+      req.on('error', reject)
+      req.write('{"program":')
+      setTimeout(() => {
+        take(r)
+        req.end(`"${PROGRAM.id}","values":{"A":1}}`)
+      }, 50)
+    })
+    assert.equal(status, want)
+    assert.equal(p.sent.filter(([c]) => c === 'livelink:ask').length, 0)
+  }))
+
+test('what the editor refuses is told, and no answer is an error', () =>
+  rig(async ({ may, host, call }) => {
+    may.control = true
+    const p = page(host, 1)
+    const post = () => call('/v1/control', { method: 'POST', body: '{"action":"run"}' })
+    assert.equal((await post()).status, 503)
+    p.answer = () => ({ error: 'the simulation is running already' })
+    assert.deepEqual([(await post()).status, (await post()).body.error], [409, 'the simulation is running already'])
+  }))
+
+test('what may be changed is remembered while the link is on, and only what was allowed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oip-live-'))
+  const file = join(dir, 'x.json')
+  const token = newToken()
+  writeLiveLinkSetting(file, { enabled: true, token, allowed: { ...NONE, force: true } })
+  assert.deepEqual(readLiveLinkSetting(file).allowed, { ...NONE, force: true })
+  writeLiveLinkSetting(file, { enabled: false, token, allowed: { ...NONE, force: true } })
+  assert.deepEqual(readLiveLinkSetting(file).allowed, NONE)
+  writeFileSync(file, JSON.stringify({ enabled: true, allowed: { write: 'yes', force: 1, other: true } }))
+  assert.deepEqual(readLiveLinkSetting(file).allowed, NONE)
+  rmSync(dir, { recursive: true, force: true })
 })

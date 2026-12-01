@@ -1,4 +1,4 @@
-// The live link: a read-only view of the running program for another program on this computer (docs/live-link.md).
+// The live link: the running program, shown to and where the person allows it changed by another program on this computer (docs/live-link.md).
 //
 // Main is the transport. The editor says what is running and sends the values it is asked for (src/editor/links/
 // liveLink.ts). Nothing here knows what a variable is. Server-sent events over plain HTTP: the stream is one way, so it
@@ -106,6 +106,8 @@ class Stream {
 class LiveLinkHost {
   constructor(opts = {}) {
     this.info = { app: 'Open Industry Project', version: opts.version ?? '' }
+    /** what a client may change: { write, force, control } */
+    this.allowed = opts.allowed ?? (() => ({ write: false, force: false, control: false }))
     this.askTimeoutMs = opts.askTimeoutMs ?? ASK_TIMEOUT_MS
     /** id -> { send, keepAwake, program, state } */
     this.windows = new Map()
@@ -171,7 +173,7 @@ class LiveLinkHost {
   }
 
   hello() {
-    return { oip: VERSION, ...this.info, program: this.window?.program ?? null, state: this.window?.state ?? { ...STOPPED } }
+    return { oip: VERSION, ...this.info, allowed: { ...this.allowed() }, program: this.window?.program ?? null, state: this.window?.state ?? { ...STOPPED } }
   }
 
   /** `all` was for a small program, and this one is not. */
@@ -240,7 +242,7 @@ class LiveLinkHost {
   }
 
   /** Ask the window something it answers later; null when it does not. */
-  ask(what) {
+  ask(what, data) {
     const w = this.window
     if (!w) return Promise.resolve(null)
     const n = this.nextAsk++
@@ -250,7 +252,7 @@ class LiveLinkHost {
         resolve(null)
       }, this.askTimeoutMs)
       this.asks.set(n, { id: this.serving, resolve, timer })
-      w.send('livelink:ask', { n, what })
+      w.send('livelink:ask', data === undefined ? { n, what } : { n, what, data })
     })
   }
 
@@ -302,6 +304,24 @@ function wanted(body) {
   return { want: new Set(body.names) }
 }
 
+const ACTIONS = new Set(['run', 'pause', 'resume', 'stop', 'reload'])
+const isName = (n) => typeof n === 'string' && n !== '' && n.length > 0 && n.length <= MAX_NAME
+const isProgram = (b) => typeof b.program === 'string' && b.program !== ''
+/** The requests that change something: the permission each needs, and what is wrong with a body, or null. */
+const CHANGES = {
+  '/v1/write': { needs: 'write', ask: 'write', bad: (b) => badValues(b) },
+  '/v1/force': { needs: 'force', ask: 'force', bad: (b) => badValues(b) },
+  '/v1/release': { needs: 'force', ask: 'release', bad: (b) => (isProgram(b) && (b.all === true ? b.names === undefined : b.all === undefined && Array.isArray(b.names) && b.names.length > 0 && b.names.length <= MAX_NAMES && b.names.every(isName)) ? null : 'the body is {"program": id, "names": [...]} or {"program": id, "all": true}') },
+  '/v1/control': { needs: 'control', ask: 'control', bad: (b) => (ACTIONS.has(b.action) ? null : `the body is {"action": one of ${[...ACTIONS].join(', ')}}`) },
+}
+function badValues(b) {
+  const v = b.values
+  const ok = isProgram(b) && typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length > 0 && Object.keys(v).length <= MAX_NAMES
+  if (!ok) return 'the body is {"program": id, "values": {name: value}}'
+  if (!Object.entries(v).every(([n, x]) => isName(n) && (typeof x === 'boolean' || (typeof x === 'number' && Number.isFinite(x))))) return 'a value is true, false or a number'
+  return null
+}
+
 /** Serve `host` on loopback. `token`: a function, so a new one counts at once. */
 function startLiveLink(host, { port = DEFAULT_PORT, token }) {
   const server = http.createServer((req, res) => {
@@ -321,8 +341,10 @@ function startLiveLink(host, { port = DEFAULT_PORT, token }) {
       host.ask('variables').then((variables) => (Array.isArray(variables) && host.window?.program?.id === program.id ? send(res, 200, { program: program.id, variables }) : send(res, 503, { error: 'the editor did not answer' })))
       return
     }
-    if (path !== '/v1/stream') return send(res, 404, { error: 'not found: /v1/hello, /v1/variables and /v1/stream are' })
+    const change = Object.hasOwn(CHANGES, path) ? CHANGES[path] : null
+    if (path !== '/v1/stream' && !change) return send(res, 404, { error: 'not found: /v1/hello, /v1/variables and /v1/stream are' })
     if (!only('POST')) return
+    if (change && !host.allowed()[change.needs]) return send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` })
     const chunks = []
     let size = 0
     let over = false
@@ -340,6 +362,19 @@ function startLiveLink(host, { port = DEFAULT_PORT, token }) {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       } catch {
         return send(res, 400, { error: 'the body is not JSON' })
+      }
+      if (change) {
+        const why = typeof body !== 'object' || body === null || Array.isArray(body) ? 'the body is an object' : change.bad(body)
+        if (why) return send(res, 400, { error: why })
+        // (asked again: the body took time to come)
+        if (!host.allowed()[change.needs]) return send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` })
+        if (!sameToken(given[1], token())) return send(res, 401, { error: 'the token was replaced' })
+        if (change.ask !== 'control' && host.window?.program?.id !== body.program) return send(res, 409, { error: 'another program is running, or none' })
+        return void host.ask(change.ask, body).then((a) => {
+          if (res.destroyed) return
+          if (!a) return send(res, 503, { error: 'the editor did not answer' })
+          send(res, a.error ? 409 : 200, a)
+        })
       }
       const w = wanted(body)
       if (w.error) return send(res, 400, { error: w.error })

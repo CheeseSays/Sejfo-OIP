@@ -974,7 +974,7 @@ export function App({ store, sim }: AppProps) {
       const pkgSource = connectDesktopPackages(store)
       // Desktop only: serve the agent tools to the shell's MCP server (agent/desktopAgent.ts, docs/agent-tools.md)
       const stopAgent = connectDesktopAgent(store, ctrl, setAgentSession)
-      const stopLiveLink = connectLiveLink(() => ctrl.liveSource())
+      const stopLiveLink = connectLiveLink(() => ctrl.liveSource(), ctrl.liveChanges())
       if (import.meta.env.DEV || new URLSearchParams(location.search).has('hook')) {
         const hook = (window.__oip ??= {})
         Object.assign(hook, {

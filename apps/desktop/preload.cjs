@@ -346,18 +346,20 @@ contextBridge.exposeInMainWorld('oipLiveLink', {
     ipcRenderer.on('livelink:want', listener)
     return () => ipcRenderer.removeListener('livelink:want', listener)
   },
-  /** @param {(ask: {n: number, what: string}) => void} cb @returns {() => void} unsubscribe */
+  /** @param {(ask: {n: number, what: string, data?: unknown}) => void} cb @returns {() => void} unsubscribe */
   onAsk: (cb) => {
     const listener = (_event, ask) => cb(ask)
     ipcRenderer.on('livelink:ask', listener)
     return () => ipcRenderer.removeListener('livelink:ask', listener)
   },
   answer: (m) => ipcRenderer.send('livelink:answer', m),
-  /** Settings > Live link. @returns {Promise<{enabled: boolean, url: string, token: string}>} */
+  /** Settings > Live link. @returns {Promise<{enabled: boolean, url: string, token: string, allowed: object}>} */
   linkState: () => ipcRenderer.invoke('livelink:linkState'),
   /** Turn it on (main asks the person first) or off. @param {boolean} on */
   setLink: (on) => ipcRenderer.invoke('livelink:setLink', on === true),
   newToken: () => ipcRenderer.invoke('livelink:newToken'),
+  /** Let clients do one thing (main asks the person first), or stop letting them. @param {'write' | 'force' | 'control'} what @param {boolean} on */
+  setAllowed: (what, on) => ipcRenderer.invoke('livelink:setAllowed', what, on === true),
   onLinkChange: (cb) => {
     const listener = (_event, s) => cb(s)
     ipcRenderer.on('livelink:linkChanged', listener)

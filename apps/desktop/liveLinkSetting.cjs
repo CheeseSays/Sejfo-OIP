@@ -7,6 +7,9 @@ const { readFileSync, writeFileSync } = require('node:fs')
 
 const TOKEN = /^[A-Za-z0-9_-]{32,200}$/
 
+/** What a client may change: nothing, until the person allows it. */
+const NO_CHANGES = { write: false, force: false, control: false }
+
 /** The remembered choice and token, each undefined when there is none or it does not read. */
 function readLiveLinkSetting(file) {
   try {
@@ -14,16 +17,18 @@ function readLiveLinkSetting(file) {
     return {
       enabled: typeof v?.enabled === 'boolean' ? v.enabled : undefined,
       token: typeof v?.token === 'string' && TOKEN.test(v.token) ? v.token : undefined,
+      // (a link that was off allows nothing when it is on again)
+      allowed: Object.fromEntries(Object.keys(NO_CHANGES).map((k) => [k, v?.enabled === true && v?.allowed?.[k] === true])),
     }
   } catch {
-    return { enabled: undefined, token: undefined }
+    return { enabled: undefined, token: undefined, allowed: { ...NO_CHANGES } }
   }
 }
 
 /** Remember them, readable by this user alone. Best-effort: a failed write only loses the choice on the next launch. */
-function writeLiveLinkSetting(file, { enabled, token }) {
+function writeLiveLinkSetting(file, { enabled, token, allowed = NO_CHANGES }) {
   try {
-    writeFileSync(file, JSON.stringify({ enabled, token }), { mode: 0o600 })
+    writeFileSync(file, JSON.stringify({ enabled, token, allowed }), { mode: 0o600 })
   } catch {
     /* best-effort */
   }
@@ -40,4 +45,4 @@ function liveLinkAtStartup({ env, isolated, saved, defaultPort }) {
   return { serve: !isolated && saved === true, port: defaultPort }
 }
 
-module.exports = { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting }
+module.exports = { liveLinkAtStartup, NO_CHANGES, readLiveLinkSetting, writeLiveLinkSetting }

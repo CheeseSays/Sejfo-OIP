@@ -140,12 +140,18 @@ const M = defineMessages('settings', {
   changeFolder: 'Change folder…',
   liveLink: 'Live link',
   liveLinkAllow: 'Let other programs watch the running program',
-  liveLinkHint: 'a program or web page you give the token to can see its values. It cannot change anything.',
+  liveLinkHint: 'a program or web page you give the token to can see its values. It can change only what you allow below.',
   liveLinkUrl: 'Address',
   liveLinkUrlHint: 'give this and the token to the program that is to watch',
   liveLinkToken: 'Token',
   liveLinkTokenHint: 'whoever has it can watch. A new one disconnects them.',
   liveLinkNewToken: 'New token',
+  liveWrite: 'Let them change values',
+  liveWriteHint: 'one write, as in the Watch panel',
+  liveForce: 'Let them force values',
+  liveForceHint: 'a held value, and releasing any force',
+  liveControl: 'Let them run and stop',
+  liveControlHint: 'run, pause, stop and reload the simulation',
   liveLinkCouldNotStart: 'The live link could not start: {error}',
   agentConnections: 'Agent connections',
   allowAgents: 'Allow AI agents to connect',
@@ -785,7 +791,7 @@ function LiveLinkGroup(): ReactElement | null {
     setError('')
     what
       .then((s) => {
-        setLink({ enabled: s.enabled, url: s.url, token: s.token })
+        setLink({ enabled: s.enabled, url: s.url, token: s.token, allowed: s.allowed })
         if (s.error) setError(t(M.liveLinkCouldNotStart, { error: s.error }))
       })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
@@ -819,6 +825,20 @@ function LiveLinkGroup(): ReactElement | null {
               </button>
             </span>
           </Row>
+          {(
+            [
+              ['write', M.liveWrite, M.liveWriteHint],
+              ['force', M.liveForce, M.liveForceHint],
+              ['control', M.liveControl, M.liveControlHint],
+            ] as const
+          ).map(([what, label, hint]) => (
+            <Row key={what} label={t(label)} hint={t(hint)}>
+              <label className="setting-switch">
+                <input type="checkbox" data-testid={`setting-live-${what}`} checked={link.allowed[what]} disabled={busy} onChange={(e) => run(api.setAllowed(what, e.target.checked))} />
+                <span>{t(link.allowed[what] ? M.on : M.off)}</span>
+              </label>
+            </Row>
+          ))}
         </>
       )}
     </section>

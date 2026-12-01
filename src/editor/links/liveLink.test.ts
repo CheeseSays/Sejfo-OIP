@@ -3,6 +3,7 @@ import { sha256Hex } from '../../core/sha256'
 import { markKeySet } from '../../core/watchKeys'
 import { memoryTable, type WatchValue } from '../../core/watchTable'
 import { compile } from '../../plc/interpreter'
+import { liveChanges } from '../controller/liveChanges'
 import { LiveSourceState } from '../controller/liveSource'
 import { LiveLinkSession, type LiveLinkApi, type LiveSource, type LiveWant } from './liveLink'
 
@@ -199,5 +200,92 @@ describe('what the simulator runs, for the live link', () => {
     s.read(p, app(keyed({ A: 1 }, a)))
     expect(s.read({ ...p, plcAttached: false } as Args[0], app(null))).toMatchObject({ program: null, watch: null })
     expect(s.read({ ...p, uaProgram: link() } as Args[0], app(keyed({ A: 1 }, a))).watch).toEqual({ A: 1 })
+  })
+})
+
+describe('names asked for in another case', () => {
+  it('are sent as they were asked for, and one that is not there is missing once', () => {
+    const r = rig()
+    r.now.program = text('one')
+    r.now.watch = keyed({ 'L1.Count': 5, b: 1 }, {})
+    r.want(names('l1.count', 'L1.Count', 'B', 'nope'))
+    r.session.update()
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['l1.count', 5], ['L1.Count', 5], ['B', 1]], missing: ['nope'] }])
+    // another program's names are its own
+    r.now.program = text('two')
+    r.now.watch = keyed({ 'L1.COUNT': 6 }, {})
+    r.session.update()
+    expect(r.take('values')).toEqual([{ time: 1.5, values: [['l1.count', 6], ['L1.Count', 6]], missing: ['B', 'nope'] }])
+  })
+})
+
+describe('what a client of the live link changes', () => {
+  const changing = () => {
+    const did: unknown[] = []
+    const answers: unknown[] = []
+    let ask: (a: { n: number; what: string; data?: unknown }) => void = () => {}
+    const api = { attach() {}, detach() {}, program() {}, state() {}, values() {}, answer: (m) => void answers.push(m.answer), onWant: () => () => {}, onAsk: (cb) => ((ask = cb), () => {}) } as Partial<LiveLinkApi> as LiveLinkApi
+    const now: LiveSource = { program: text('one'), watch: keyed({ A: 1 }, {}), state: { ...STATE } }
+    const put = (kind: string) => (name: string, v: string): string | null => (name === 'Nope' ? 'no such value' : (did.push([kind, name, v]), null))
+    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), release: (n) => void did.push(['release', n]), control: (a) => (a === 'run' ? 'running already' : (did.push([a]), null)) })
+    return { now, did, send: (what: string, data: unknown) => (ask({ n: 1, what, data }), answers.at(-1)) }
+  }
+  const program = sha256Hex('one')
+
+  it('sets each value it can, and says why not of the rest', () => {
+    const r = changing()
+    expect(r.send('write', { program, values: { A: 2, Nope: 1, B: true } })).toEqual({ done: true, refused: { Nope: 'no such value' } })
+    expect(r.send('force', { program, values: { A: false } })).toEqual({ done: true, refused: {} })
+    expect(r.send('release', { program, names: ['A', 'B'] })).toEqual({ done: true })
+    expect(r.send('release', { program, all: true })).toEqual({ done: true })
+    expect(r.did).toEqual([['write', 'A', '2'], ['write', 'B', 'true'], ['force', 'A', 'false'], ['release', 'A'], ['release', 'B'], ['release', undefined]])
+  })
+
+  it('finds a name in any case', () => {
+    const r = changing()
+    r.now.watch = keyed({ 'L1.Count': 1, Loose: 2 }, {})
+    expect(r.send('write', { program, values: { 'l1.count': 2, loose: 1 } })).toEqual({ done: true, refused: {} })
+    expect(r.send('force', { program, values: { 'L1.COUNT': 3, loose: 4 } })).toEqual({ done: true, refused: {} })
+    r.send('release', { program, names: ['l1.COUNT', 'gone'] })
+    expect(r.did).toEqual([['write', 'L1.Count', '2'], ['write', 'Loose', '1'], ['force', 'L1.Count', '3'], ['force', 'Loose', '4'], ['release', 'L1.Count'], ['release', 'gone']])
+  })
+
+  it('does nothing to a program that has just taken the place of the one the client saw', () => {
+    const r = changing()
+    r.now.program = text('two')
+    for (const [what, more] of [['write', { values: { A: 2 } }], ['force', { values: { A: 2 } }], ['release', { all: true }]] as const) expect(r.send(what, { program, ...more })).toHaveProperty('error')
+    r.now.program = text('one')
+    r.now.watch = null
+    expect(r.send('write', { program, values: { A: 2 } })).toHaveProperty('error')
+    expect(r.did).toEqual([])
+  })
+
+  it('controls the run, and answers nothing it does not know', () => {
+    const r = changing()
+    expect(r.send('control', { action: 'stop' })).toEqual({ done: true })
+    expect(r.send('control', { action: 'run' })).toEqual({ error: 'running already' })
+    expect(r.send('load', { program })).toBeNull()
+    expect(r.did).toEqual([['stop']])
+  })
+
+  it('goes by the state the run is in', () => {
+    const did: string[] = []
+    const s = { running: false, paused: false }
+    let outOfDate = false
+    let blocker: string | null = null
+    const ec = { store: { getState: () => s }, run: () => void (s.running = true), stop: () => void (s.running = false), togglePause: () => void (s.paused = !s.paused), reloadProgram: () => void did.push('reload'), get programOutOfDate() { return outOfDate }, get programReloadBlocker() { return blocker } } as unknown as Parameters<typeof liveChanges>[0]
+    const c = liveChanges(ec)
+    for (const a of ['stop', 'pause', 'resume', 'reload']) expect(c.control(a), a).toBe('the simulation is stopped')
+    expect([c.control('run'), s.running]).toEqual([null, true])
+    expect(c.control('run')).toMatch(/already/)
+    for (const [a, paused] of [['resume', false], ['pause', true], ['pause', true], ['resume', false]] as const) expect([c.control(a), s.paused], a).toEqual([null, paused])
+    expect(c.control('reload')).toMatch(/up to date/)
+    outOfDate = true
+    blocker = 'partScene'
+    expect(c.control('reload')).toMatch(/cannot be reloaded/)
+    blocker = null
+    expect([c.control('reload'), did]).toEqual([null, ['reload']])
+    expect(c.control('load')).toBe('not an action')
+    expect([c.control('stop'), s.running]).toEqual([null, false])
   })
 })

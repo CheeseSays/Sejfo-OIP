@@ -5,7 +5,7 @@ live values on its own diagram, a plotter, a test. It is the app's own interface
 program the app runs, its own text and [controller modules](controller-module.md) alike, and it knows nothing of any
 client's diagrams or languages. A client adapts to it on its own side, outside this repository.
 
-This is version 1. It only reads. It is experimental: it may change until this line is gone.
+This is version 1. It shows values, and changes something only where the person allows it. It is experimental: it may change until this line is gone.
 
 Desktop only: a browser tab cannot be connected to. [scripts/live-link-client.mjs](../scripts/live-link-client.mjs) is a
 whole client in one file.
@@ -35,6 +35,7 @@ What is running now.
   "oip": 1,
   "app": "Open Industry Project",
   "version": "1.4.0",
+  "allowed": { "write": false, "force": false, "control": false },
   "program": { "kind": "text", "id": "<sha256>", "source": "<sha256>", "variables": 412 },
   "state": { "running": true, "paused": false, "speed": 1, "time": 12.3, "fault": null }
 }
@@ -61,7 +62,7 @@ declares them, and a client uses that spelling.
 
 The list leaves out the elements of an array of more than 512, and what is inside a function block other than the outputs
 of one that is a variable itself: its inputs (`Line.Fill.PT`), its own variables, the blocks inside it, and a block inside
-an array or a structure (`Line.Zones[3].Timer.Q`). A stream that names one is sent it, in any case. `missing` says which
+an array or a structure (`Line.Zones[3].Timer.Q`). A stream that names one is sent it. A name is found in any case, and sent as it was asked for. `missing` says which
 names there are not: a controller module has only the variables it lists, and so has a program text that runs on the
 slower reference engine or beside named controllers.
 
@@ -91,6 +92,22 @@ A client that does not keep up is sent the newest value of each name, not every 
 While a stream is open the simulation goes on when the app's window is covered or minimized. Otherwise it stops then.
 With several windows open, the link is to the one the person used last, and a stream moves with it: a `hello` says so.
 
-## Not in version 1
+## Changing things
 
-Writing a value, forcing one, loading a program, and Run or Stop. Each will be a permission of its own.
+Each of three permissions is off until the person turns it on in Settings > Live link, which asks first. They are for
+every client that has the token, and turning the link off takes them all back. `hello` says which are on as `allowed`.
+A request without its permission is answered 403.
+
+| Request | Permission | Body |
+|---|---|---|
+| `POST /v1/write` | `write` | `{ "program": "<id>", "values": { "Line.Start": true } }` |
+| `POST /v1/force` | `force` | the same. Each value is held until it is released |
+| `POST /v1/release` | `force` | `{ "program": "<id>", "names": ["Line.Start"] }`, or `"all": true` for every force, whoever set it |
+| `POST /v1/control` | `control` | `{ "action": "run" }`: or `pause`, `resume`, `stop`, `reload` |
+
+`program` is the `id` the client was told. With another program running, or none, nothing is done and the answer is 409.
+A value is `true`, `false` or a number, and is set as a person sets it in the Watch panel. `{ "done": true, "refused": {} }`
+is the answer, where `refused` gives the reason for each name that was not set; the others were. An action that cannot be
+done is answered 409. `run` needs no program: it starts the one the project holds.
+
+Loading a program and writing text are not in version 1.

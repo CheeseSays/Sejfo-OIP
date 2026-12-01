@@ -23,7 +23,8 @@ import type { AdsHost, EipHost, ExternalPlcLink, ExternalPlcStatus, OpcUaHost, P
 import { desktopOpcUaServerHost, OPC_UA_SERVER_OFF } from './links/opcUaServer'
 import type { OpcUaServerHost, OpcUaServerStatus, PublishedProgram } from './links/opcUaServer'
 import type { MqttPublisherStatus } from './links/mqttPublisherStatus'
-import type { LiveSource } from './links/liveLink'
+import type { LiveChanges, LiveSource } from './links/liveLink'
+import { liveChanges } from './controller/liveChanges'
 import { LiveSourceState } from './controller/liveSource'
 import { programOutOfDate, type ReloadBlocker } from './program/programReload'
 import { coverSceneSwapIfArriving } from './sceneSwapCover'
@@ -808,6 +809,11 @@ export class EditorController {
   /** What the simulator runs now, for the live link (links/liveLink.ts). */
   liveSource(): LiveSource {
     return this.liveSources.read(this.program, this)
+  }
+
+  /** What a client of the live link may change, when the person allows it (links/liveLink.ts). */
+  liveChanges(): LiveChanges {
+    return liveChanges(this)
   }
 
   /** The image of the program a write or force can reach: this app's program, else a followed run's. Unlike

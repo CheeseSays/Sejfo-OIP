@@ -5,7 +5,7 @@
 // Whoever replaces the table says which key set the new one has (the sim client, from the worker's count of attached
 // programs). A table nobody spoke for is its own key set, so its readers index it as they did before.
 
-import { putWatchValue, watchHas, type WatchValue } from './watchTable'
+import { putWatchValue, watchHas, watchKeysOf, type WatchValue } from './watchTable'
 
 const keySets = new WeakMap<object, object>()
 
@@ -31,4 +31,16 @@ export function withWatchValue<V extends WatchValue>(table: Readonly<Record<stri
   const next = (had ? putWatchValue(table, key, value) : null) ?? { ...table, [key]: value }
   if (had) markKeySet(next, keySetOf(table))
   return next
+}
+
+// each key set's names in upper case, made the first time one is asked for in another case than the program's
+const folded = new WeakMap<object, Map<string, string>>()
+
+/** The name a table answers for `name` in any case, or null: names compare without case, and a table's keys do not. */
+export function watchNameOf(table: Readonly<Record<string, WatchValue>>, name: string): string | null {
+  if (watchHas(table, name)) return name
+  const set = keySetOf(table)
+  let names = folded.get(set)
+  if (!names) folded.set(set, (names = new Map(watchKeysOf(table).map((k) => [k.toUpperCase(), k]))))
+  return names.get(name.toUpperCase()) ?? null
 }

@@ -19,7 +19,7 @@ const { registerEipIo, shutdownEip } = require('./eipIo.cjs')
 const { registerAdsIo, shutdownAds } = require('./adsIo.cjs')
 const { registerOpcUaServer } = require('./opcUaServer.cjs')
 const { DEFAULT_PORT: LIVE_DEFAULT_PORT, LiveLinkHost, newToken, registerLiveLink, startLiveLink } = require('./liveLink.cjs')
-const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
+const { liveLinkAtStartup, NO_CHANGES: NO_LIVE_CHANGES, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
 const { registerModuleWatch } = require('./moduleWatch.cjs')
 const { AgentHost, DEFAULT_PORT: MCP_DEFAULT_PORT, readModel, registerAgentHost, startMcpServer } = require('./mcpServer.cjs')
 const { createProjectTools } = require('./agentProjects.cjs')
@@ -1007,6 +1007,7 @@ function registerIpc() {
   ipcMain.handle('livelink:linkState', () => liveLinkState())
   ipcMain.handle('livelink:setLink', (event, on) => setLiveLink(appWindow(BrowserWindow.fromWebContents(event.sender)), on === true))
   ipcMain.handle('livelink:newToken', () => newLiveToken())
+  ipcMain.handle('livelink:setAllowed', (event, what, on) => setLiveAllowed(appWindow(BrowserWindow.fromWebContents(event.sender)), what, on === true))
   // The Inspector's USD import: a root layer the person picked, read with the layers and images beside it. USD layers
   // only, the one kind whose model is spread over its folder (editor/usdImport.ts)
   ipcMain.handle('model:readUsd', (_event, path) => (typeof path === 'string' && /\.(usd|usda|usdc)$/i.test(path) ? readModel(path) : { error: 'not a USD layer file' }))
@@ -1556,21 +1557,23 @@ async function setAgentDoor(win, on) {
 }
 
 // ── The live link (liveLink.cjs, docs/live-link.md) ──────────────────────────────────────────────
-// Read-only, off until Settings > Live link allows it, and every request carries a token: unlike the agent door it is
+// Off until Settings > Live link allows it, and every request carries a token: unlike the agent door it is
 // meant for other programs' pages too, so the token and not the origin is what lets one in.
+// It shows values. Changing anything is a permission of its own for each kind, and each is asked for.
 const LIVE_SETTING_FILE = join(app.getPath('userData'), 'live-link.json')
 const liveSetting = readLiveLinkSetting(LIVE_SETTING_FILE)
 let liveToken = liveSetting.token ?? newToken()
 // the person's answer, which a launch served by OIP_LIVE_PORT is not
 let liveAllowed = liveSetting.enabled
-const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken })
+let liveMay = liveSetting.allowed
+const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken, allowed: liveMay })
 const liveStart = liveLinkAtStartup({ env: process.env, isolated: app.commandLine.hasSwitch('user-data-dir'), saved: liveSetting.enabled, defaultPort: LIVE_DEFAULT_PORT })
-const liveHost = new LiveLinkHost({ version: app.getVersion() })
+const liveHost = new LiveLinkHost({ version: app.getVersion(), allowed: () => liveMay })
 /** the open link, { url, close }, or null while it is off */
 let liveLink = null
 
 function liveLinkState() {
-  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '' }
+  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '', allowed: liveMay }
 }
 
 function broadcastLiveLink() {
@@ -1603,6 +1606,8 @@ async function setLiveLink(win, on) {
     liveLink = null
     if (link) await link.close()
     liveAllowed = false
+    // turned on again, it only shows: what it may change is asked for again
+    liveMay = { ...NO_LIVE_CHANGES }
     rememberLiveLink()
     broadcastLiveLink()
     return liveLinkState()
@@ -1614,7 +1619,7 @@ async function setLiveLink(win, on) {
     message: 'Let other programs watch the program you run?',
     detail:
       'A program or a web page you give the token to can then see the names and values of your PLC program while the ' +
-      'simulation runs. It cannot change anything.\n\nThe simulation also goes on while this window is covered or ' +
+      'simulation runs. It cannot change anything unless you allow that as well.\n\nThe simulation also goes on while this window is covered or ' +
       'minimized, for as long as one is watching.',
     buttons: ['Allow', 'Cancel'],
     defaultId: 0,
@@ -1626,6 +1631,28 @@ async function setLiveLink(win, on) {
   const opened = await openLiveLink()
   if (opened.error) return { ...liveLinkState(), error: opened.error }
   liveAllowed = true
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
+const LIVE_CHANGES = {
+  write: ['Let those programs change values?', 'Each can then write a value of your PLC program while the simulation runs, as you can in the Watch panel.'],
+  force: ['Let those programs force values?', 'Each can then hold a value of your PLC program, whatever the program or the machine sets it to, and release any force.'],
+  control: ['Let those programs run and stop the simulation?', 'Each can then run, pause, stop and reload the simulation. Stop ends the run you have open.'],
+}
+
+async function setLiveAllowed(win, what, on) {
+  if (!Object.hasOwn(LIVE_CHANGES, what) || !liveLink || liveMay[what] === on) return liveLinkState()
+  if (on) {
+    const link = liveLink
+    const [message, detail] = LIVE_CHANGES[what]
+    const opts = { type: 'question', title: 'Live Link', message, detail: `This is for every program or web page that has the token. ${detail}`, buttons: ['Allow', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true }
+    const { response } = await (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+    // (the link was turned off while the question was open)
+    if (response !== 0 || liveLink !== link) return liveLinkState()
+  }
+  liveMay = { ...liveMay, [what]: on }
   rememberLiveLink()
   broadcastLiveLink()
   return liveLinkState()

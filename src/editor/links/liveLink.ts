@@ -4,8 +4,8 @@
 // Nothing is worked out while the link is off, and no value is read while nobody watches.
 
 import { sha256Hex } from '../../core/sha256'
-import { keySetOf } from '../../core/watchKeys'
-import { forEachWatchValue, watchHas, watchKeyCount, type WatchValue } from '../../core/watchTable'
+import { keySetOf, watchNameOf } from '../../core/watchKeys'
+import { forEachWatchValue, watchKeyCount, type WatchValue } from '../../core/watchTable'
 
 type Table = Readonly<Record<string, WatchValue>>
 
@@ -49,12 +49,24 @@ export interface LiveLinkApi {
   state(s: LiveState): void
   values(m: { time: number; values: [string, WatchValue][]; missing: string[] }): void
   onWant(cb: (want: LiveWant | null) => void): () => void
-  onAsk(cb: (ask: { n: number; what: string }) => void): () => void
+  onAsk(cb: (ask: { n: number; what: string; data?: unknown }) => void): () => void
   answer(m: { n: number; answer: unknown }): void
   linkState(): Promise<LiveLinkState>
   setLink(on: boolean): Promise<LiveLinkState & { error?: string }>
   newToken(): Promise<LiveLinkState>
+  setAllowed(what: LiveChange, on: boolean): Promise<LiveLinkState>
   onLinkChange(cb: (s: LiveLinkState) => void): () => void
+}
+
+/** What a client may be allowed to change. */
+export type LiveChange = 'write' | 'force' | 'control'
+
+/** What a client that is allowed to change things does it through (the controller). Each answers why it did not, or null. */
+export interface LiveChanges {
+  write(name: string, text: string): string | null
+  force(name: string, text: string): string | null
+  release(name?: string): void
+  control(action: string): string | null
 }
 
 /** The link as Settings shows it. The token is '' while it is off. */
@@ -62,6 +74,7 @@ export interface LiveLinkState {
   enabled: boolean
   url: string
   token: string
+  allowed: Record<LiveChange, boolean>
 }
 
 export function liveLinkApi(): LiveLinkApi | null {
@@ -96,6 +109,7 @@ export class LiveLinkSession {
   constructor(
     private readonly api: LiveLinkApi,
     private readonly source: () => LiveSource,
+    private readonly changes: LiveChanges | null = null,
   ) {
     this.#offs = [
       api.onWant((want) => {
@@ -104,7 +118,7 @@ export class LiveLinkSession {
         this.#sent.clear()
         this.update()
       }),
-      api.onAsk(({ n, what }) => api.answer({ n, answer: what === 'variables' ? this.variables() : null })),
+      api.onAsk(({ n, what, data }) => api.answer({ n, answer: what === 'variables' ? this.variables() : this.change(what, data) })),
     ]
     api.attach()
     this.update()
@@ -115,6 +129,33 @@ export class LiveLinkSession {
     const out: { name: string; type: string }[] = []
     if (program && watch) forEachWatchValue(watch, (name, v) => out.push({ name, type: program.typeOf(name) ?? (typeof v === 'boolean' ? 'BOOL' : typeof v === 'number' ? 'LREAL' : 'STRING') }))
     return out
+  }
+
+  /** Do what a client asked, or say why not. The shell has checked that it may, and the shape of what it sent. */
+  private change(what: string, data: unknown): unknown {
+    const c = this.changes
+    if (!c) return null
+    const d = data as { program?: string; values?: Record<string, number | boolean>; names?: string[]; all?: boolean; action?: string }
+    if (what === 'control') {
+      const error = c.control(d.action ?? '')
+      return error === null ? { done: true } : { error }
+    }
+    // the program a client saw, and not the one that has just replaced it: the same names may mean other things
+    const { program, watch } = this.source()
+    if (!program || !watch || liveProgramOf(program, watch).id !== d.program) return { error: 'another program is running, or none' }
+    if (what === 'release') {
+      if (d.all) c.release()
+      else for (const n of d.names ?? []) c.release(watchNameOf(watch, n) ?? n)
+      return { done: true }
+    }
+    if (what !== 'write' && what !== 'force') return null
+    const refused: [string, string][] = []
+    for (const [name, v] of Object.entries(d.values ?? {})) {
+      const key = watchNameOf(watch, name) ?? name
+      const why = c[what](key, String(v))
+      if (why !== null) refused.push([name, why])
+    }
+    return { done: true, refused: Object.fromEntries(refused) }
   }
 
   /** Look at what is running, and tell the shell what of it changed. */
@@ -154,7 +195,8 @@ export class LiveLinkSession {
     if (this.#want.all) forEachWatchValue(watch, take)
     // (beside all: an element of an array too long to list is answered by name only)
     for (const name of this.#want.names) {
-      const v = watchHas(watch, name) ? watch[name] : undefined
+      const key = watchNameOf(watch, name)
+      const v = key === null ? undefined : watch[key]
       if (v !== undefined) take(name, v)
       else if (whole) missing.push(name)
     }
@@ -168,7 +210,7 @@ export class LiveLinkSession {
 }
 
 /** Serve the live link while it is on and the editor is mounted. Returns the disconnect. */
-export function connectLiveLink(source: () => LiveSource): () => void {
+export function connectLiveLink(source: () => LiveSource, changes: LiveChanges): () => void {
   const api = liveLinkApi()
   if (!api) return () => {}
   let session: LiveLinkSession | null = null
@@ -177,7 +219,7 @@ export function connectLiveLink(source: () => LiveSource): () => void {
     if (on === (session !== null)) return
     if (timer) clearInterval(timer)
     session?.stop()
-    session = on ? new LiveLinkSession(api, source) : null
+    session = on ? new LiveLinkSession(api, source, changes) : null
     timer = session && setInterval(() => session?.update(), EVERY_MS)
   }
   let gone = false

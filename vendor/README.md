@@ -2,14 +2,14 @@
 
 ## jolt-physics (a fork of JoltPhysics.js)
 
-`vendor/jolt-physics-1.1.1-oip.13.tgz` is the physics engine the app runs: a build of
+`vendor/jolt-physics-1.1.1-oip.14.tgz` is the physics engine the app runs: a build of
 [JoltPhysics.js](https://github.com/jrouwe/JoltPhysics.js) (MIT) with additions this project needs, installed through a
 `file:` dependency in the root `package.json`. `npm install jolt-physics` from the registry gives upstream's build,
 which the app can run but only on its slower JavaScript fallbacks. `vendor/jolt-physics/` holds the unpacked package
 files the tarball is made from.
 
 **Source:** upstream commit `c43eabb4c90f4db4cb292f88a0d768efe896c3ca` ("Update to Jolt v5.7.0", three commits after
-the `1.1.1` tag; upstream has not tagged a release with Jolt 5.7.0) plus the seven patches in
+the `1.1.1` tag; upstream has not tagged a release with Jolt 5.7.0) plus the eight patches in
 `vendor/jolt-physics-src/`. `node scripts/jolt-src.mjs <dir>` fetches upstream at that commit and applies them as
 commits on a branch `oip/1.1.1-jolt-5.7.0`. What the build adds:
 
@@ -21,12 +21,14 @@ commits on a branch `oip/1.1.1-jolt-5.7.0`. What the build adds:
 - `BodySnapshot`, a batched reader for body positions and rotations;
 - SIMD in the single-threaded builds (upstream enables it only in the multithreaded ones), a build option set in step
   2 below rather than a source change;
-- two patches to Jolt itself, kept in the JoltPhysics.js tree under `patches/` with a `patches/README.md` that
+- three patches to Jolt itself, kept in the JoltPhysics.js tree under `patches/` with a `patches/README.md` that
   explains them. The CMake build applies them, in order, to the Jolt C++ source it fetches.
   `0001-coupled-planar-friction.patch`: a contact that is sliding resists spin less. `0002-friction-at-pressure-center.patch`:
   a body resting on several conveying surfaces is gripped by each in proportion to the weight it bears there, taken
-  from a planar pressure field over the overlaps and not from the solver's own split of the load. Bumping the
-  upstream Jolt version means re-checking both against the new solver, not just re-applying them.
+  from a planar pressure field over the overlaps and not from the solver's own split of the load.
+  `0003-contact-along-parallel-edges.patch`: two cylinders side by side touch along a line, so queued bottles and piled
+  drums do not sink into each other (`src/sim/roundCargo.test.ts`). Bumping the upstream Jolt version means re-checking
+  each against the new solver, not just re-applying it.
 
 The patches are source only; the compiled files exist only in this tarball.
 
@@ -39,6 +41,7 @@ The patches are source only; the compiled files exist only in this tarball.
 | `0005-ConveyorContactListener-keep-a-body-on-...` | a box riding a running facet is noted in the callback and its sleep test restarted after the step (`SetKeepConveyedAwake`, `KeepConveyedAwake`), so a slow or ramping belt keeps carrying it |
 | `0006-Share-a-rider-s-load-over-the-surfaces-...` | the second Jolt patch (friction at the center of pressure), `SetFrictionAtPressureCenter`, the seam-edge gate (`SetSeamEdgeGate`: a flat body's corner no longer catches on the next surface's edge, nor does the edge of a body coming onto it off an incline), and a patch step that applies every patch in order |
 | `0007-ConveyorSeams-remove-the-edge-between-...` | `ConveyorSeams`: the step's body-against-body collision, replaced for a linked conveyor body so the rider is collided against it and its neighbours into one internal-edge-removing collector |
+| `0008-Take-both-ends-of-the-line-where-...` | the third Jolt patch (contact along parallel edges) |
 
 ### Changing the engine
 
@@ -74,6 +77,9 @@ carries its workarounds for older ones.
    `npm install`, and update the version named in `THIRD_PARTY_NOTICES.md` and `vendor/jolt-physics/README.md`.
    Point the dependency at the tarball, never at the folder: a `file:` folder is symlinked, which breaks vite's
    dependency pre-bundling.
+
+The wasm link step does not depend on the Jolt library, so a build that only changes a Jolt patch recompiles it and
+leaves the old `dist/` in place. Empty `dist/` first, and check that the `.wasm` hash changed.
 
 ### Checking a new build
 

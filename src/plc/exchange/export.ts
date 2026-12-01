@@ -627,7 +627,7 @@ function programBody(name: string, texts: Map<string, string>): string {
  * accessVars?, configVars?, ... so a `resource` after the globals is schema-invalid, however sensible
  * it reads. Caught by validating against PLCopen's own XSD; the structural string
  * assertions never saw it. A `resource` is task*, globalVars*, pouInstance* in turn, which is where
- * an instance with no task (the continuous one) goes.
+ * an instance with no task (which runs each step) goes.
  */
 function configurationXml(config: ConfigurationDef | null, programName: string, scanMs: number, globals: string, outsideType: string): string[] {
   /** the type an instance runs: the code outside every POU goes out as `outsideType` */

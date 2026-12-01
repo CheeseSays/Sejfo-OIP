@@ -425,7 +425,7 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
 
   const tasks = taskTable(config)
   // The clock as each task reads it (ns). A task's scans come due in release order and each moves
-  // its reading on by its dt, so a periodic task reads its scan's release time and the continuous
+  // its reading on by its dt, so a periodic task reads its scan's release time and the step
   // one the end of the step: one controller clock, read at each scan. Kept per task because only
   // the scheduler knows when a scan was released; the readings part only if one task sheds scans.
   const clocks = tasks.map(() => 0)

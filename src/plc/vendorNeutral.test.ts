@@ -37,6 +37,16 @@ describe('no interface but our own', () => {
     expect(all.length).toBeGreaterThan(500)
   })
 
+  it('calls no task by the word one vendor calls it', () => {
+    const word = ['contin', 'uous'].join('')
+    const said = new RegExp(`${word}(ly)? (task|program)|task[^.\\n]{0,30} ${word}|runs? (it )?${word}ly|kind\\W{1,4}${word}`, 'i')
+    for (const bad of [`a ${word} task`, `${word} programs`, `it runs ${word}ly`, `kind: '${word}'`, `"kind": "${word}"`]) expect(said.test(bad), bad).toBe(true)
+    // the module reader's test refuses it by name
+    const files = all.filter((f) => TEXT.test(f) && /[\\/](plc|docs|guides)[\\/]|PlcPanel|WatchPanel|CompiledProgram|Organizer/.test(f) && !f.endsWith('moduleProgram.test.ts'))
+    expect(files.filter((f) => said.test(readFileSync(f, 'utf8')))).toEqual([])
+    expect(files.length).toBeGreaterThan(100)
+  })
+
   it('no file names one', () => {
     expect(all.filter((f) => TEXT.test(f) && namesOne(readFileSync(f, 'utf8')) !== null)).toEqual([])
   })

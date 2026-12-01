@@ -129,7 +129,7 @@ describe('the table edits', () => {
     expect(runs(WITH_SORTER, main.controller).outputs).toEqual(['Motor', 'Sorter.Divert'])
   })
 
-  it('moves a program to continuous and back, points a row at a PROGRAM or the top-level code, and reorders and removes rows', () => {
+  it('moves a program to no task and back, points a row at a PROGRAM or the top-level code, and reorders and removes rows', () => {
     const added = addProgram(LONE, base).controller
     const always = setProgramTask(added, 1, null)
     expect(always.programs[1]).toEqual({ name: 'Program1', type: 'Program1' })

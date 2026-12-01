@@ -802,7 +802,7 @@ export function OrganizerTree(props: OrganizerTreeProps): ReactElement {
       { label: t(M.newTaskOn, { name }), testid: isDefault ? 'org-controller-new-task' : 'org-plc-new-task', disabled: tableLocked, title: tableTitle(t(M.newTaskHint)), onClick: addTaskHere },
       ...(isDefault ? content.controllerMenu(ctx) : []),
       // beside other controllers each PLC takes a download of its own; alone, the File menu's export is the whole program
-      ...(props.onExportController && several && !ownConfiguration && (g.tasks.some((k) => k.programs.length > 0) || g.continuous.length > 0)
+      ...(props.onExportController && several && !ownConfiguration && (g.tasks.some((k) => k.programs.length > 0) || g.untasked.length > 0)
         ? [
             { label: '-', onClick: () => {} },
             { label: t(M.exportSt, { name }), testid: 'org-export-st', title: t(M.exportHint, { name }), onClick: () => props.onExportController!(g.plc, 'iec-text') },
@@ -813,7 +813,7 @@ export function OrganizerTree(props: OrganizerTreeProps): ReactElement {
     const tasks = (
       <>
         {g.tasks.map(taskNode)}
-        {looseGroup(isDefault ? 'every-step' : `every-step-${g.plc}`, '⟳', t(M.everyStep), t(M.everyStepHint), g.continuous)}
+        {looseGroup(isDefault ? 'every-step' : `every-step-${g.plc}`, '⟳', t(M.everyStep), t(M.everyStepHint), g.untasked)}
       </>
     )
     return (
@@ -926,7 +926,7 @@ export function OrganizerTree(props: OrganizerTreeProps): ReactElement {
                 {tasks}
               </>
             )}
-            {!simulated && !unlisted && g.tasks.length === 0 && g.continuous.length === 0 && <div className="org-empty">{t(M.plcNoProgram)}</div>}
+            {!simulated && !unlisted && g.tasks.length === 0 && g.untasked.length === 0 && <div className="org-empty">{t(M.plcNoProgram)}</div>}
           </div>
         )}
       </div>

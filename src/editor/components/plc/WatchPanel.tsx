@@ -22,8 +22,8 @@ const M = defineMessages('plcWatch', {
   givenAgain: '{name} is given by the program at each call of its block, which replaced the value. Force it to hold one',
   scanProgram: 'Scan: last {last}, average {avg}, max {max}, every {interval}',
   scanTask: 'Task {task}: last {last}, average {avg}, max {max}, every {interval}',
-  scanProgramContinuous: 'Scan: last {last}, average {avg}, max {max}, every physics step',
-  scanTaskContinuous: 'Task {task}: last {last}, average {avg}, max {max}, every physics step',
+  scanProgramStep: 'Scan: last {last}, average {avg}, max {max}, every simulation step',
+  scanTaskStep: 'Task {task}: last {last}, average {avg}, max {max}, every simulation step',
   scanTitle:
     'How long the scans took to execute on this computer. The interval is simulated time, so a long scan slows the whole simulation instead of making the task late.',
   scanCount: { one: '{count} scan timed', other: '{count} scans timed' },
@@ -120,7 +120,7 @@ function interval(sec: number): string {
 
 function scanLine(s: ScanTime): string {
   const p = { task: s.task, last: duration(s.lastMs), avg: duration(s.avgMs), max: duration(s.maxMs), interval: interval(s.periodSec) }
-  if (s.kind === 'continuous') return t(s.task === '' ? M.scanProgramContinuous : M.scanTaskContinuous, p)
+  if (s.kind === 'step') return t(s.task === '' ? M.scanProgramStep : M.scanTaskStep, p)
   return t(s.task === '' ? M.scanProgram : M.scanTask, p)
 }
 

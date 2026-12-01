@@ -9,7 +9,7 @@
 //
 // A CONFIGURATION's tasks each get an accumulator (`TaskScheduler`). Scans one `advance` makes due run in release
 // order (furthest past due first), then priority (IEC: 0 is the highest), then declaration order. A scan takes no sim
-// time, so no task interrupts another mid-scan and the interleaving is fixed by the periods. The continuous task runs
+// time, so no task interrupts another mid-scan and the interleaving is fixed by the periods. The step task runs
 // once per advance, after every periodic scan, because IEC gives it the lowest priority.
 //
 // Phase: a periodic task's first scan comes due one full period after the start, not at it. IEC does not say which;
@@ -183,10 +183,10 @@ export class TaskScheduler {
         shed = true
       }
     })
-    // the continuous task: once per step of time, with the whole step as its dt, after the periodic scans
+    // the step task: once per step of time, with the whole step as its dt, after the periodic scans
     if (realDtSec > 0) {
       tasks.forEach((t, i) => {
-        if (t.kind !== 'continuous') return
+        if (t.kind !== 'step') return
         this.target.tickTask(i, realDtSec)
         scans++
       })

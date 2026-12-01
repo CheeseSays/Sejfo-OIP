@@ -64,7 +64,7 @@ The main design choices:
 
    **A project can run several programs on tasks.** Its `controller`
    ([core/controller.ts](../src/core/controller.ts)) is a table of tasks (`name`, `intervalMs`, `priority`) and
-   program instances (`name`, the PROGRAM `type`, `task`). An instance with no `task` runs continuously. The
+   program instances (`name`, the PROGRAM `type`, `task`). An instance with no `task` runs once each step. The
    instance with no `type` runs the code outside every `PROGRAM`, whose variables are the top-level variables.
    Every POU sees them and they keep their bare names, so a program that gains a `PROGRAM` beside it renames
    nothing. A `PROGRAM` instance's own variables are addressed `Instance.Name` on part tags and in tests. The

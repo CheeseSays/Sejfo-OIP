@@ -56,7 +56,7 @@ export interface ScanTime {
   /** the task's name; '' for a program with no tasks, which scans on the scan-time field */
   task: string
   kind: TaskInfo['kind']
-  /** the task's interval in seconds; a continuous task runs once per physics step instead */
+  /** the task's interval in seconds; a step task runs once per physics step instead */
   periodSec: number
   /** scans timed since the program started, or since the last reset */
   scans: number

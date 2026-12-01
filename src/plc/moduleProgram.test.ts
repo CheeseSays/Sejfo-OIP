@@ -189,7 +189,7 @@ describe('what a module may not do', () => {
   it('run tasks this app does not schedule', () => {
     const task = (change: object): (() => unknown) => manifest((s) => (s.tasks = [{ ...(s.tasks as object[])[0], ...change }]))
     expect(task({ kind: 'event' })).toThrow(/not periodic \(Fast, "event"\)/)
-    expect(task({ kind: 'continuous' })).toThrow(/not periodic/)
+    expect(task({ kind: 'step' })).toThrow(/not periodic/)
     expect(task({ intervalNs: 0 })).toThrow(/no interval/)
     expect(task({ kind: undefined })).not.toThrow()
     expect(manifest((s) => (s.variables = 1))).toThrow(/lists no tasks or variables/)

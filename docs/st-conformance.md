@@ -517,7 +517,7 @@ A file can declare `PROGRAM`s and a `CONFIGURATION` that runs them.
   it is not. It declares no storage.
 
 **Checked against MATIEC** (tiers 1 and 2): a two-rate controller, tasks due together running by `PRIORITY`, a
-continuous program after the periodic ones, a slow task's timer advancing by its period. It also refuses what this
+program with no task after the periodic ones, a slow task's timer advancing by its period. It also refuses what this
 engine refuses: a `VAR_EXTERNAL` of the wrong type, a non-`CONSTANT` external of a `CONSTANT` global, a write
 through `VAR_EXTERNAL CONSTANT`, an instance of a `FUNCTION_BLOCK`, a `TASK` with no `PRIORITY` or arguments out of
 order, two instances with one name. Recorded on the cases:

@@ -768,7 +768,7 @@ END_CONFIGURATION</code></pre>
                 <p class="note">Tasks run on SIM time: each comes due when its INTERVAL elapses, and tasks due together run by PRIORITY (0 first). A scan takes no sim time, so no task interrupts another. An instance variable is addressed as Instance.Name in the watch table and by scene tags.</p>
               </div>
               <div class="card">
-                <div class="card-head">A PROGRAM instance with no task, which runs continuously</div>
+                <div class="card-head">A PROGRAM instance with no task, which runs once each step</div>
                 <pre class="st-code" translate="no"><code>PROGRAM Main
 VAR n : INT; END_VAR
 n := n + 1;
@@ -1138,7 +1138,7 @@ CONFIGURATION Cfg
     PROGRAM A WITH OnEdge : Main;
   END_RESOURCE
 END_CONFIGURATION</code></pre></td>
-                  <td><div class="said" translate="no">an event task (SINGLE) is not implemented; a TASK here runs on its INTERVAL, and a PROGRAM instance with no task runs continuously</div></td>
+                  <td><div class="said" translate="no">an event task (SINGLE) is not implemented; a TASK here runs on its INTERVAL, and a PROGRAM instance with no task runs once each step</div></td>
                 </tr>
                 <tr>
                   <td><div class="what">Wiring a PROGRAM instance's inputs and outputs in the CONFIGURATION</div><pre class="st-code" translate="no"><code>VAR_GLOBAL go : BOOL; END_VAR

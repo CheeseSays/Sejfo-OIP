@@ -98,7 +98,7 @@ export function controllerTags(ast: Ast): Decl[] {
 /**
  * A checked CONFIGURATION's tasks, as every backend schedules them: the periodic tasks in
  * declaration order, each listing the program instances assigned to it in the order their PROGRAM
- * lines were written, and then, when any instance names no task, the continuous task holding
+ * lines were written, and then, when any instance names no task, the step task holding
  * those. Both engines build their task list here, so they cannot disagree
  * about which program runs when.
  */
@@ -110,13 +110,13 @@ export function taskTable(config: ConfigurationDef): TaskInfo[] {
     priority: t.priority!,
     programs: config.programs.filter((p) => p.task !== null && identKey(p.task) === identKey(t.name)).map((p) => p.name),
   }))
-  const continuous = config.programs.filter((p) => p.task === null).map((p) => p.name)
-  if (continuous.length > 0) tasks.push({ name: '', kind: 'continuous', periodSec: 0, priority: Infinity, programs: continuous })
+  const untasked = config.programs.filter((p) => p.task === null).map((p) => p.name)
+  if (untasked.length > 0) tasks.push({ name: '', kind: 'step', periodSec: 0, priority: Infinity, programs: untasked })
   return tasks
 }
 
 /** One pass over every task, in the order a step where all of them come due at once runs them: by
- *  priority, declaration order breaking ties, and the continuous task (priority Infinity) last. */
+ *  priority, declaration order breaking ties, and the step task (priority Infinity) last. */
 export function passOrder(tasks: readonly TaskInfo[]): number[] {
   return tasks.map((_, i) => i).sort((a, b) => tasks[a]!.priority - tasks[b]!.priority || a - b)
 }

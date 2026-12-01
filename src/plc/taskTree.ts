@@ -39,7 +39,7 @@ export interface TaskTreeGroup {
   /** the controller's name; null for the default one */
   plc: string | null
   tasks: TaskTreeTask[]
-  continuous: TaskTreeProgram[]
+  untasked: TaskTreeProgram[]
 }
 
 export interface TaskTree {
@@ -50,7 +50,7 @@ export interface TaskTree {
    */
   groups: TaskTreeGroup[]
   /** instances bound to no task: they run once every physics step, after the periodic tasks */
-  continuous: TaskTreeProgram[]
+  untasked: TaskTreeProgram[]
   /** instances bound to a task the table does not have. The compile refuses that (it is in Problems), so they are
    *  listed apart rather than under a task, or as if they ran every step */
   lost: TaskTreeProgram[]
@@ -83,7 +83,7 @@ export function taskTree(types: readonly string[], controller: Controller, topLe
     priority: t.priority,
     programs: rows.filter((r) => identKey(taskOf(r) ?? '') === identKey(t.name)),
   }))
-  const continuous = rows.filter((r) => taskOf(r) === undefined)
+  const untasked = rows.filter((r) => taskOf(r) === undefined)
   // a controller named the default one's is the default one
   const keyOf = (plc: string | undefined): string | null => (plc === undefined || (plcs && identKey(plc) === identKey(plcs.defaultName)) ? null : plc)
   const names: string[] = []
@@ -98,12 +98,12 @@ export function taskTree(types: readonly string[], controller: Controller, topLe
   const groups: TaskTreeGroup[] = [null, ...names].map((plc) => ({
     plc,
     tasks: tasks.filter((t) => inGroup(plc)(plcOfTask(controller, controller.tasks[t.index]!))),
-    continuous: continuous.filter((r) => inGroup(plc)(controller.programs[r.index]!.plc)),
+    untasked: untasked.filter((r) => inGroup(plc)(controller.programs[r.index]!.plc)),
   }))
   return {
     tasks,
     groups,
-    continuous,
+    untasked,
     lost: rows.filter((r) => {
       const task = taskOf(r)
       return task !== undefined && !known.has(identKey(task))

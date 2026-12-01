@@ -82,7 +82,7 @@ that show or edit the program, and decide nothing here.
 
 **Tasks** are in the order `oip_run_task` numbers them. A lower `priority` runs first. `programs` are the program
 instances the task runs, and each is the first part of its variables' names. `kind` may also be `event` or
-`continuous`, which this version of the app refuses.
+`step`, which this version of the app refuses.
 
 **Variables.** Names compare without case, and no two may be the same.
 

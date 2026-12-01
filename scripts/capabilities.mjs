@@ -190,7 +190,7 @@ const PROBES = [
   { id: 'configuration', category: 'Tasks and programs', intent: 'supported', title: 'CONFIGURATION / RESOURCE / TASK, each task on its own INTERVAL',
     st: 'PROGRAM Main\nVAR n : INT; END_VAR\nn := n + 1;\nEND_PROGRAM\n\nCONFIGURATION Cfg\n  RESOURCE Res ON PLC\n    TASK Fast(INTERVAL := T#10ms, PRIORITY := 1);\n    TASK Slow(INTERVAL := T#100ms, PRIORITY := 2);\n    PROGRAM A WITH Fast : Main;\n    PROGRAM B WITH Slow : Main;\n  END_RESOURCE\nEND_CONFIGURATION',
     note: 'Tasks run on SIM time: each comes due when its INTERVAL elapses, and tasks due together run by PRIORITY (0 first). A scan takes no sim time, so no task interrupts another. An instance variable is addressed as Instance.Name in the watch table and by scene tags.' },
-  { id: 'continuous-program', category: 'Tasks and programs', intent: 'supported', title: 'A PROGRAM instance with no task, which runs continuously',
+  { id: 'untasked-program', category: 'Tasks and programs', intent: 'supported', title: 'A PROGRAM instance with no task, which runs once each step',
     st: 'PROGRAM Main\nVAR n : INT; END_VAR\nn := n + 1;\nEND_PROGRAM\n\nCONFIGURATION Cfg\n  RESOURCE Res ON PLC\n    TASK Fast(INTERVAL := T#10ms, PRIORITY := 1);\n    PROGRAM A WITH Fast : Main;\n    PROGRAM Always : Main;\n  END_RESOURCE\nEND_CONFIGURATION',
     note: 'IEC gives a program with no task the lowest priority and re-runs it as soon as it finishes; on a sim clock that is once per physics step, after that step\'s periodic scans.' },
   { id: 'configuration-body', category: 'Tasks and programs', intent: 'supported', title: 'Code outside every POU beside a CONFIGURATION, run by an instance that names no type',

@@ -30,7 +30,7 @@ describe('a controller table is checked for shape, and only shape', () => {
     expect(bad.ok ? [] : bad.errors).toEqual([expect.stringMatching(/programs\[0\]\.type must name a PROGRAM .*or be left out/)])
   })
 
-  it('allows a table of continuous programs with no tasks at all', () => {
+  it('allows a table of programs with no tasks at all', () => {
     expect(validateController({ programs: [{ name: 'A', type: 'P' }] })).toEqual({ ok: true, controller: { tasks: [], programs: [{ name: 'A', type: 'P' }] } })
   })
 

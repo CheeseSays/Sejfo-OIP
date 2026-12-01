@@ -18,7 +18,7 @@
       "required": ["name", "intervalNs"],
       "properties": {
         "name": { "type": "string", "minLength": 1 },
-        "kind": { "enum": ["periodic", "event", "continuous"], "default": "periodic" },
+        "kind": { "enum": ["periodic", "event", "step"], "default": "periodic" },
         "intervalNs": { "type": "integer", "minimum": 1 },
         "priority": { "type": "integer", "minimum": 0, "default": 0 },
         "programs": { "type": "array", "items": { "type": "string", "pattern": "^[^.]+$" } }

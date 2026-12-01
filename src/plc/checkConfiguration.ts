@@ -175,7 +175,7 @@ export function checkConfiguration(config: ConfigurationDef, programs: Map<strin
       const single = given.get('SINGLE')
       if (single) {
         throw new StError(
-          'an event task (SINGLE) is not implemented; a TASK here runs on its INTERVAL, and a PROGRAM instance with no task runs continuously',
+          'an event task (SINGLE) is not implemented; a TASK here runs on its INTERVAL, and a PROGRAM instance with no task runs once each step',
           single.pos,
           single.name.length,
         )

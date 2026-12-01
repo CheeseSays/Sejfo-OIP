@@ -44,7 +44,7 @@ export interface ControllerProgram {
    * whichever task runs it, which is why a program that gains a PROGRAM beside it renames nothing.
    */
   type?: string
-  /** the task that runs it; absent means it runs continuously, once per physics step after the periodic tasks */
+  /** the task that runs it; absent means it runs once per physics step, after the periodic tasks */
   task?: string
   /**
    * The controller that runs an instance on no task (ControllerTask.plc); absent means the default one. An instance on
@@ -105,7 +105,7 @@ export function validateController(raw: unknown, at = 'controller'): { ok: true;
       errors.push(`${w}.type must name a PROGRAM (${IDENT_RULE}), or be left out for the program that runs the code outside every PROGRAM`)
     }
     if (p.task !== undefined && (typeof p.task !== 'string' || !IDENT.test(p.task))) {
-      errors.push(`${w}.task must name a task (${IDENT_RULE}), or be left out for a program that runs continuously`)
+      errors.push(`${w}.task must name a task (${IDENT_RULE}), or be left out for a program that runs once each step`)
     }
     if (p.plc !== undefined && (typeof p.plc !== 'string' || !isControllerName(p.plc))) {
       errors.push(`${w}.plc must name a controller (a letter or underscore, then letters, digits and underscores), or be left out for the default one`)

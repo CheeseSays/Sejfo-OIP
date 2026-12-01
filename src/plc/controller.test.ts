@@ -80,11 +80,11 @@ END_CONFIGURATION`)
     expect(p.watch.total).toBe(2)
   })
 
-  it('puts the instances with no task in a continuous task, listed last', () => {
+  it('puts the instances with no task in a task that runs each step, listed last', () => {
     const p = compile(inConfig(TASK, '    PROGRAM Always : P;\n    PROGRAM Periodic WITH Main : P;'))
     expect(p.tasks.map((t) => [t.kind, t.programs])).toEqual([
       ['periodic', ['Periodic']],
-      ['continuous', ['Always']],
+      ['step', ['Always']],
     ])
     expect(p.tasks[1]!.priority).toBe(Infinity)
   })
@@ -280,8 +280,8 @@ describe('TaskScheduler', () => {
     expect(log).toEqual(['High 10', 'Low 10', 'AlsoLow 10'])
   })
 
-  it("runs the continuous task once per step, after that step's periodic scans, with the step as its dt", () => {
-    const { log, target } = recorder([{ name: 'Always', kind: 'continuous', periodSec: 0, priority: Infinity, programs: [] }, periodic('Main', 10, 0)])
+  it("runs the step task once per step, after that step's periodic scans, with the step as its dt", () => {
+    const { log, target } = recorder([{ name: 'Always', kind: 'step', periodSec: 0, priority: Infinity, programs: [] }, periodic('Main', 10, 0)])
     const s = new TaskScheduler(target, { maxCatchUp: 64 })
     s.advance(0.02)
     expect(log).toEqual(['Main 10', 'Main 10', 'Always 20'])

@@ -611,7 +611,7 @@ export interface TaskDef {
 }
 
 /** `PROGRAM Line1 WITH Fast : Merge;` - one running instance of a PROGRAM type. With no `WITH`, the
- *  instance runs continuously: IEC gives a program with no task the lowest priority. With no type
+ *  instance runs once each step: IEC gives a program with no task the lowest priority. With no type
  *  (`PROGRAM Main WITH Fast;`, this engine's extension) it runs the code outside every POU, whose
  *  variables are the controller's own tags (see `controllerTags`). */
 export interface ProgramInstanceDef {
@@ -758,14 +758,14 @@ export type Value = TagValue | bigint
 /**
  * One task of a controller, as a scheduler sees it.
  *
- * A periodic task runs its programs every `periodSec` of sim time. The continuous task holds the
+ * A periodic task runs its programs every `periodSec` of sim time. The step task holds the
  * program instances a CONFIGURATION assigns to no task: IEC gives those the lowest priority and
  * re-runs them as soon as they finish, which on a sim clock means once per step, after every
  * periodic scan that step. It is listed last and its `priority` is Infinity.
  */
 export interface TaskInfo {
   name: string
-  kind: 'periodic' | 'continuous'
+  kind: 'periodic' | 'step'
   periodSec: number
   /** IEC's convention: 0 is the highest priority */
   priority: number
@@ -819,7 +819,7 @@ export interface WatchPlan {
 
 export interface CompiledProgram {
   /**
-   * The controller's tasks, in declaration order, continuous last. Empty for a program with no
+   * The controller's tasks, in declaration order, the step task last. Empty for a program with no
    * CONFIGURATION: its one program runs on whatever scan time the host gives it, via `scan`.
    * When a CONFIGURATION is declared, its program instances' variables are addressed as
    * `Instance.Name` everywhere below, and the globals by their bare names.
@@ -899,7 +899,7 @@ export interface CompiledProgram {
    *  positioned {@link StError} on a runtime fault (integer division/MOD by zero, array
    *  index out of bounds, a loop hitting its iteration cap) - the host should stop the
    *  program and surface the message, like a real PLC dropping into its fault state.
-   *  With tasks, one pass: every periodic task by priority, then the continuous one, all with `dt`
+   *  With tasks, one pass: every periodic task by priority, then the step task, all with `dt`
    *  (a scheduler that honours the periods calls `scanTask` instead). */
   scan(dt: number): void
   /** one scan of task `index`: each of its program instances once, in order, with the task's reading of the clock moved on by `dt` */

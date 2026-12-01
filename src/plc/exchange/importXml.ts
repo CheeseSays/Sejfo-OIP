@@ -345,7 +345,7 @@ function configurationText(config: XmlNode, resources: XmlNode[], notes: Notes):
       const args: string[] = []
       if (t.attrs.single) {
         args.push(`SINGLE := ${t.attrs.single}`)
-        notes.add(`TASK '${t.attrs.name}' is an event task (SINGLE := ${t.attrs.single}); this engine runs periodic tasks and continuous programs only, so give it an INTERVAL before running it.`)
+        notes.add(`TASK '${t.attrs.name}' is an event task (SINGLE := ${t.attrs.single}); this engine runs periodic tasks and programs with no task only, so give it an INTERVAL before running it.`)
       }
       if (t.attrs.interval) {
         const ms = intervalMs(t.attrs.interval)

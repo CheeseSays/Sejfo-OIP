@@ -108,6 +108,9 @@ export function collectOverlays(view: RegistriesHost): Object3D[] {
   // floor would draw in the base transparent pass, which the bundled floor (executed last) paints
   // over, so the toggle would change nothing on screen under WebGPU (env.ts)
   if (view.gridVisible) out.push(view.env.grid)
+  // see-through cargo, for the same reason. It goes before the dressings, which wrap it. Listed even with no row to
+  // draw, so a batch never moves between the two passes as cargo comes and goes
+  if (view.boxes.glass.children.length > 0 && view.boxes.glass.visible) out.push(view.boxes.glass)
   // dressings on loads (film, labels), for the same reason: they write no depth, so in the main pass the bundled parts
   // behind them (a fence, a conveyor) would paint over them and a web would come and go with the camera (cargoDressing.ts)
   if (view.boxes.dressing.hasVisible() && view.boxes.dressing.group.visible) out.push(view.boxes.dressing.group)

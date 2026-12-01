@@ -44,6 +44,11 @@ duplicate it.
   (`SimBoxes.refreshPackage`): an edit that keeps the colliders keeps the shape's key, so nothing else would replace
   them. The builder loads on the first part-bodied row (a scene without one never loads it); the row draws nothing
   until then.
+- **See-through pieces** (a link with `opacity`, a model's glass) are batches of their own group
+  (`SimBoxes.glass`), drawn in the WebGPU path's overlay sub-pass, so what is behind them shows through and does not
+  paint over them ([three-coupling.md](three-coupling.md), "Render bundles execute last"). They write no depth and cast
+  no shadow, as a machine's see-through pieces do not. Gate: e2e/verify-cargo-glass.mjs. The mobile tier's single pass
+  has no overlay sub-pass, so there they can still be painted over.
 - **Spawning and promotion:** a Spawner whose Product is such a part spawns it as its shape (sim/cargoFlow.ts
   `spawnProduct`). A pick of a part-bodied body reports its product, so selecting a spawned drum makes it a drum, not
   a box (editor/controller/liveCargo.ts `promotedAs`).

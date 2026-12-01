@@ -18,6 +18,7 @@ import { CARGO_KIND_PALLET, CARGO_KIND_PART, CARGO_KIND_TOTE } from '../../core/
 import type { CargoKindName, CargoShapeRef } from '../../core/frame'
 import { MAX_BOXES, PALLET_SIZE } from '../../core/types'
 import type { BoxPick } from '../api'
+import { OVERLAY_LAYER } from '../env'
 import { retireGeometry, retireInstancedMeshOnly } from '../gpuRetire'
 import { bucketCapacity } from '../parts/instanceCapacity'
 import { createPalletGeometry, createPalletMaterial } from '../parts/pallet'
@@ -93,6 +94,10 @@ export class SimBoxes {
    *  by reference, so buffers can't grow in place - same coupling as instanceBank.growBank),
    *  while the view's scene.add / staged-reveal hide / owned matrix walk all hold the group. */
   readonly group = new Group()
+  /** The see-through batches (a clear bottle's shell), mounted in the scene beside {@link group}. Under WebGPU they draw
+   *  in the overlay sub-pass (viewRegistries.ts collectOverlays). They write no depth, so in the main pass the bundled
+   *  belt or wall behind them, which draws last, would paint over them. Writing depth instead would hide that belt. */
+  readonly glass = new Group()
   /** dressings on loads (film, labels, straps), placed off the same frame rows as the cargo they ride. Its group is
    *  mounted in the scene beside this one (see CargoDressing for why), so the view adds and defers `dressing.group` */
   readonly dressing = new CargoDressing()
@@ -133,6 +138,8 @@ export class SimBoxes {
     // children carry the pool-style aSel selection channel (see tiers above), so the mask
     // renders them alongside the instance-pool output group with the same discard material
     this.group.userData.selChannelGroup = true
+    this.glass.userData.selChannelGroup = true
+    this.glass.name = 'cargoGlass'
     // built in code, so they are final from the first frame (cargoBox.ts, pallet.ts): nothing swaps
     // geometry under a live render bundle, or wipes the selection channel, once the batch is drawing
     this.box = this.newBatch('box', createCargoBoxGeometry(), createCargoBoxMaterial(), null)
@@ -293,7 +300,7 @@ export class SimBoxes {
   /** retire a shape's batches (they have been drawing), keeping its visuals */
   private retirePartBatches(shape: { batches: CargoBatch[] }): void {
     for (const b of shape.batches) {
-      this.group.remove(b.mesh)
+      b.mesh.removeFromParent()
       retireInstancedMeshOnly(b.mesh)
       retireGeometry(b.geometry)
       b.material.dispose()
@@ -336,14 +343,17 @@ export class SimBoxes {
   private mintMesh(geometry: BufferGeometry, material: Material): InstancedMesh {
     this.ensureSelAttr(geometry)
     const mesh = new InstancedMesh(geometry, material, this.capacity)
+    const glass = material.transparent
     mesh.count = 0
-    mesh.castShadow = true
+    // a see-through piece casts none, as a machine's does not (parts/sdk/rig.ts): the shadow map ignores opacity
+    mesh.castShadow = !glass
     mesh.receiveShadow = true
     mesh.frustumCulled = false
     mesh.instanceMatrix.setUsage(DynamicDrawUsage)
     mesh.instanceColor = new InstancedBufferAttribute(new Float32Array(this.capacity * 3).fill(1), 3)
     mesh.instanceColor.setUsage(DynamicDrawUsage)
-    this.group.add(mesh)
+    if (glass) mesh.layers.enable(OVERLAY_LAYER)
+    ;(glass ? this.glass : this.group).add(mesh)
     return mesh
   }
 
@@ -356,7 +366,7 @@ export class SimBoxes {
     if (n <= this.capacity) return
     this.capacity = Math.max(bucketCapacity(n), this.capacity * 2)
     for (const b of this.batches()) {
-      this.group.remove(b.mesh)
+      b.mesh.removeFromParent()
       // instance buffers only - geometry/materials are shared and live on. Retired rather than
       // disposed: the per-instance matrix/colour buffers are baked into a recording exactly like
       // vertex data, and a capacity grow happens with the batch on screen.
@@ -537,7 +547,7 @@ export class SimBoxes {
     // once per applied frame (nulling it per pick would make every pilot-crosshair pick recompute).
     // The group recurse covers every instanced mesh; InstancedMesh tests only live instances.
     // Selected cargo stays in the batch (aSel outline channel), so this one sweep sees everything.
-    const hits = raycaster.intersectObjects([this.group], true)
+    const hits = raycaster.intersectObjects([this.group, this.glass], true)
     for (const hit of hits) {
       const inst = hit.instanceId
       if (inst === undefined) continue

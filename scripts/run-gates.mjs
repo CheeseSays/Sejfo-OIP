@@ -281,6 +281,10 @@ const GATES = [
     why: "a translucent CUE (the spawner/despawner marker) must tint what is behind it, not be painted over by it. It is transparent + depthWrite:false on purpose, so it is the one draw that cannot defend itself against a LATER one - and three executes render bundles at the END of the pass in scene-child order, which makes the mount order of two bundle groups a DRAW order. The instance pool's merged hardware was mounted after view.partsGroup and punched straight through every marker, alternating with the frames a structural change rendered unbundled while the scene loaded. Parity against ?nobundle, shot only once the pool has actually merged (an earlier shot passes whatever the order is)",
   },
   {
+    script: 'verify-cargo-glass.mjs',
+    why: 'see-through cargo (a clear bottle) is drawn over the bundled belt behind it, and the belt shows through: parity against ?nobundle, stopped and running. In the main pass the bundles painted over it, and made to write depth it erased the belt',
+  },
+  {
     script: 'verify-bundle-camera-integrity.mjs',
     why: "a replayed render bundle must never render from a LIGHT camera. three's camera family are process-wide singleton uniform nodes fed from nodeFrame.camera, and _renderScene restores renderId but NOT the camera across a nested render (ShadowNode's shadow-map pass) - so the singletons come back holding the light camera and the shared-group upload ships it into every baked draw. The gate forces that nested render to fire INSIDE the bundle walk (three separate guards normally suppress it) and checks the cameraViewMatrix node after each view-camera bundle replays. When the scene's own draw order puts the shadow node in the camera-owner group, the gate moves it to a later group, so the repair pass is tested whatever three's render-list sort does. Checked to bite: with the repair disabled every check reads DIRTY",
   },

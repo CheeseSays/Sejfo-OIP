@@ -11,8 +11,8 @@ const M = defineMessages('moduleFile', {
   loaded: 'Loaded {name}',
   loadedTasks: { one: '{count} task, {vars} variables', other: '{count} tasks, {vars} variables' },
   skipped: {
-    one: '{count} variable is of a type this version does not show. The program uses it, and nothing here can read it.',
-    other: '{count} variables are of types this version does not show. The program uses them, and nothing here can read them.',
+    one: '{count} variable is an array too large to show. The program uses it, and nothing here can read it.',
+    other: '{count} variables are arrays too large to show. The program uses them, and nothing here can read them.',
   },
   textKept: 'The program text is kept, and does not run while the compiled program is here',
   reload: 'The line is still running what it ran before. Reload takes this in',

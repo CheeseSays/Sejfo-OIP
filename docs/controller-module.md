@@ -95,8 +95,8 @@ instances the task runs, and each is the first part of its variables' names. `ki
 | `dir` | `in`: the app writes it before each scan. `out`: the app reads it after. Absent: the parts wired to it decide |
 | `address` | an I/O address a part may be wired to it by. `%I` is written and `%Q` read |
 | `constant` | `true`: it is shown and never written |
-| `dims` | `[{ "lo": 0, "hi": 9 }]` for an array. This version of the app leaves it out |
-| `length` | the characters a STRING holds |
+| `dims` | `[{ "lo": 0, "hi": 9 }]` for an array. The elements follow one another, the last index fastest, each at a multiple of its size. An array has no `bit` and no `address`. Past 512 elements, or 50,000 listed in all, an element is found by name and not wired. Past 16 MB in all, an array is left out |
+| `length` | what a STRING or a WSTRING holds: bytes of UTF-8, or UTF-16 units. 1 to 32,767 |
 
 | Types | Stored as |
 |---|---|
@@ -106,8 +106,12 @@ instances the task runs, and each is the first part of its variables' names. `ki
 | `DINT` `UDINT` `DWORD` | 32 bits |
 | `LINT` `ULINT` `LWORD` | 64 bits. Shown, and not wired to a part, whose values do not hold one exactly |
 | `REAL` `LREAL` | IEEE 754, 32 and 64 bits |
-| `TIME` | nanoseconds, a signed 64-bit integer |
-| `STRING` `WSTRING` `CHAR` `WCHAR` `LTIME` `DATE` `LDATE` `TOD` `LTOD` `DT` `LDT` | named for a later version. This version of the app leaves a variable of one out |
+| `TIME` `LTIME` | nanoseconds, a signed 64-bit integer. Shown in milliseconds, and not wired to a part, as are the next two rows |
+| `DATE` `LDATE` `DT` `LDT` | nanoseconds since 1970-01-01 00:00, a signed 64-bit integer. A date is its midnight |
+| `TOD` `LTOD` | nanoseconds since midnight, a signed 64-bit integer |
+| `STRING` | an unsigned 16-bit length in bytes, then room for `length` bytes of UTF-8. Aligned to 2. Text is not wired to a part |
+| `WSTRING` | an unsigned 16-bit length in units, then room for `length` UTF-16 units. Aligned to 2 |
+| `CHAR` `WCHAR` | one byte, or 16 bits: a code from 0 to 255, or a UTF-16 unit. 0 is none |
 
 ## One by hand
 

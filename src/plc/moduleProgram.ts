@@ -11,9 +11,10 @@
 // on a worker that can be terminated (sim/plcThread.worker.ts). The page reads the manifest alone
 // (`moduleDeclarations`), which runs nothing.
 
-import { wideValue, WATCH_KIND, type WatchLayout } from '../core/watchTable'
+import { wideValue, WATCH_KIND, type WatchLayout, type WatchRange } from '../core/watchTable'
 import { sha256HexOfBytes } from '../core/sha256'
 import { moduleBytes, moduleKey, type ProjectModule } from '../core/project/projectModule'
+import { WATCH_ARRAY_MAX } from './pou'
 import type { CompiledProgram, NumberCells, ScalarType, TagPort, TagValue, TaskInfo, VarInfo, WatchPlan } from './types'
 
 /** One variable of the manifest that this app has a type for. */
@@ -29,6 +30,23 @@ interface ModuleVar {
   /** the I/O address parts may be wired to it by (`%IX0.0`) */
   address: string | null
   constant: boolean
+  /** the characters a STRING or WSTRING holds; 0 for any other type */
+  length: number
+}
+
+/** One dimension of an array, its elements `stride` bytes apart. */
+interface ModuleDim {
+  lo: number
+  hi: number
+  stride: number
+}
+
+/** An array too long to list ({@link WATCH_ARRAY_MAX}): its elements are found by name. */
+interface ModuleArray {
+  /** its first element, under the array's own name */
+  base: ModuleVar
+  dims: readonly ModuleDim[]
+  count: number
 }
 
 export interface ControllerManifest {
@@ -36,7 +54,9 @@ export interface ControllerManifest {
   module: string
   tasks: readonly TaskInfo[]
   vars: readonly ModuleVar[]
-  /** how many variables are of a type or a shape this app does not show */
+  /** the arrays whose elements are not among `vars` */
+  arrays: readonly ModuleArray[]
+  /** how many variables are left out: arrays past what the app shows of a program ({@link MAX_SHOWN_BYTES}) */
   skipped: number
   /** SHA-256 of what it was compiled from, when the manifest says (docs/live-link.md) */
   source?: string
@@ -58,7 +78,7 @@ export const MAX_MODULE_BYTES = 64 * 1024 * 1024
 const MAX_TABLE = 65536
 
 // how a type is stored in the module, its size, and how the watch table's copy stores it
-type Store = 'i8' | 'u8' | 'i16' | 'u16' | 'i32' | 'u32' | 'f32' | 'f64' | 'i64' | 'u64'
+type Store = 'i8' | 'u8' | 'i16' | 'u16' | 'i32' | 'u32' | 'f32' | 'f64' | 'i64' | 'u64' | 'text8' | 'text16'
 const TYPES: ReadonlyMap<string, { store: Store; size: number; kind: number; scalar?: ScalarType }> = new Map([
   ['BOOL', { store: 'u8', size: 1, kind: WATCH_KIND.BOOL }],
   ['SINT', { store: 'i8', size: 1, kind: WATCH_KIND.I8 }],
@@ -76,18 +96,41 @@ const TYPES: ReadonlyMap<string, { store: Store; size: number; kind: number; sca
   ['ULINT', { store: 'u64', size: 8, kind: WATCH_KIND.U64 }],
   ['LWORD', { store: 'u64', size: 8, kind: WATCH_KIND.U64 }],
   // nanoseconds in the module, milliseconds in the app
-  ['TIME', { store: 'i64', size: 8, kind: WATCH_KIND.F64 }],
+  ...(['TIME', 'LTIME', 'DATE', 'LDATE', 'TOD', 'LTOD', 'DT', 'LDT'] as const).map((t): [string, { store: Store; size: number; kind: number; scalar?: ScalarType }] => [t, { store: 'i64', size: 8, kind: WATCH_KIND.F64, scalar: (t.length > 2 && t.startsWith('L') ? t.slice(1) : t) as ScalarType }]),
+  // a character is text in the app
+  ['CHAR', { store: 'u8', size: 1, kind: WATCH_KIND.STRING, scalar: 'STRING' }],
+  ['WCHAR', { store: 'u16', size: 2, kind: WATCH_KIND.STRING, scalar: 'WSTRING' }],
+  // a 16-bit length, then that many bytes of UTF-8 or UTF-16 units
+  ['STRING', { store: 'text8', size: 2, kind: WATCH_KIND.STRING }],
+  ['WSTRING', { store: 'text16', size: 2, kind: WATCH_KIND.STRING }],
 ])
 const NS_PER_MS = 1e6
 /** what a part can be wired to: a bit, or a number a tag holds exactly */
 const isWide = (type: string): boolean => type === 'LINT' || type === 'ULINT' || type === 'LWORD'
-const wirable = (type: string): boolean => !isWide(type) && type !== 'TIME'
+const isTime = (type: string): boolean => TYPES.get(type)!.kind === WATCH_KIND.F64 && TYPES.get(type)!.store === 'i64'
+const isText = (type: string): boolean => TYPES.get(type)!.kind === WATCH_KIND.STRING
+const wirable = (type: string): boolean => !isWide(type) && !isTime(type) && !isText(type)
+/** the bytes one value takes in the module */
+const bytesOf = (v: Pick<ModuleVar, 'type' | 'length'>): number => {
+  const { store, size } = TYPES.get(v.type)!
+  return store === 'text8' ? 2 + v.length : store === 'text16' ? 2 + v.length * 2 : size
+}
+/** and how far apart an array's elements are, so that each is aligned */
+const strideOf = (v: Pick<ModuleVar, 'type' | 'length'>): number => {
+  const { size } = TYPES.get(v.type)!
+  return Math.ceil(bytesOf(v) / size) * size
+}
+/** the UTF-16 units a text is shown with: what the watch copy has room for */
+const unitsOf = (v: ModuleVar): number => (v.length > 0 ? v.length : 1)
 
-/** Types of the interface this app does not show yet: a variable of one is left out. */
-const LATER = new Set(['STRING', 'WSTRING', 'CHAR', 'WCHAR', 'LTIME', 'DATE', 'LDATE', 'TOD', 'LTOD', 'DT', 'LDT'])
 /** every type a manifest may name */
-export const CONTROLLER_TYPES: readonly string[] = [...TYPES.keys(), ...LATER]
+export const CONTROLLER_TYPES: readonly string[] = [...TYPES.keys()]
 const MAX_VARS = 1_000_000
+/** the elements of arrays listed in all. Past it an array is found by name, as a long one is */
+const MAX_LISTED = 50_000
+/** the most the app copies of a module's values at a time. An array past it is left out */
+export const MAX_SHOWN_BYTES = 16 * 1024 * 1024
+const MAX_TEXT = 32767
 
 /** A module or a manifest this app will not run. */
 export class ModuleError extends Error {}
@@ -96,6 +139,40 @@ export class ModuleError extends Error {}
 export class ModuleFault extends Error {}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/** How many elements `dims` makes, or null when they are no bounds. */
+function arrayCount(dims: unknown): number | null {
+  if (!Array.isArray(dims) || dims.length === 0 || dims.length > 8) return null
+  let n = 1
+  for (const d of dims as unknown[]) {
+    if (!isRecord(d) || !Number.isSafeInteger(d.lo) || !Number.isSafeInteger(d.hi) || (d.hi as number) < (d.lo as number)) return null
+    n *= (d.hi as number) - (d.lo as number) + 1
+    if (n > MAX_VARS) return null
+  }
+  return n
+}
+
+/** The bounds with how far apart each one's elements are: the last index is the fastest. */
+function stridesOf(dims: readonly { lo: number; hi: number }[], element: number): ModuleDim[] {
+  const out: ModuleDim[] = []
+  let stride = element
+  for (let k = dims.length - 1; k >= 0; k--) {
+    const { lo, hi } = dims[k]!
+    out.unshift({ lo, hi, stride })
+    stride *= hi - lo + 1
+  }
+  return out
+}
+
+/** Every element of an array, in the order it is stored. */
+function* elementsOf(a: ModuleArray): Generator<ModuleVar> {
+  const index = a.dims.map((d) => d.lo)
+  const stride = strideOf(a.base)
+  for (let n = 0; n < a.count; n++) {
+    yield { ...a.base, name: `${a.base.name}[${index.join(',')}]`, at: a.base.at + n * stride }
+    for (let k = index.length - 1; k >= 0 && ++index[k]! > a.dims[k]!.hi; k--) index[k] = a.dims[k]!.lo
+  }
+}
 
 /** A manifest's JSON, checked and reduced to what the app reads. Throws a ModuleError for one it cannot run. */
 export function readControllerManifest(json: unknown): ControllerManifest {
@@ -117,7 +194,11 @@ export function readControllerManifest(json: unknown): ControllerManifest {
     return { name: t.name, kind: 'periodic', periodSec: t.intervalNs / 1e9, priority: whole(t.priority) ? t.priority : 0, programs: programs as string[] }
   })
   const vars: ModuleVar[] = []
+  const arrays: ModuleArray[] = []
   let skipped = 0
+  let listed = 0
+  let shown = 0
+  let elements = 0
   const names = new Set<string>()
   // names compare without case, as the engine resolves them, so two that differ by it alone are one name
   const take = (n: string): void => {
@@ -127,7 +208,7 @@ export function readControllerManifest(json: unknown): ControllerManifest {
   }
   for (const v of json.variables as unknown[]) {
     if (!isRecord(v) || typeof v.name !== 'string' || v.name === '' || typeof v.type !== 'string' || !whole(v.at)) return bad('has a variable that cannot be read')
-    if (!TYPES.has(v.type) && !LATER.has(v.type)) return bad(`has a variable of a type the interface does not have (${v.name}, ${v.type})`)
+    if (!TYPES.has(v.type)) return bad(`has a variable of a type the interface does not have (${v.name}, ${v.type})`)
     take(v.name)
     const address = v.address ?? null
     if (address !== null && (typeof address !== 'string' || !/^%[IQM]/.test(address))) return bad(`has an address that cannot be read (${v.name})`)
@@ -136,12 +217,41 @@ export function readControllerManifest(json: unknown): ControllerManifest {
     if (dir !== null && dir !== 'in' && dir !== 'out') return bad(`has a direction that is not "in" or "out" (${v.name})`)
     const bit = v.bit ?? null
     if (bit !== null && (v.type !== 'BOOL' || !whole(bit) || bit > 7)) return bad(`has a bit that cannot be read (${v.name})`)
-    if (LATER.has(v.type) || v.dims !== undefined) skipped++
-    else vars.push({ name: v.name, type: v.type, at: v.at, bit, dir, address, constant: v.constant === true })
+    let length = 0
+    if (v.type === 'STRING' || v.type === 'WSTRING') {
+      if (!whole(v.length) || v.length === 0 || v.length > MAX_TEXT) return bad(`does not say how long a text is, from 1 to ${MAX_TEXT} (${v.name})`)
+      length = v.length
+    }
+    const one: ModuleVar = { name: v.name, type: v.type, at: v.at, bit, dir, address, constant: v.constant === true, length }
+    if (v.dims === undefined) {
+      vars.push(one)
+      continue
+    }
+    const count = arrayCount(v.dims)
+    if (count === null) return bad(`has an array whose bounds cannot be read (${v.name})`)
+    if (bit !== null || address !== null) return bad(`gives an array a bit or an address (${v.name})`)
+    elements += count
+    if (elements > MAX_VARS) return bad('lists too many variables')
+    const bytes = count * (isText(one.type) ? 2 + 2 * unitsOf(one) : TYPES.get(one.type)!.size)
+    if (shown + bytes > MAX_SHOWN_BYTES) {
+      skipped++
+      continue
+    }
+    shown += bytes
+    const array: ModuleArray = { base: one, dims: stridesOf(v.dims as { lo: number; hi: number }[], strideOf(one)), count }
+    if (count > WATCH_ARRAY_MAX || listed + count > MAX_LISTED) {
+      arrays.push(array)
+      continue
+    }
+    listed += count
+    for (const e of elementsOf(array)) {
+      take(e.name)
+      vars.push(e)
+    }
   }
   const made = isRecord(json.source) ? json.source.sha256 : undefined
   const source = typeof made === 'string' && /^[0-9a-f]{64}$/.test(made) ? made : undefined
-  return { module: json.module, tasks, vars, skipped, ...(source !== undefined ? { source } : {}) }
+  return { module: json.module, tasks, vars, arrays, skipped, ...(source !== undefined ? { source } : {}) }
 }
 
 /**
@@ -255,7 +365,24 @@ function declarations(manifest: ControllerManifest) {
     folded.set(v.name.toUpperCase(), v)
     if (v.address !== null) folded.set(v.address.toUpperCase(), v)
   }
-  const find = (name: string): ModuleVar | undefined => vars.get(name) ?? folded.get(name.toUpperCase())
+  const arrays = new Map(manifest.arrays.map((a) => [a.base.name.toUpperCase(), a]))
+  const element = (name: string): ModuleVar | undefined => {
+    if (arrays.size === 0 || !name.endsWith(']')) return undefined
+    const open = name.lastIndexOf('[')
+    const a = open > 0 ? arrays.get(name.slice(0, open).toUpperCase()) : undefined
+    const index = a && name.slice(open + 1, -1).split(',')
+    if (!a || !index || index.length !== a.dims.length) return undefined
+    let at = a.base.at
+    for (let k = 0; k < index.length; k++) {
+      const d = a.dims[k]!
+      const n = /^-?[0-9]+$/.test(index[k]!) ? Number(index[k]) : NaN
+      if (!(n >= d.lo && n <= d.hi)) return undefined
+      at += (n - d.lo) * d.stride
+    }
+    return { ...a.base, name: `${a.base.name}[${index.map(Number).join(',')}]`, at }
+  }
+  const find = (name: string): ModuleVar | undefined => vars.get(name) ?? folded.get(name.toUpperCase()) ?? element(name)
+  let types: Record<string, string> | null = null
   // a program instance's own variable (`L1.Eye`) or a global, and not a block's member (`L1.T1.Q`)
   const own = (v: ModuleVar): boolean => {
     const dots = v.name.split('.').length - 1
@@ -266,7 +393,7 @@ function declarations(manifest: ControllerManifest) {
     manifest.vars.flatMap((v) => (!free(v) ? [] : [...(v.address?.startsWith(area) ? [v.address] : []), ...(v.dir === dir ? [v.name] : [])]))
   const varInfo = (name: string): VarInfo | undefined => {
     const v = find(name)
-    return v ? { type: v.type as ScalarType, constant: v.constant } : undefined
+    return v ? { type: scalarOf(v.type), constant: v.constant } : undefined
   }
   return {
     vars,
@@ -277,9 +404,13 @@ function declarations(manifest: ControllerManifest) {
     inputs: way('in', '%I'),
     outputs: way('out', '%Q'),
     unwirable: Object.fromEntries(manifest.vars.filter((v) => own(v) && isWide(v.type)).map((v) => [v.name, v.type])),
-    memoryTypes: Object.fromEntries(manifest.vars.map((v) => [v.name, v.type])),
+    // every value, the long arrays' too, so it is made when it is asked for
+    memoryTypes: (): Record<string, string> => (types ??= Object.fromEntries([...manifest.vars, ...manifest.arrays.flatMap((a) => [...elementsOf(a)])].map((v) => [v.name, scalarOf(v.type)]))),
   }
 }
+
+/** the app's own name of a type: an LDT is shown as a DT is */
+const scalarOf = (type: string): ScalarType => TYPES.get(type)!.scalar ?? (type as ScalarType)
 
 const noScan = (): never => {
   throw new ModuleError('a module does not run here')
@@ -288,7 +419,7 @@ const noScan = (): never => {
 /** What a module declares, as a program that is never scanned: every value is at zero. Runs none of the module. */
 export function moduleDeclarations(manifest: ControllerManifest): CompiledProgram {
   const d = declarations(manifest)
-  const zero = (v: ModuleVar): TagValue => (v.type === 'BOOL' ? false : 0)
+  const zero = (v: ModuleVar): TagValue => (v.type === 'BOOL' ? false : isText(v.type) ? '' : 0)
   const table = Object.freeze(Object.fromEntries([...d.vars.values()].map((v) => [v.name, zero(v)])))
   const get = (name: string): TagValue | undefined => {
     const v = d.find(name)
@@ -303,7 +434,9 @@ export function moduleDeclarations(manifest: ControllerManifest): CompiledProgra
     watch: table,
     memory: table,
     deepMemory: table,
-    memoryTypes: d.memoryTypes,
+    get memoryTypes() {
+      return d.memoryTypes()
+    },
     setInput: () => {},
     get,
     port: (name) => ({ set: () => {}, get: () => get(name) }),
@@ -338,7 +471,9 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
   let runTask!: (index: number) => void
   let faulted: Error | null = null
 
-  const decoder = new TextDecoder()
+  // (a byte order mark is a character of the text, so it is kept)
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+  const encoder = new TextEncoder()
   const text = (at: number, length: number): string => decoder.decode(m.u8.slice(at >>> 0, (at >>> 0) + Math.min(length >>> 0, 1000)))
   const FAULTS: Readonly<Record<number, string>> = { 1: 'division by zero', 2: 'array index out of bounds' }
   const provided: Record<string, (...a: number[]) => unknown> = {
@@ -374,9 +509,9 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     m = viewsOf(ex.memory.buffer as ArrayBuffer)
     const version = fn('oip_interface')()
     if (version !== CONTROLLER_INTERFACE) throw new ModuleError(`the module is for interface version ${String(version)}; this app runs version ${CONTROLLER_INTERFACE}`)
-    for (const v of plc.manifest.vars) {
+    for (const [v, n] of [...plc.manifest.vars.map((v) => [v, 1] as const), ...plc.manifest.arrays.map((a) => [a.base, a.count] as const)]) {
       const { size } = TYPES.get(v.type)!
-      if (v.at + size > m.bytes.byteLength || v.at % size !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
+      if (v.at + (n - 1) * strideOf(v) + bytesOf(v) > m.bytes.byteLength || v.at % size !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
     }
     runTask = fn('oip_run_task')
     fn('oip_init')()
@@ -387,7 +522,8 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     const a = addrOf(v)
     if (v.bit !== null) return ((m.u8[a]! >> v.bit) & 1) === 1
     if (v.type === 'BOOL') return m.u8[a] !== 0
-    if (v.type === 'TIME') return Number(m.i64[a >>> 3]!) / NS_PER_MS
+    if (isTime(v.type)) return Number(m.i64[a >>> 3]!) / NS_PER_MS
+    if (isText(v.type)) return textOf(v, a)
     switch (TYPES.get(v.type)!.store) {
       case 'i8': return m.i8[a]!
       case 'u8': return m.u8[a]!
@@ -399,6 +535,31 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       case 'f64': return m.f64[a >>> 3]!
       case 'i64': return wideValue(m.i64[a >>> 3]!)
       case 'u64': return wideValue(m.u64[a >>> 3]!)
+      default: return ''
+    }
+  }
+  /** A text as it is stored. A length past what the variable holds is the module's mistake, and is cut to it. */
+  const textOf = (v: ModuleVar, a: number): string => {
+    if (v.type === 'CHAR') return m.u8[a] === 0 ? '' : String.fromCharCode(m.u8[a]!)
+    if (v.type === 'WCHAR') return m.u16[a >>> 1] === 0 ? '' : String.fromCharCode(m.u16[a >>> 1]!)
+    const n = Math.min(m.u16[a >>> 1]!, v.length)
+    if (v.type === 'STRING') return decoder.decode(m.u8.subarray(a + 2, a + 2 + n))
+    let s = ''
+    for (let k = 0; k < n; k++) s += String.fromCharCode(m.u16[(a >>> 1) + 1 + k]!)
+    return s
+  }
+  const putText = (v: ModuleVar, a: number, s: string): void => {
+    if (v.type === 'CHAR') {
+      const c = s === '' ? 0 : s.charCodeAt(0)
+      if (c < 256) m.u8[a] = c
+    } else if (v.type === 'WCHAR') m.u16[a >>> 1] = s === '' ? 0 : s.charCodeAt(0)
+    else if (v.type === 'STRING') {
+      // encodeInto never splits a character, so a text too long is cut before the one that does not fit
+      m.u16[a >>> 1] = encoder.encodeInto(s, m.u8.subarray(a + 2, a + 2 + v.length)).written
+    } else {
+      const n = Math.min(s.length, v.length)
+      for (let k = 0; k < n; k++) m.u16[(a >>> 1) + 1 + k] = s.charCodeAt(k)
+      m.u16[a >>> 1] = n
     }
   }
   const write = (v: ModuleVar, value: TagValue): void => {
@@ -410,11 +571,15 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       else m.u8[a] = on ? m.u8[a]! | (1 << v.bit) : m.u8[a]! & ~(1 << v.bit)
       return
     }
+    if (isText(v.type)) {
+      if (typeof value === 'string') putText(v, a, value)
+      return
+    }
     const n = Number(value)
     const { store } = TYPES.get(v.type)!
     if (store === 'i64' || store === 'u64') {
       let big: bigint
-      if (v.type === 'TIME') {
+      if (isTime(v.type)) {
         if (!Number.isFinite(n)) return
         big = BigInt(Math.round(n * NS_PER_MS))
       } else if (typeof value === 'string') {
@@ -433,7 +598,7 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
   }
   const cellOf = (v: ModuleVar): { cells: NumberCells; index: number } | null => {
     const { store, size } = TYPES.get(v.type)!
-    if (v.bit !== null || store === 'i64' || store === 'u64') return null
+    if (v.bit !== null || isText(v.type) || store === 'i64' || store === 'u64' || store === 'text8' || store === 'text16') return null
     return { cells: m[store], index: addrOf(v) / size }
   }
   const get = (name: string): TagValue | undefined => {
@@ -443,6 +608,12 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
   const table = (): Record<string, TagValue> => {
     const out: Record<string, TagValue> = {}
     for (const v of d.vars.values()) out[v.name] = read(v)
+    return out
+  }
+  /** every value, the long arrays' too */
+  const whole = (): Record<string, TagValue> => {
+    const out = table()
+    for (const a of plc.manifest.arrays) for (const e of elementsOf(a)) out[e.name] = read(e)
     return out
   }
 
@@ -455,20 +626,35 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     const addrsOut = new Uint32Array(list.length)
     const kinds = new Uint8Array(list.length)
     let top = 0
+    // what one value takes in the copy: a text is a length and its UTF-16 units there, whatever the module keeps
+    const room = (v: ModuleVar): number => (isText(v.type) ? 2 + 2 * unitsOf(v) : TYPES.get(v.type)!.size)
+    const align = (v: ModuleVar): number => (isText(v.type) ? 2 : TYPES.get(v.type)!.size)
     list.forEach((v, i) => {
-      const { size, kind } = TYPES.get(v.type)!
-      top = Math.ceil(top / size) * size
+      top = Math.ceil(top / align(v)) * align(v)
       addrsOut[i] = top
-      kinds[i] = kind
-      top += size
+      kinds[i] = TYPES.get(v.type)!.kind
+      top += room(v)
+    })
+    const ranges: WatchRange[] = plc.manifest.arrays.map((a) => {
+      top = Math.ceil(top / 8) * 8
+      const addr = top
+      top += a.count * room(a.base)
+      return { key: a.base.name, addr, shape: { dims: stridesOf(a.dims, room(a.base)), elem: { kind: TYPES.get(a.base.type)!.kind } } }
     })
     const copy = viewsOf(new ArrayBuffer(Math.max(8, Math.ceil(top / 8) * 8)))
-    const layout: WatchLayout = { keys: list.map((v) => v.name), addrs: addrsOut, kinds }
+    const layout: WatchLayout = { keys: list.map((v) => v.name), addrs: addrsOut, kinds, ...(ranges.length > 0 ? { ranges } : {}) }
+    const putCopy = (v: ModuleVar, from: number, to: number): void => {
+      const s = textOf(v, from)
+      const n = Math.min(s.length, unitsOf(v))
+      copy.u16[to >>> 1] = n
+      for (let k = 0; k < n; k++) copy.u16[(to >>> 1) + 1 + k] = s.charCodeAt(k)
+    }
     const refresh = (): void => {
       for (let i = 0; i < list.length; i++) {
         const v = list[i]!
         const to = addrsOut[i]!
-        if (v.type === 'TIME') copy.f64[to >>> 3] = read(v) as number
+        if (isTime(v.type)) copy.f64[to >>> 3] = read(v) as number
+        else if (isText(v.type)) putCopy(v, v.at, to)
         else if (v.type === 'BOOL') copy.u8[to] = read(v) ? 1 : 0
         else {
           const from = addrOf(v)
@@ -480,6 +666,12 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
           }
         }
       }
+      ranges.forEach((r, i) => {
+        const { base, count } = plc.manifest.arrays[i]!
+        if (isTime(base.type)) for (let k = 0; k < count; k++) copy.f64[(r.addr >>> 3) + k] = Number(m.i64[(base.at >>> 3) + k]!) / NS_PER_MS
+        else if (isText(base.type)) for (let k = 0; k < count; k++) putCopy(base, base.at + k * strideOf(base), r.addr + k * room(base))
+        else copy.u8.set(m.u8.subarray(base.at, base.at + count * strideOf(base)), r.addr)
+      })
     }
     refresh()
     return (plan = { layout, memory: copy.bytes, refresh })
@@ -508,12 +700,14 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       return table()
     },
     get memory() {
-      return table()
+      return whole()
     },
     get deepMemory() {
-      return table()
+      return whole()
     },
-    memoryTypes: d.memoryTypes,
+    get memoryTypes() {
+      return d.memoryTypes()
+    },
     setInput(name, value) {
       const v = d.find(name)
       if (v) write(v, value)

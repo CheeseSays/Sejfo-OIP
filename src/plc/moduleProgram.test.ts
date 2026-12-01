@@ -211,15 +211,6 @@ describe('what a manifest says beyond where a variable is', () => {
     expect(k.bindable).not.toContain('K')
   })
 
-  it('a type or a shape for later is left out and counted, and the rest runs', () => {
-    const m = manifest((s) => (s.variables = [...(s.variables as object[]), { name: 'S', type: 'STRING', at: 8, length: 80 }, { name: 'A', type: 'INT', at: 8, dims: [{ lo: 0, hi: 3 }] }]))()
-    expect(m.skipped).toBe(2)
-    const p = moduleProgram({ ...plc(), manifest: m })
-    p.scanTask(0, 0.01)
-    expect(p.get('S')).toBeUndefined()
-    expect(p.get('L1.Count')).toBe(1)
-  })
-
   it('is what the published schema says', () => {
     const schema = JSON.parse(readFileSync(new URL('../../docs/controller-module.schema.json', import.meta.url), 'utf8')) as { properties: { oip: { const: number } }; required: string[]; $defs: { variable: { properties: Record<string, { enum?: string[] }>; required: string[] }; task: { properties: Record<string, unknown>; required: string[] } } }
     expect(schema.properties.oip.const).toBe(1)
@@ -241,5 +232,141 @@ describe('what the page reads of a module', () => {
     // the module that never starts: only its manifest is read
     expect(surfaceOf(moduleDeclarations(plc({ hangInit: true }).manifest))).toEqual(surfaceOf(running))
     expect(() => declared.scan(0.01)).toThrow(/does not run here/)
+  })
+})
+
+describe('arrays, text and times of a module', () => {
+  const plcWith = (...vars: object[]): PlcModule => ({ ...plc(), manifest: manifest((s) => (s.variables = [...(s.variables as object[]), ...vars]))() })
+  /** every key the watch copy answers, long arrays' elements too, held to the program itself */
+  const agrees = (m: PlcModule): void => {
+    const p = moduleProgram(m)
+    p.scanTask(0, 0.01)
+    const plan = p.watchPlan!()!
+    const check = (): void => {
+      plan.refresh!()
+      const table = memoryTable(plan.layout, plan.memory)
+      for (const [k, v] of Object.entries(p.memory)) expect(table[k], k).toBe(v)
+    }
+    check()
+    let n = 1
+    for (const k of Object.keys(p.memory)) {
+      const type = p.memoryTypes[k]!
+      const v = type === 'BOOL' ? n % 2 === 0 : type === 'STRING' || type === 'WSTRING' ? String.fromCharCode(65 + (n % 26)) : n % 100
+      n++
+      p.setInput(k, v)
+      if (!p.varInfo(k)!.constant) expect(p.get(k), k).toBe(v)
+    }
+    check()
+  }
+
+  it('finds every element where it is, listed or by name, of every type', () => {
+    let at = 4096
+    const vars = CONTROLLER_TYPES.map((type, i) => {
+      at = Math.ceil(at / 8) * 8
+      const v = { name: `A${i}`, type, at, dims: [{ lo: -1, hi: 1 }, { lo: 2, hi: 3 }], ...(/STRING/.test(type) ? { length: 5 } : {}) }
+      at += 6 * 16
+      return v
+    })
+    agrees(plcWith(...vars))
+    let long = 8192
+    for (const type of CONTROLLER_TYPES) {
+      const v = { name: 'Long', type, at: long, dims: [{ lo: 1, hi: 3 }, { lo: 0, hi: 199 }], ...(/STRING/.test(type) ? { length: 5 } : {}) }
+      const m = plcWith(v)
+      expect(m.manifest.arrays).toHaveLength(1)
+      agrees(m)
+      long = 8192
+    }
+  })
+
+  it('stores the last index fastest', () => {
+    for (const [hi, listed] of [[2, true], [599, false]] as const) {
+      const p = moduleProgram(plcWith({ name: 'L1.G', type: 'INT', at: 4096, dims: [{ lo: 1, hi: 2 }, { lo: 0, hi }] }, { name: 'Flat', type: 'INT', at: 4096 + 2 * (hi + 1 + 1) }))
+      p.setInput('l1.g[2, 1]'.replace(' ', ''), 7)
+      expect([p.get('Flat'), p.get('L1.G[2,1]')]).toEqual([7, 7])
+      expect(p.bindable.includes('L1.G[2,1]')).toBe(listed)
+      for (const bad of ['L1.G[3,0]', 'L1.G[0,0]', 'L1.G[1]', 'L1.G[1,-1]', 'L1.G[1,x]', 'L1.G', 'L1.G[]', `L1.G[1,${hi + 1}]`]) expect(p.get(bad), bad).toBeUndefined()
+    }
+  })
+
+  it('wires a listed element both ways, under its bare name', () => {
+    const m = plcWith({ name: 'L1.Eyes', type: 'BOOL', at: 2048, dims: [{ lo: 1, hi: 2 }] })
+    const link = new LocalPlcLink(moduleProgram(m), { inputs: ['Eyes[1]'], outputs: ['Run'] })
+    expect(link.step({ 'Eyes[1]': true }, 0.01).Run).toBe(true)
+    expect(link.step({ 'Eyes[1]': false }, 0.01).Run).toBe(false)
+    link.setForces({ 'Eyes[1]': true })
+    expect(link.step({ 'Eyes[1]': false }, 0.01).Run).toBe(true)
+  })
+
+  it('refuses bounds, places and lengths that cannot be', () => {
+    const arr = (dims: unknown, more: object = {}): (() => unknown) => withVar({ type: 'INT', at: 4096, dims, ...more })
+    for (const dims of [[], null, 3, [{ lo: 1 }], [{ lo: 2, hi: 1 }], [{ lo: 0, hi: 1.5 }], [{ lo: 0, hi: 1e6 }], Array(9).fill({ lo: 0, hi: 0 }), [{ lo: 0, hi: 2000 }, { lo: 0, hi: 2000 }]]) expect(arr(dims), JSON.stringify(dims)).toThrow(/bounds cannot be read/)
+    expect(arr([{ lo: 0, hi: 1 }], { type: 'BOOL', bit: 1 })).toThrow(/a bit or an address/)
+    expect(arr([{ lo: 0, hi: 1 }], { address: '%MW4' })).toThrow(/a bit or an address/)
+    expect(manifest((s) => (s.variables = [{ name: 'A', type: 'INT', at: 0, dims: [{ lo: 0, hi: 1 }] }, { name: 'a[1]', type: 'INT', at: 0 }]))).toThrow(/two variables called/)
+    for (const length of [undefined, 0, -1, 1.5, 32768, '8']) for (const type of ['STRING', 'WSTRING']) expect(withVar({ type, at: 4096, length }), `${type} ${String(length)}`).toThrow(/how long a text is/)
+    const placed = (v: object): (() => unknown) => () => moduleProgram(plcWith(v))
+    // the last element, and the last byte of a text, must be in the memory
+    for (const hi of [3, 999]) {
+      expect(placed({ name: 'A', type: 'INT', at: 65536 - 2 * (hi + 1), dims: [{ lo: 0, hi }] })).not.toThrow()
+      expect(placed({ name: 'A', type: 'INT', at: 65536 - 2 * hi, dims: [{ lo: 0, hi }] })).toThrow(/outside/)
+    }
+    expect(placed({ name: 'S', type: 'STRING', at: 65524, length: 10 })).not.toThrow()
+    expect(placed({ name: 'S', type: 'STRING', at: 65524, length: 11 })).toThrow(/outside/)
+    expect(placed({ name: 'S', type: 'WSTRING', at: 65524, length: 6 })).toThrow(/outside/)
+    expect(placed({ name: 'S', type: 'STRING', at: 4097, length: 4 })).toThrow(/outside/)
+  })
+
+  it('does not copy more than it may, and counts what it leaves out', () => {
+    const big = (name: string): object => ({ name, type: 'LREAL', at: 0, dims: [{ lo: 0, hi: 499_999 }] })
+    const m = manifest((s) => (s.variables = [big('A'), big('B')]))()
+    expect([m.arrays.length, m.skipped]).toEqual([2, 0])
+    expect(() => manifest((s) => (s.variables = [big('A'), big('B'), big('C')]))()).toThrow(/too many variables/)
+    const text = { name: 'T', type: 'STRING', at: 0, length: 32767, dims: [{ lo: 0, hi: 599 }] }
+    expect(manifest((s) => (s.variables = [text]))()).toMatchObject({ arrays: [], vars: [], skipped: 1 })
+  })
+
+  it('lists only so many elements in all', () => {
+    const m = manifest((s) => (s.variables = Array.from({ length: 100 }, (_, i) => ({ name: `V${i}`, type: 'BYTE', at: 0, dims: [{ lo: 0, hi: 511 }] }))))()
+    expect(m.vars.length).toBeLessThanOrEqual(50_000)
+    expect(m.vars.length + m.arrays.length * 512).toBe(51_200)
+  })
+
+  it('cuts a text to its room, between characters, and reads one the module spoiled', () => {
+    const p = moduleProgram(plcWith({ name: 'S', type: 'STRING', at: 4096, length: 5 }, { name: 'W', type: 'WSTRING', at: 4112, length: 2 }, { name: 'N', type: 'UINT', at: 4096 }, { name: 'After', type: 'BYTE', at: 4103 }, { name: 'C', type: 'CHAR', at: 4128 }, { name: 'K', type: 'STRING', at: 4200, length: 4, constant: true }))
+    p.setInput('S', 'ab\u20ac\u20ac')
+    expect(p.get('S')).toBe('ab\u20ac')
+    p.setInput('S', '\ufeffa')
+    expect(p.get('S')).toBe('\ufeffa')
+    p.setInput('S', 'abcdefgh')
+    expect([p.get('S'), p.get('N'), p.get('After')]).toEqual(['abcde', 5, 0])
+    p.setInput('W', 'xyz')
+    expect(p.get('W')).toBe('xy')
+    p.setInput('S', 'hello')
+    p.setInput('N', 60000)
+    expect(p.get('S')).toBe('hello')
+    p.setInput('S', 5)
+    expect(p.get('N')).toBe(60000)
+    p.setInput('C', 'Q')
+    p.setInput('C', '\u20ac')
+    expect(p.get('C')).toBe('Q')
+    p.setInput('K', 'no')
+    expect(p.get('K')).toBe('')
+    const plan = p.watchPlan!()!
+    expect(memoryTable(plan.layout, plan.memory)['S']).toBe('hello')
+  })
+
+  it('is not wired to a text or a time, and says what each is', () => {
+    const p = moduleProgram(plcWith({ name: 'S', type: 'STRING', at: 4096, length: 8, dir: 'in' }, { name: 'D', type: 'LDT', at: 4112, dir: 'out' }, { name: 'C', type: 'CHAR', at: 4120 }))
+    for (const n of ['S', 'D', 'C']) for (const list of [p.inputs, p.outputs, p.bindable]) expect(list).not.toContain(n)
+    expect(['S', 'D', 'C', 'L1.At', 'L1.Wide'].map((n) => p.varInfo(n)!.type)).toEqual(['STRING', 'DT', 'STRING', 'TIME', 'LINT'])
+    p.setInput('D', 1.5)
+    expect(p.get('D')).toBe(1.5)
+  })
+
+  it('declares what it runs', () => {
+    const m = plcWith({ name: 'L1.V', type: 'REAL', at: 4096, dims: [{ lo: 0, hi: 9 }] }, { name: 'Big', type: 'REAL', at: 8192, dims: [{ lo: 0, hi: 999 }] }, { name: 'S', type: 'STRING', at: 4200, length: 8 })
+    expect(surfaceOf(moduleDeclarations(m.manifest))).toEqual(surfaceOf(moduleProgram(m)))
+    expect(moduleDeclarations(m.manifest).get('S')).toBe('')
+    expect(moduleDeclarations(m.manifest).memoryTypes['Big[999]']).toBe('REAL')
   })
 })

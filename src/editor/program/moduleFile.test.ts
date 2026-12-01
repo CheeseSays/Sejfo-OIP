@@ -43,8 +43,8 @@ describe('loading a compiled program from its files', () => {
 
   it('says what it loaded, that the text is kept, and what it cannot show', async () => {
     const m = fixtureManifest(sha256HexOfBytes(fixtureModule()))
-    await load(wasm(), file('line.json', JSON.stringify({ ...m, variables: [...(m.variables as object[]), { name: 'S', type: 'STRING', at: 8 }] })))
-    expect(report()).toMatch(/^warn \| Loaded line \| 1 task, 9 variables\. The program text is kept.* \| 1 variable is of a type/)
+    await load(wasm(), file('line.json', JSON.stringify({ ...m, variables: [...(m.variables as object[]), { name: 'S', type: 'STRING', at: 8, length: 32767, dims: [{ lo: 0, hi: 599 }] }] })))
+    expect(report()).toMatch(/^warn \| Loaded line \| 1 task, 9 variables\. The program text is kept.* \| 1 variable is an array too large/)
     await load(wasm(), manifest())
     expect(report()).toMatch(/^ok \| Loaded line \| 1 task, 9 variables\. The program text is kept/)
     // what is only said is not a thing to check, which the card would count it as

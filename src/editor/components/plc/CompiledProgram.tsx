@@ -24,7 +24,7 @@ const M = defineMessages('compiledProgram', {
   taskAlone: '{name}: every {ms} ms',
   variables: 'Variables',
   variablesShown: '{count} shown',
-  variablesSkipped: '{count} shown, {skipped} of types this version does not show',
+  variablesSkipped: '{count} shown, {skipped} arrays too large to show',
   allow: 'Allow it to run',
   showText: 'Show the program text',
   hideText: 'Hide the program text',

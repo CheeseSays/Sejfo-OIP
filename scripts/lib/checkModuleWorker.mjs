@@ -26,7 +26,7 @@ const inputs = workerData.manifest.vars.filter((v) => !v.constant && (v.dir === 
 const run = async (p, pause = false) => {
   const rows = []
   for (let k = 0; k < SCANS; k++) {
-    inputs.forEach((v, i) => p.setInput(v.name, v.type === 'BOOL' ? (k >> (i % 5)) % 2 === 1 : ((k * 7 + i) % 100) / (v.type.endsWith('REAL') ? 4 : 1)))
+    inputs.forEach((v, i) => p.setInput(v.name, v.type === 'BOOL' ? (k >> (i % 5)) % 2 === 1 : /^W?(STRING|CHAR)$/.test(v.type) ? String.fromCharCode(65 + ((k + i) % 26)) : ((k * 7 + i) % 100) / (v.type.endsWith('REAL') ? 4 : 1)))
     for (let t = 0; t < tasks.length; t++) p.scanTask(t, tasks[t].periodSec)
     if (pause && k % 100 === 0) await new Promise((r) => setTimeout(r, 30))
     rows.push(JSON.stringify(p.watch))

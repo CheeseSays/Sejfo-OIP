@@ -426,6 +426,7 @@ function startLoop(): void {
     // paused: keep the loop alive but don't step; bump `last` so time doesn't accrue
     if (paused) {
       last = performance.now()
+      const justPaused = !wasPaused
       wasPaused = true
       if (!progress && last - aliveAt >= ALIVE_MS) {
         aliveAt = last
@@ -459,10 +460,13 @@ function startLoop(): void {
       // edit adds or removes cargo, a promotion adopts one. Publish that unstepped, or the view, the
       // gizmo anchor and every live pick keep reading the pre-pause frame - the dragged box stays
       // put under a gizmo that won't follow, then jumps to where it was dropped the moment Play resumes.
-      if (heldDirty) {
+      // A run just paused sends its variable table too: the last one sent is up to 1/WATCH_HZ old, which at 8x is
+      // 0.8 s of sim time, and it is what every reader would show until the resume.
+      const table = justPaused && plc !== null && w.stepCount > 0
+      if (heldDirty || table) {
         heldDirty = false
         try {
-          postFrame(w, true)
+          postFrame(w, true, table)
         } catch (err) {
           stopLoop()
           post({ type: 'error', message: err instanceof Error ? err.message : String(err) })
@@ -568,7 +572,8 @@ function resetFrameWire(): void {
 
 /**
  * snapshot the world and ship it to the main thread. `held` = published while paused (a held edit or a Step);
- * `fullWatch` = carry the variable table even inside its 1/WATCH_HZ window, so a Step shows the values it made.
+ * `fullWatch` = carry the variable table even inside its 1/WATCH_HZ window, so a Step or a pause shows the values the
+ * program has.
  */
 function postFrame(w: SimWorld, held: boolean, fullWatch = false): void {
   const plcTransfer: Transferable[] = []

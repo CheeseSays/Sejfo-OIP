@@ -84,6 +84,20 @@ async function run(browser, query, threaded) {
     const perStep = (b.plcSplit.scans - a.plcSplit.scans) / (b.steps - a.steps)
     check(`${label}: the scans a step gets are the ones its time covers, no more`, b.steps - a.steps > 30 && Math.abs(perStep - 5 / 3) < 0.06, `${perStep.toFixed(3)} scans a step over ${b.steps - a.steps} steps`)
 
+    // a pause shows the values the program stopped at, not the last table sent before it: at 8x that can be 0.8 s of sim
+    // time old. Several pauses, since one may fall just after a table. (3 scans: a step's, and those made for the next)
+    await page.evaluate(() => window.__oip.controller.setTimeScale(8))
+    const behind = []
+    for (let k = 0; k < 8; k++) {
+      await page.waitForTimeout(400 + 23 * k)
+      await page.evaluate(() => window.__oip.controller.setPaused(true))
+      await page.waitForTimeout(300)
+      behind.push(await page.evaluate(() => window.__oip.controller.lastFrame.simTime - window.__oip.controller.plcWatch.Count * 0.01))
+      await page.evaluate(() => window.__oip.controller.setPaused(false))
+    }
+    await page.evaluate(() => window.__oip.controller.setTimeScale(1))
+    check(`${label}: paused at 8x, the values shown are the ones it stopped at`, behind.length === 8 && behind.every((s) => Math.abs(s) <= 0.031), behind.map((s) => s.toFixed(3)).join(' '))
+
     // a fault stops the program and names the place, and the sim goes on
     await page.evaluate(() => window.__oip.controller.writePlcValue('Bad', '9'))
     const faulted = await page.waitForFunction(() => window.__oip.controller.programStatus?.attached === false, null, { timeout: 15000 }).then(() => true, () => false)

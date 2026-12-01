@@ -98,7 +98,6 @@ try {
     const c0 = await value(page, 'L1.Count')
     await page.waitForTimeout(800)
     check('Pause stops its clock', (await value(page, 'L1.Count')) === c0, `${c0}`)
-    // (the count read at the pause may be a watch update old, so a step is taken first, which brings a fresh one)
     const step = async (n) => {
       await page.evaluate((k) => window.__oip.sim.stepBy({ steps: k }), n)
       await page.waitForTimeout(300)
@@ -107,7 +106,17 @@ try {
     const c1 = await step(1)
     const c2 = await step(60)
     check('60 steps are 100 scans', c2 - c1 === 100, `${c2 - c1}`)
-    await page.evaluate(() => window.__oip.controller.setPaused(false))
+    await page.evaluate(() => window.__oip.controller.setTimeScale(8))
+    const behind = []
+    for (let k = 0; k < 8; k++) {
+      await page.evaluate(() => window.__oip.controller.setPaused(false))
+      await page.waitForTimeout(400 + 23 * k)
+      await page.evaluate(() => window.__oip.controller.setPaused(true))
+      await page.waitForTimeout(300)
+      behind.push(await page.evaluate(() => window.__oip.controller.lastFrame.simTime - window.__oip.controller.plcWatch['L1.Count'] * 0.01))
+    }
+    check('paused at 8x, the values shown are the ones it stopped at', behind.length === 8 && behind.every((s) => Math.abs(s) <= 0.031), behind.map((s) => s.toFixed(3)).join(' '))
+    await page.evaluate(() => { window.__oip.controller.setTimeScale(1); window.__oip.controller.setPaused(false) })
     const facts = await page.evaluate(async () => {
       const { surfaceFor, factsFor } = await import('/src/editor/program/programWorkerClient.ts')
       const { readyModule } = await import('/src/editor/program/plcModule.ts')

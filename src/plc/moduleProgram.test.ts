@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { memoryTable } from '../core/watchTable'
 import { aliasesOfProgram, LocalPlcLink, soleInstanceAliases } from './link/plcLink'
 import { fixtureModule, fixtureManifest, type FixtureOptions } from './moduleFixture'
-import { CONTROLLER_TYPES, CONTROLLER_UNITS, MAX_MODULE_BYTES, moduleDeclarations, moduleOf, ModuleFault, moduleProgram, readControllerManifest, TEXT_FORMS, type PlcModule } from './moduleProgram'
+import { CONTROLLER_TYPES, CONTROLLER_UNITS, MAX_MODULE_BYTES, moduleDeclarations, moduleHolds, moduleOf, ModuleFault, moduleProgram, readControllerManifest, TEXT_FORMS, type PlcModule } from './moduleProgram'
 import { seeded } from './scanEngineOracle'
 import { surfaceOf } from './programSurface'
 import type { TagValue } from './types'
@@ -225,7 +225,7 @@ describe('what a manifest says beyond where a variable is', () => {
     const schema = JSON.parse(readFileSync(new URL('../../docs/controller-module.schema.json', import.meta.url), 'utf8')) as { properties: { oip: { const: number } }; required: string[]; $defs: { variable: { properties: Record<string, { enum?: string[] }>; required: string[] }; task: { properties: Record<string, unknown>; required: string[] } } }
     expect(schema.properties.oip.const).toBe(1)
     expect([...schema.$defs.variable.properties.type!.enum!].sort()).toEqual([...CONTROLLER_TYPES].sort())
-    expect(Object.keys(schema.$defs.variable.properties).sort()).toEqual(['address', 'at', 'bit', 'constant', 'dims', 'dir', 'form', 'length', 'name', 'type', 'unit'])
+    expect(Object.keys(schema.$defs.variable.properties).sort()).toEqual(['address', 'at', 'bit', 'constant', 'dims', 'dir', 'form', 'hold', 'length', 'name', 'type', 'unit'])
     expect(schema.$defs.variable.properties.form!.enum).toEqual(TEXT_FORMS)
     expect([...schema.$defs.variable.properties.unit!.enum!].sort()).toEqual([...CONTROLLER_UNITS].sort())
     // what the schema requires, the reader does
@@ -707,6 +707,128 @@ describe('memory as a compiler lays it out', () => {
     expect(p.get('W')).toBe(-1)
     for (const unit of ['h', '', 5]) expect(withVar({ type: 'DATE', at: 4096, unit }), String(unit)).toThrow(/a unit that cannot be read/)
     expect(withVar({ type: 'DINT', at: 4096, unit: 's' })).toThrow(/a unit that cannot be read/)
+    expect(withVar({ hold: 1 })).toThrow(/a hold that cannot be read/)
+  })
+})
+
+describe('a module that holds forces', () => {
+  const PROBES = [{ name: 'Calls', type: 'DINT', at: 2048 + 28 }, ...['Var', 'Elem', 'Bit', 'On'].map((n, i) => ({ name: `Last${n}`, type: 'DINT', at: 2048 + 32 + 4 * i }))]
+  const holding = (o: FixtureOptions = { force: true }, ...vars: object[]): PlcModule => {
+    const s = fixtureManifest(sha256HexOfBytes(fixtureModule(o)))
+    return moduleOf(projectModule('m', fixtureModule(o), { ...s, variables: [...(s.variables as object[]), ...PROBES, ...vars] }))
+  }
+  const last = (p: ReturnType<typeof moduleProgram>): unknown[] => ['Calls', 'LastVar', 'LastElem', 'LastBit', 'LastOn'].map((n) => p.get(n))
+
+  it('keeps the value through the scan, where one that does not is written around it', () => {
+    for (const force of [true, false]) {
+      const p = moduleProgram(holding({ force }))
+      const link = new LocalPlcLink(p)
+      link.setForces({ 'L1.Count': 50 })
+      const within: unknown[] = []
+      const scan = p.scanTask.bind(p)
+      // what the program has when its scan ends, before the app writes the force again
+      p.scanTask = (i, dt) => { scan(i, dt); within.push(p.get('L1.Count')) }
+      for (let i = 0; i < 3; i++) link.stepTask(0, {}, 0.01)
+      expect(within).toEqual(Array(3).fill(force ? 50 : 51))
+      expect(p.get('L1.Count')).toBe(50)
+      link.setForces({})
+      link.stepTask(0, {}, 0.01)
+      expect(p.get('L1.Count')).toBe(51)
+    }
+  })
+
+  it('is told before the next scan, once for each change, and of nothing when nothing was held', () => {
+    const p = moduleProgram(holding({ force: true }))
+    const link = new LocalPlcLink(p)
+    link.setForces({})
+    link.stepTask(0, {}, 0.01)
+    expect(p.get('Calls')).toBe(0)
+    link.setForces({ 'L1.Count': 50 })
+    expect(p.get('Calls')).toBe(0)
+    link.stepTask(0, {}, 0.01)
+    expect(last(p)).toEqual([1, 2, 0, -1, 1])
+    link.stepTask(0, {}, 0.01)
+    expect(p.get('Calls')).toBe(1)
+    link.setForces({ 'L1.Count': 60 })
+    link.stepTask(0, {}, 0.01)
+    expect([last(p), p.get('L1.Count')]).toEqual([[3, 2, 0, -1, 1], 60])
+    link.setForces({})
+    link.stepTask(0, {}, 0.01)
+    expect(last(p)).toEqual([4, 2, 0, -1, 0])
+  })
+
+  it('is told which variable, which element and which bit, under any name of it', () => {
+    const m = holding({ force: true }, { name: 'Arr', type: 'INT', at: 4096, dims: [{ lo: 1, hi: 2 }, { lo: 0, hi: 2 }] }, { name: 'Long', type: 'DINT', at: 8192, dims: [{ lo: -1, hi: 2 }, { lo: 0, hi: 299 }] })
+    const place = (name: string): number => [...(fixtureManifest('').variables as { name: string }[]).map((v) => v.name), ...PROBES.map((v) => v.name), 'Arr', 'Long'].indexOf(name)
+    for (const [name, value, want] of [['l1.count', 5, [2, 0, -1]], ['Count', 5, [2, 0, -1]], ['%IX0.3', true, [place('In3'), 0, -1]], ['Arr[2,1]', 5, [place('Arr'), 4, -1]], ['long[0,7]', 5, [place('Long'), 307, -1]], ['L1.Mode.4', false, [place('L1.Mode'), 0, 4]], ['Arr[1,2].15', true, [place('Arr'), 2, 15]], ['Long[2,299].31', true, [place('Long'), 1199, 31]], ['In3', true, [place('In3'), 0, -1]]] as const) {
+      const p = moduleProgram(m)
+      const link = new LocalPlcLink(p)
+      link.setForces({ [name]: value })
+      link.stepTask(0, {}, 0.01)
+      expect(last(p), name).toEqual([1, ...want, 1])
+    }
+  })
+
+  it('is not told of what it cannot hold, which is written around the scan', () => {
+    const m = holding({ force: true }, { name: 'Loose', type: 'DINT', at: 2048 + 20, hold: false }, { name: 'Arr', type: 'INT', at: 4096, hold: false, dims: [{ lo: 0, hi: 3 }] })
+    const p = moduleProgram(m)
+    const link = new LocalPlcLink(p)
+    link.setForces({ Loose: 7, 'Arr[1]': 8, Nope: 1 })
+    link.stepTask(0, {}, 0.01)
+    expect([p.get('Calls'), p.get('Loose'), p.get('Arr[1]')]).toEqual([0, 7, 8])
+    expect(['Loose', 'Arr[1]', 'arr[2].3', 'L1.Count', 'Count', 'L1.Mode.2', '%IX0.3'].map((n) => moduleHolds(m, n))).toEqual([false, false, false, true, true, true, true])
+    const plain = holding({})
+    expect(['L1.Count', 'count', 'L1.Count.3', 'Nope'].map((n) => moduleHolds(plain, n))).toEqual([false, false, false, true])
+  })
+
+  it('is not told of one bit of what it can only hold whole, and says so', () => {
+    const m = holding({ force: true }, { name: 'W', type: 'WORD', at: 4096, hold: 'whole' }, { name: 'A', type: 'INT', at: 8192, hold: 'whole', dims: [{ lo: 0, hi: 999 }] })
+    expect(['W', 'W.3', 'A[7]', 'A[7].3', 'L1.Mode.3'].map((n) => moduleHolds(m, n))).toEqual([true, false, true, false, true])
+    const p = moduleProgram(m)
+    const link = new LocalPlcLink(p)
+    link.setForces({ 'W.3': true, 'A[7].2': true })
+    link.stepTask(0, {}, 0.01)
+    expect([p.get('Calls'), p.get('W'), p.get('A[7]')]).toEqual([0, 8, 4])
+    link.setForces({ W: 5 })
+    link.stepTask(0, {}, 0.01)
+    expect(last(p)[0]).toBe(1)
+  })
+
+  it('is written around the scan as well, whatever the module makes of being told', () => {
+    // the fixture keeps Count alone, and lets Run follow Eye
+    const p = moduleProgram(holding({ force: true }))
+    const link = new LocalPlcLink(p, { inputs: ['Eye'], outputs: ['Run'] })
+    link.setForces({ Run: true })
+    expect(link.step({ Eye: false }, 0.01).Run).toBe(true)
+    expect(p.get('Calls')).toBe(1)
+  })
+
+  it('is known without running any of it, and only by a function', () => {
+    expect(holding({ force: true, hangInit: true }).holds).toBe(true)
+    expect(holding({}).holds).toBe(false)
+    const not = holding({ forceIs: 'memory' })
+    expect(not.holds).toBe(false)
+    expect(moduleProgram(not).hold).toBeUndefined()
+  })
+
+  it('holds nothing after a restart, and is held again by a new link', () => {
+    const p = moduleProgram(holding({ force: true }))
+    new LocalPlcLink(p).setForces({ 'L1.Count': 50 })
+    p.scanTask(0, 0.01)
+    const link = new LocalPlcLink(p).restarted({ inputs: [], outputs: [] })!
+    link.stepTask(0, {}, 0.01)
+    expect([p.get('L1.Count'), p.get('Calls')]).toEqual([1, 0])
+    link.setForces({ 'L1.Count': 9 })
+    link.stepTask(0, {}, 0.01)
+    expect([p.get('L1.Count'), p.get('Calls')]).toEqual([9, 1])
+  })
+
+  it('faults the program when it faults, as a scan does', () => {
+    const p = moduleProgram(holding({ force: true }))
+    const link = new LocalPlcLink(p)
+    link.setForces({ 'L1.Count': 5 })
+    p.setInput('L1.Mode', 4)
+    expect(() => link.stepTask(0, {}, 0.01)).toThrow(ModuleFault)
   })
 })
 

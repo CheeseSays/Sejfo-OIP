@@ -36,6 +36,13 @@ interface ModuleVar {
   form: string
   /** what a time counts ({@link TIME_UNITS}); '' for any other type */
   unit: string
+  /** its place in the manifest's list, its place in its array, and the bit of it that a name reached: what a force names */
+  index: number
+  element: number
+  wordBit: number
+  /** whether the module can hold it through a scan, when it holds any, and whether one bit of it alone */
+  hold: boolean
+  holdBits: boolean
 }
 
 /** One dimension of an array, its elements `stride` bytes apart. */
@@ -72,6 +79,8 @@ export interface PlcModule {
   hash: string
   wasm: Uint8Array<ArrayBuffer>
   manifest: ControllerManifest
+  /** it exports oip_force, so it holds a force through a scan */
+  holds?: boolean
 }
 
 /** The version of the interface this app runs (docs/controller-module.md). */
@@ -184,7 +193,7 @@ function stridesOf(dims: readonly { lo: number; hi: number; stride?: number }[],
 function* elementsOf(a: ModuleArray): Generator<ModuleVar> {
   const index = a.dims.map((d) => d.lo)
   for (let n = 0; n < a.count; n++) {
-    yield { ...a.base, name: a.base.name.includes('[]') ? a.base.name.replace('[]', `[${index.join(',')}]`) : `${a.base.name}[${index.join(',')}]`, at: a.dims.reduce((at, d, k) => at + (index[k]! - d.lo) * d.stride, a.base.at) }
+    yield { ...a.base, name: a.base.name.includes('[]') ? a.base.name.replace('[]', `[${index.join(',')}]`) : `${a.base.name}[${index.join(',')}]`, at: a.dims.reduce((at, d, k) => at + (index[k]! - d.lo) * d.stride, a.base.at), element: n }
     for (let k = index.length - 1; k >= 0 && ++index[k]! > a.dims[k]!.hi; k--) index[k] = a.dims[k]!.lo
   }
 }
@@ -230,7 +239,7 @@ export function readControllerManifest(json: unknown): ControllerManifest {
     if (names.has(key)) bad(`has two variables called ${n}`)
     names.add(key)
   }
-  for (const v of json.variables as unknown[]) {
+  for (const [place, v] of (json.variables as unknown[]).entries()) {
     if (!isRecord(v) || typeof v.name !== 'string' || v.name === '' || typeof v.type !== 'string' || !whole(v.at)) return bad('has a variable that cannot be read')
     if (!TYPES.has(v.type)) return bad(`has a variable of a type the interface does not have (${v.name}, ${v.type})`)
     take(v.name)
@@ -250,7 +259,8 @@ export function readControllerManifest(json: unknown): ControllerManifest {
     if (length > 0 ? !TEXT_FORMS.includes(form as string) : form !== '') return bad(`has a text form that cannot be read (${v.name})`)
     const unit = v.unit ?? (isTime(v.type) ? 'ns' : '')
     if (isTime(v.type) ? !TIME_UNITS.has(unit as string) : unit !== '') return bad(`has a unit that cannot be read (${v.name})`)
-    const one: ModuleVar = { name: v.name, type: v.type, at: v.at, bit, dir, address, constant: v.constant === true, length, form: form as string, unit: unit as string }
+    if (v.hold !== undefined && typeof v.hold !== 'boolean' && v.hold !== 'whole') return bad(`has a hold that cannot be read (${v.name})`)
+    const one: ModuleVar = { name: v.name, type: v.type, at: v.at, bit, dir, address, constant: v.constant === true, length, form: form as string, unit: unit as string, index: place, element: 0, wordBit: -1, hold: v.hold !== false, holdBits: v.hold !== 'whole' }
     // where an index goes in an array's name, when not after it: a field of an array of structures
     const inside = v.name.split('[]').length - 1
     if (inside > (v.dims === undefined ? 0 : 1)) return bad(`has a name that cannot be read (${v.name})`)
@@ -383,8 +393,50 @@ export function moduleOf(m: ProjectModule): PlcModule {
   const manifest = readControllerManifest(m.manifest)
   if (manifest.module !== sha256HexOfBytes(wasm)) throw new ModuleError('the manifest is of another module')
   cappedModule(wasm)
-  return { hash: moduleKey(m), wasm, manifest }
+  return { hash: moduleKey(m), wasm, manifest, holds: exportsFunction(wasm, 'oip_force') }
 }
+
+/** Whether a module exports a function called `name`. Read off its bytes, which {@link cappedModule} has walked. */
+function exportsFunction(bytes: Uint8Array, name: string): boolean {
+  let at = 8
+  const u32 = (): number => {
+    let v = 0
+    for (let shift = 0; ; shift += 7) {
+      const b = bytes[at++] ?? 0
+      v += (b & 127) * 2 ** shift
+      if (b < 128 || shift > 28) return v
+    }
+  }
+  while (at < bytes.length) {
+    const id = bytes[at++]
+    const size = u32()
+    const end = at + size
+    if (id === 7) {
+      for (let n = u32(); n > 0 && at < end; n--) {
+        const length = u32()
+        const is = length === name.length && [...name].every((c, i) => bytes[at + i] === c.charCodeAt(0))
+        at += length
+        const kind = bytes[at++]
+        u32()
+        if (is) return kind === 0
+      }
+    }
+    at = end
+  }
+  return false
+}
+
+/** Whether a force on `name` is held through the module's scans. One that is not is written before and after each, so
+ *  what the program works out in between may be from another value. True of a name the module does not have. */
+export function moduleHolds(plc: PlcModule, name: string): boolean {
+  let d = declared.get(plc.manifest)
+  if (!d) declared.set(plc.manifest, (d = declarations(plc.manifest)))
+  // (the link also takes a sole instance's variable by its bare name)
+  const instances = plc.manifest.tasks.flatMap((t) => t.programs)
+  const v = d.find(name) ?? (instances.length === 1 ? d.find(`${instances[0]!}.${name}`) : undefined)
+  return v === undefined || (plc.holds === true && v.hold)
+}
+const declared = new WeakMap<ControllerManifest, ReturnType<typeof declarations>>()
 
 const round = (x: number): number => (x < 0 ? -Math.floor(-x + 0.5) : Math.floor(x + 0.5))
 const MATH: Readonly<Record<string, (...a: number[]) => number>> = {
@@ -412,13 +464,15 @@ function declarations(manifest: ControllerManifest) {
     const index = a && name.slice(open + 1, -1).split(',')
     if (!a || !index || index.length !== a.dims.length) return undefined
     let at = a.base.at
+    let nth = 0
     for (let k = 0; k < index.length; k++) {
       const d = a.dims[k]!
       const n = /^-?[0-9]+$/.test(index[k]!) ? Number(index[k]) : NaN
       if (!(n >= d.lo && n <= d.hi)) return undefined
       at += (n - d.lo) * d.stride
+      nth = nth * (d.hi - d.lo + 1) + (n - d.lo)
     }
-    return { ...a.base, name: `${a.base.name}[${index.map(Number).join(',')}]`, at }
+    return { ...a.base, name: `${a.base.name}[${index.map(Number).join(',')}]`, at, element: nth }
   }
   // One bit of a word (`L1.Status.3`), as a BOOL that is a bit of one of its bytes. Memory is little-endian.
   const bitOf = (name: string): ModuleVar | undefined => {
@@ -426,7 +480,7 @@ function declarations(manifest: ControllerManifest) {
     const word = m ? (vars.get(m[1]!) ?? folded.get(m[1]!.toUpperCase()) ?? element(m[1]!)) : undefined
     const n = Number(m?.[2])
     if (!word || !isWord(word.type) || n >= TYPES.get(word.type)!.size * 8) return undefined
-    return { ...word, name, type: 'BOOL', at: word.at + (n >> 3), bit: n & 7, dir: null, address: null }
+    return { ...word, name, type: 'BOOL', at: word.at + (n >> 3), bit: n & 7, dir: null, address: null, wordBit: n, hold: word.hold && word.holdBits }
   }
   // A force or a write finds its element again on every scan, so what was found is kept, up to a number of them.
   const found = new Map<string, ModuleVar>()
@@ -538,6 +592,11 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
   let m!: Views
   let runTask!: (index: number) => void
   let faulted: Error | null = null
+  // oip_force, for a module that holds forces; what is held now, and what it has been told of
+  let force: ((variable: number, element: number, bit: number, on: number) => void) | null = null
+  let held: { v: ModuleVar; value: TagValue }[] = []
+  let told: ModuleVar[] = []
+  let untold = false
   // each task's trigger as it last was, and whether its last turn ran it: an event's turn may not
   let edges: boolean[] = []
   let ran: boolean[] = []
@@ -586,6 +645,10 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       if (v.at + n + bytesOf(v) > m.bytes.byteLength || v.at % alignOf(v) !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
     }
     runTask = fn('oip_run_task')
+    force = typeof ex.oip_force === 'function' ? (ex.oip_force as typeof force) : null
+    held = []
+    told = []
+    untold = false
     fn('oip_init')()
   }
   start()
@@ -815,6 +878,17 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     return (plan = { layout, memory: copy.bytes, refresh })
   }
 
+  /** Tell the module what is held now. Before a scan, and not when it changes: it is the module's code, so it runs where
+   *  one that never returns is ended, and its fault is the program's. */
+  const tell = (): void => {
+    untold = false
+    for (const v of told) force!(v.index, v.element, v.wordBit, 0)
+    told = held.map((h) => h.v)
+    for (const { v, value } of held) {
+      write(v, value)
+      force!(v.index, v.element, v.wordBit, 1)
+    }
+  }
   const scanTask = (index: number, dt: number): void => {
     if (faulted) throw faulted
     clocks[index] = clocks[index]! + BigInt(Math.round(dt * 1e9))
@@ -829,6 +903,7 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       if (!ran[index]) return
     }
     try {
+      if (untold) tell()
       runTask(index)
     } catch (e) {
       faulted = e instanceof ModuleFault ? e : new ModuleFault(`the program stopped: ${e instanceof Error ? e.message : String(e)}`)
@@ -875,5 +950,24 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     scanTask,
     taskRan: (index) => ran[index] ?? true,
     restart: start,
+    ...(force
+      ? {
+          hold(forces: Readonly<Record<string, TagValue>>): ReadonlySet<string> {
+            const names = new Set<string>()
+            held = []
+            for (const [name, value] of Object.entries(forces)) {
+              const v = d.find(name)
+              if (!v || !v.hold || v.constant) continue
+              names.add(name)
+              held.push({ v, value })
+            }
+            untold = held.length > 0 || told.length > 0
+            return names
+          },
+          applyHeld(): void {
+            for (const h of held) write(h.v, h.value)
+          },
+        }
+      : {}),
   }
 }

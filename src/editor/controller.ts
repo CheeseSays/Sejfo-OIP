@@ -811,6 +811,11 @@ export class EditorController {
     return this.liveSources.read(this.program, this)
   }
 
+  /** Whether a force on `key` is held through the scans (controller/program.ts forceHolds). */
+  forceHolds(key: string): boolean {
+    return programOps.forceHolds(this.program, key)
+  }
+
   /** What a client of the live link may change, when the person allows it (links/liveLink.ts). */
   liveChanges(): LiveChanges {
     return liveChanges(this)

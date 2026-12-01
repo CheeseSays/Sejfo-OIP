@@ -852,7 +852,9 @@ const forceTag: AgentTool = {
     if (!controller.forcePlcValue) throw new AgentToolError('forcing is not available here')
     const why = controller.forcePlcValue(name, value === undefined ? undefined : String(value))
     if (why) throw new AgentToolError(why)
-    return { forces: controller.plcForces ?? {} }
+    // (a compiled program that does not hold it may work with another value within a scan)
+    const around = controller.forceHolds?.(name) === false
+    return { forces: controller.plcForces ?? {}, ...(around ? { note: `${name} is written before and after each scan, and the compiled program may work with another value in between` } : {}) }
   },
 }
 

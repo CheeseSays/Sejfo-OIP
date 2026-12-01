@@ -14,6 +14,7 @@ import { checkWiring, wiredBindings } from '../../plc/wiring'
 import { moduleDeclarations, type PlcModule } from '../../plc/moduleProgram'
 import { plcModuleOf } from '../program/plcModule'
 import { withWatchValue } from '../../core/watchKeys'
+import { moduleHolds } from '../../plc/moduleProgram'
 import { attachedProgram, programRefusal } from '../program/programReload'
 import type { AttachedProgram } from '../program/programReload'
 import type { PublishedProgram } from '../links/opcUaServer'
@@ -606,6 +607,14 @@ export function forcePlcValue(deps: PlcWriteDeps, key: string, text?: string): s
   setForces(p, ec.sim, { ...ec.sim.forces, [key]: value })
   showWritten(ec, key, value)
   return null
+}
+
+/**
+ * Whether a force on `key` is held through the scans. False for a compiled program that does not hold it: it is then
+ * written before and after each scan, and the program may work with another value in between.
+ */
+export function forceHolds(p: ProgramState, key: string): boolean {
+  return p.runningModule === null || moduleHolds(p.runningModule, key)
 }
 
 /** Release one held force (`key`), or every one (no key). The program writes the variable again from its next scan. */

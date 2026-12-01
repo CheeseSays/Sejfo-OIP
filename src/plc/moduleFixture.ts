@@ -33,7 +33,7 @@ const WHERE_TEXT = 'line.st:7'
 const INST = 2048
 const IMAGE_I = 3072
 const IMAGE_Q = 3080
-const at = { Eye: 0, Run: 1, Count: 4, At: 8, Mode: 16, Grown: 20 }
+const at = { Eye: 0, Run: 1, Count: 4, At: 8, Mode: 16, Grown: 20, Held: 24, Calls: 28, Last: 32 }
 
 export interface FixtureOptions {
   /** a module that never returns from its start */
@@ -46,6 +46,10 @@ export interface FixtureOptions {
   memoryFlags?: number
   /** the interface version it says it is for */
   version?: number
+  /** it holds forces: of Count alone, and it keeps what it was last told and how often. 'hang': telling it never returns */
+  force?: boolean | 'hang'
+  /** what oip_force is exported as: not a function */
+  forceIs?: 'memory'
   /** a garbage-collected type among the types */
   gcType?: boolean
 }
@@ -59,6 +63,7 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     [0x60, 0, 1, I32],
     [0x60, 0, 1, I64],
     [0x60, 3, I32, I32, I32, 0],
+    [0x60, 4, I32, I32, I32, I32, 0],
     ...(o.gcType ? [[0x5f, 0]] : []),
   ]
   const imports = [
@@ -71,7 +76,8 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
   const forever = [0x03, 0x40, 0x0c, 0, 0x0b]
   const mode = (m: number, body: number[]): number[] => [...field(at.Mode), 0x28, 2, 0, ...int(m), 0x46, 0x04, 0x40, ...body, 0x0b]
   const run = [
-    ...field(at.Count), ...field(at.Count), 0x28, 2, 0, ...int(1), 0x6a, 0x36, 2, 0,
+    // Count goes on by one, or by none while it is held
+    ...field(at.Count), ...field(at.Count), 0x28, 2, 0, ...int(1), ...field(at.Held), 0x28, 2, 0, 0x6b, 0x6a, 0x36, 2, 0,
     ...field(at.Run), ...field(at.Eye), 0x2d, 0, 0, 0x3a, 0, 0,
     ...field(at.At), 0x10, 0, 0x37, 3, 0,
     // the output image's bit 2 follows the input image's bit 3
@@ -82,7 +88,15 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     ...mode(4, [0x00]),
   ]
   const body = (code: number[]): number[] => [...leb(code.length + 2), 0, ...code, 0x0b]
-  const codes = [body(o.hangInit ? forever : []), body(run), body(int(o.version ?? 1))]
+  const arg = (k: number): number[] => [...field(at.Last + 4 * k), 0x20, k, 0x36, 2, 0]
+  const forcing = [
+    ...(o.force === 'hang' ? forever : []),
+    ...field(at.Calls), ...field(at.Calls), 0x28, 2, 0, ...int(1), 0x6a, 0x36, 2, 0,
+    ...arg(0), ...arg(1), ...arg(2), ...arg(3),
+    // the third of the manifest's variables is Count
+    0x20, 0, ...int(2), 0x46, 0x04, 0x40, ...field(at.Held), 0x20, 3, 0x36, 2, 0, 0x0b,
+  ]
+  const codes = [body(o.hangInit ? forever : []), body(run), body(int(o.version ?? 1)), ...(o.force ? [body(forcing)] : [])]
   const flags = o.memoryFlags ?? 0
   const pages = o.pages ?? 1
   const exports = [
@@ -90,6 +104,7 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     [...text('oip_init'), 0, n],
     [...text('oip_run_task'), 0, n + 1],
     [...text('oip_interface'), 0, n + 2],
+    ...(o.force ? [[...text('oip_force'), 0, n + 3]] : o.forceIs ? [[...text('oip_force'), 2, 0]] : []),
   ]
   const data = [
     [0, ...int(WHERE), 0x0b, ...text(WHERE_TEXT)],
@@ -98,7 +113,7 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     ...section(1, list(types)),
     ...section(2, list(imports)),
-    ...section(3, list([[0], [1], [2]])),
+    ...section(3, list([[0], [1], [2], ...(o.force ? [[5]] : [])])),
     ...section(5, list([[flags, ...leb(pages), ...(flags & 1 ? leb(Math.max(pages, 4096)) : [])]])),
     ...section(7, list(exports)),
     ...section(10, list(codes)),

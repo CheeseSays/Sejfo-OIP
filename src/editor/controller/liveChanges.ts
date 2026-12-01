@@ -3,12 +3,13 @@
 import type { EditorController } from '../controller'
 import type { LiveChanges } from '../links/liveLink'
 
-type Deps = Pick<EditorController, 'store' | 'run' | 'stop' | 'togglePause' | 'programReloadBlocker' | 'programOutOfDate' | 'reloadProgram' | 'writePlcValue' | 'forcePlcValue' | 'releasePlcForces'>
+type Deps = Pick<EditorController, 'store' | 'run' | 'stop' | 'togglePause' | 'programReloadBlocker' | 'programOutOfDate' | 'reloadProgram' | 'writePlcValue' | 'forcePlcValue' | 'forceHolds' | 'releasePlcForces'>
 
 export function liveChanges(ec: Deps): LiveChanges {
   return {
     write: (name, text) => ec.writePlcValue(name, text),
     force: (name, text) => ec.forcePlcValue(name, text),
+    holds: (name) => ec.forceHolds(name),
     release: (name) => ec.releasePlcForces(name),
     control(action) {
       const { running, paused } = ec.store.getState()

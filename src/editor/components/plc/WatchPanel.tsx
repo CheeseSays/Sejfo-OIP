@@ -20,6 +20,7 @@ import { isWideDigits, watchGiven, watchKeysOf } from '../../../core/watchTable'
 
 const M = defineMessages('plcWatch', {
   givenAgain: '{name} is given by the program at each call of its block, which replaced the value. Force it to hold one',
+  forcedAround: '{name} is forced before and after each scan. The compiled program does not hold it, so it may work with another value in between',
   scanProgram: 'Scan: last {last}, average {avg}, max {max}, every {interval}',
   scanTask: 'Task {task}: last {last}, average {avg}, max {max}, every {interval}',
   scanProgramStep: 'Scan: last {last}, average {avg}, max {max}, every simulation step',
@@ -163,7 +164,7 @@ function ValueCell({ name, rowKey, value, type, live, flash, forced, controller,
   const [draft, setDraft] = useState<string | null>(null)
   const cls = `plc-watch-value${flash ? ' plc-watch-flash' : ''}${forced ? ' plc-watch-forced' : ''}`
   const badge = forced ? (
-    <span className="plc-watch-forced-badge" data-testid="plc-watch-forced" title={t(M.forcedTitle)}>
+    <span className="plc-watch-forced-badge" data-testid="plc-watch-forced" title={controller && rowKey !== null && !controller.forceHolds(rowKey) ? t(M.forcedAround, { name }) : t(M.forcedTitle)}>
       {t(M.forced)}
     </span>
   ) : null
@@ -393,7 +394,7 @@ export function WatchPanel({ store, state, controller }: WatchPanelProps): React
         title={t(held ? M.releaseTitle : typeof value === 'boolean' ? M.forceBoolTitle : M.forceTitle, { name })}
         onClick={() => {
           if (held) controller.releasePlcForces(key)
-          else setError(controller.forcePlcValue(key))
+          else setError(controller.forcePlcValue(key) ?? (controller.forceHolds(key) ? null : t(M.forcedAround, { name: key })))
         }}
       >
         {t(held ? M.release : M.force)}

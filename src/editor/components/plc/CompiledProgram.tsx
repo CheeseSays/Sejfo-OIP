@@ -24,6 +24,10 @@ const M = defineMessages('compiledProgram', {
   taskAlone: '{name}: every {ms} ms',
   taskEvent: '{name}: when {trigger} turns on',
   taskStep: '{name}: every simulation step',
+  forces: 'Forces',
+  forcesHeld: 'Held through each scan',
+  forcesSome: 'Held through each scan, except those the program cannot hold',
+  forcesAround: 'Written before and after each scan. The program may work with another value in between',
   variables: 'Variables',
   variablesShown: '{count} shown',
   variablesSkipped: '{count} shown, {skipped} arrays too large to show',
@@ -85,6 +89,7 @@ export function CompiledProgram({ state, textShown, onToggleText, viewOnly }: Co
               })
               .join('\n'),
           ],
+          [t(M.forces), t(run.state !== 'ready' || !run.module.holds ? M.forcesAround : manifest.vars.every((v) => v.hold) && manifest.arrays.every((a) => a.base.hold) ? M.forcesHeld : M.forcesSome)],
           [t(M.variables), manifest.skipped > 0 ? t(M.variablesSkipped, { count: manifest.vars.length, skipped: manifest.skipped }) : t(M.variablesShown, { count: manifest.vars.length })],
         ] as [string, string][])
       : []),

@@ -107,7 +107,9 @@ A request without its permission is answered 403.
 
 `program` is the `id` the client was told. With another program running, or none, nothing is done and the answer is 409.
 A value is `true`, `false` or a number, and is set as a person sets it in the Watch panel. `{ "done": true, "refused": {} }`
-is the answer, where `refused` gives the reason for each name that was not set; the others were. An action that cannot be
+is the answer, where `refused` gives the reason for each name that was not set; the others were. A force's answer also lists as `around` the names the
+program does not hold through a scan, whose value may be another within one ([controller-module.md](controller-module.md),
+Forces). An action that cannot be
 done is answered 409. `run` needs no program: it starts the one the project holds.
 
 Loading a program and writing text are not in version 1.

@@ -25,6 +25,7 @@ WebAssembly version 1, 32-bit, with one memory of its own.
 | `oip_interface` | `() -> i32` | answers the version of this interface it was built for: 1 |
 | `oip_init` | `() -> ()` | puts every variable at its starting value. Called once on each instance, before any task |
 | `oip_run_task` | `(i32) -> ()` | scans one task, by its place in the manifest's `tasks`, and returns |
+| `oip_force` | `(i32, i32, i32, i32) -> ()` | optional: holds a variable through its scans, or lets it go. See Forces |
 
 It may import these from the module `oip`, and nothing else. A module that imports anything else is refused.
 
@@ -44,8 +45,15 @@ array index out of bounds. Any other is the module's own. A trap is a fault too.
 the speed the simulation does, and never goes backwards. It does not move during a scan. A module may take the time
 from nowhere else, so the same inputs at the same times give the same run.
 
-**A scan.** Before a scan the app writes the program's inputs into memory, and after it reads the outputs. A held force
-is written on both sides of it, and not within it: what the module does between the two is its own. The app calls `oip_run_task` when a task is due, the highest priority first.
+**A scan.** Before a scan the app writes the program's inputs into memory, and after it reads the outputs. The app calls `oip_run_task` when a task is due, the highest priority first.
+
+**Forces.** A held force is written before each scan and after it. Between the two the program may store over it, and
+work with what it stored: a counter forced to 5000 that adds one is 5001 for the rest of the scan. A module that can do
+better exports `oip_force(variable, element, bit, on)`. `variable` is a place in the manifest's `variables`, `element` a
+place in its array (0 for what is none), `bit` one bit of a word, or -1 for the whole. With `on` 1 the app has just written
+the value, and the module keeps it there, whatever the program stores, until it is called with `on` 0. It is called before
+a scan, again when the value changes, and never within one. Each force is let go and held again when any of them changes.
+A variable the module cannot hold is marked `"hold": false`, and one it cannot hold a bit of `"hold": "whole"`. The app says which forces are held and which are not.
 
 **The app decides what is due.** Each call of `oip_run_task` scans that task once and no other, whatever the time is and
 however long it has been since the last call. A module does not skip a call, or make up for one it thinks was missed. A
@@ -111,6 +119,7 @@ Only a periodic task has an interval, and only an event task a `trigger`.
 | `dir` | `in`: the app writes it before each scan. `out`: the app reads it after. Absent: the parts wired to it decide |
 | `address` | an I/O address a part may be wired to it by. `%I` is written and `%Q` read |
 | `constant` | `true`: it is shown and never written |
+| `hold` | `false`: `oip_force` cannot hold it. `"whole"`: it cannot hold one bit of it |
 | `dims` | `[{ "lo": 0, "hi": 9 }]` for an array. The elements follow one another, the last index fastest, each at a multiple of its size, unless a dimension says how many bytes apart they are: `{ "lo": 0, "hi": 9, "stride": 12 }`. The index comes after the name, or where `[]` is in it: `Line.Belts[].Speed`, whose `stride` is the size of the structure. An array has no `bit` and no `address`. Past 512 elements, or 50,000 listed in all, an element is found by name and not wired. One with `[]` in its name is listed at any size, and past 50,000 in all is left out. Past 16 MB in all, an array is left out |
 | `length` | what a STRING or a WSTRING holds: bytes of UTF-8, or UTF-16 units. 1 to 32,767 |
 | `form` | how a text is stored: `length` (the default), `zero` or `after`, below |

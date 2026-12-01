@@ -227,7 +227,7 @@ describe('what a client of the live link changes', () => {
     const api = { attach() {}, detach() {}, program() {}, state() {}, values() {}, answer: (m) => void answers.push(m.answer), onWant: () => () => {}, onAsk: (cb) => ((ask = cb), () => {}) } as Partial<LiveLinkApi> as LiveLinkApi
     const now: LiveSource = { program: text('one'), watch: keyed({ A: 1 }, {}), state: { ...STATE } }
     const put = (kind: string) => (name: string, v: string): string | null => (name === 'Nope' ? 'no such value' : (did.push([kind, name, v]), null))
-    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), release: (n) => void did.push(['release', n]), control: (a) => (a === 'run' ? 'running already' : (did.push([a]), null)) })
+    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), holds: (n) => n !== 'Loose', release: (n) => void did.push(['release', n]), control: (a) => (a === 'run' ? 'running already' : (did.push([a]), null)) })
     return { now, did, send: (what: string, data: unknown) => (ask({ n: 1, what, data }), answers.at(-1)) }
   }
   const program = sha256Hex('one')
@@ -241,11 +241,11 @@ describe('what a client of the live link changes', () => {
     expect(r.did).toEqual([['write', 'A', '2'], ['write', 'B', 'true'], ['force', 'A', 'false'], ['release', 'A'], ['release', 'B'], ['release', undefined]])
   })
 
-  it('finds a name in any case', () => {
+  it('finds a name in any case, and says which forces are not held through a scan', () => {
     const r = changing()
     r.now.watch = keyed({ 'L1.Count': 1, Loose: 2 }, {})
     expect(r.send('write', { program, values: { 'l1.count': 2, loose: 1 } })).toEqual({ done: true, refused: {} })
-    expect(r.send('force', { program, values: { 'L1.COUNT': 3, loose: 4 } })).toEqual({ done: true, refused: {} })
+    expect(r.send('force', { program, values: { 'L1.COUNT': 3, loose: 4 } })).toEqual({ done: true, refused: {}, around: ['loose'] })
     r.send('release', { program, names: ['l1.COUNT', 'gone'] })
     expect(r.did).toEqual([['write', 'L1.Count', '2'], ['write', 'Loose', '1'], ['force', 'L1.Count', '3'], ['force', 'Loose', '4'], ['release', 'L1.Count'], ['release', 'gone']])
   })
@@ -273,8 +273,9 @@ describe('what a client of the live link changes', () => {
     const s = { running: false, paused: false }
     let outOfDate = false
     let blocker: string | null = null
-    const ec = { store: { getState: () => s }, run: () => void (s.running = true), stop: () => void (s.running = false), togglePause: () => void (s.paused = !s.paused), reloadProgram: () => void did.push('reload'), get programOutOfDate() { return outOfDate }, get programReloadBlocker() { return blocker } } as unknown as Parameters<typeof liveChanges>[0]
+    const ec = { forceHolds: (n: string) => n === 'A', store: { getState: () => s }, run: () => void (s.running = true), stop: () => void (s.running = false), togglePause: () => void (s.paused = !s.paused), reloadProgram: () => void did.push('reload'), get programOutOfDate() { return outOfDate }, get programReloadBlocker() { return blocker } } as unknown as Parameters<typeof liveChanges>[0]
     const c = liveChanges(ec)
+    expect([c.holds('A'), c.holds('B')]).toEqual([true, false])
     for (const a of ['stop', 'pause', 'resume', 'reload']) expect(c.control(a), a).toBe('the simulation is stopped')
     expect([c.control('run'), s.running]).toEqual([null, true])
     expect(c.control('run')).toMatch(/already/)

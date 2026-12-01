@@ -66,6 +66,8 @@ export interface LiveChanges {
   write(name: string, text: string): string | null
   force(name: string, text: string): string | null
   release(name?: string): void
+  /** whether a force on it is held through the scans */
+  holds(name: string): boolean
   control(action: string): string | null
 }
 
@@ -150,12 +152,14 @@ export class LiveLinkSession {
     }
     if (what !== 'write' && what !== 'force') return null
     const refused: [string, string][] = []
+    const around: string[] = []
     for (const [name, v] of Object.entries(d.values ?? {})) {
       const key = watchNameOf(watch, name) ?? name
       const why = c[what](key, String(v))
       if (why !== null) refused.push([name, why])
+      else if (what === 'force' && !c.holds(key)) around.push(name)
     }
-    return { done: true, refused: Object.fromEntries(refused) }
+    return { done: true, refused: Object.fromEntries(refused), ...(around.length > 0 ? { around } : {}) }
   }
 
   /** Look at what is running, and tell the shell what of it changed. */

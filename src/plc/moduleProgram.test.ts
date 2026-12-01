@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { memoryTable } from '../core/watchTable'
-import { LocalPlcLink } from './link/plcLink'
+import { aliasesOfProgram, LocalPlcLink, soleInstanceAliases } from './link/plcLink'
 import { fixtureModule, fixtureManifest, type FixtureOptions } from './moduleFixture'
 import { CONTROLLER_TYPES, MAX_MODULE_BYTES, moduleDeclarations, moduleOf, ModuleFault, moduleProgram, readControllerManifest, type PlcModule } from './moduleProgram'
+import { seeded } from './scanEngineOracle'
 import { surfaceOf } from './programSurface'
 import type { TagValue } from './types'
 import { SimController } from './simController'
@@ -377,6 +378,96 @@ describe('arrays, text and times of a module', () => {
     expect(surfaceOf(moduleDeclarations(m.manifest))).toEqual(surfaceOf(moduleProgram(m)))
     expect(moduleDeclarations(m.manifest).get('S')).toBe('')
     expect(moduleDeclarations(m.manifest).memoryTypes['Big[999]']).toBe('REAL')
+  })
+})
+
+describe('what is copied and found in one go', () => {
+  const plcWith = (...vars: object[]): PlcModule => ({ ...plc(), manifest: manifest((s) => (s.variables = [...(s.variables as object[]), ...vars]))() })
+  const same = (p: ReturnType<typeof moduleProgram>): void => {
+    const plan = p.watchPlan!()!
+    plan.refresh!()
+    const table = memoryTable(plan.layout, plan.memory)
+    for (const [k, v] of Object.entries(p.memory)) expect(table[k], k).toBe(v)
+  }
+
+  it('copies neighbours together and nothing that is not one', () => {
+    // each is one step from being the next of the one before: another type, a gap, a step back, a bit, a longer text
+    const p = moduleProgram(
+      plcWith(
+        ...[['a', 4096], ['b', 4098], ['c', 4100], ['d', 4104], ['e', 4102], ['f', 4102]].map(([name, at]) => ({ name, at, type: 'INT' })),
+        { name: 'u', type: 'UINT', at: 4104 }, { name: 'b0', type: 'BOOL', at: 4110, bit: 0 }, { name: 'b1', type: 'BOOL', at: 4110, bit: 1 }, { name: 'y0', type: 'BOOL', at: 4111 }, { name: 'y1', type: 'BOOL', at: 4112 },
+        { name: 's0', type: 'STRING', at: 4200, length: 4 }, { name: 's1', type: 'STRING', at: 4206, length: 4 }, { name: 's2', type: 'STRING', at: 4212, length: 6 }, { name: 'r', type: 'REAL', at: 4300 }, { name: 'l', type: 'LINT', at: 4304 },
+        { name: 'arrA', type: 'INT', at: 4400, dims: [{ lo: 0, hi: 9 }] }, { name: 'arrB', type: 'INT', at: 4420, dims: [{ lo: 0, hi: 600 }] }, { name: 'arrC', type: 'INT', at: 5622, dims: [{ lo: 0, hi: 599 }] }, { name: 'arrD', type: 'INT', at: 6822, dims: [{ lo: 0, hi: 599 }] },
+        { name: 'p', type: 'BYTE', at: 5000 }, { name: 'q', type: 'INT', at: 5002 }, { name: 'z0', type: 'BOOL', at: 5200, bit: 0 }, { name: 'z1', type: 'BOOL', at: 5201, bit: 0 },
+        { name: 'bytes', type: 'BYTE', at: 4096, dims: [{ lo: 0, hi: 4000 }] },
+      ),
+    )
+    const rand = seeded(5)
+    for (let round = 0; round < 5; round++) {
+      for (let i = 0; i <= 4000; i++) p.setInput(`bytes[${i}]`, Math.floor(rand() * 256))
+      same(p)
+    }
+  })
+
+  it('reads a time as the whole integer would be read, at any size', () => {
+    const p = moduleProgram(plcWith({ name: 'T', type: 'LDT', at: 4096, dims: [{ lo: 0, hi: 599 }] }, { name: 'w', type: 'DWORD', at: 4096, dims: [{ lo: 0, hi: 1199 }] }))
+    const rand = seeded(9)
+    const edge = [0, 1, 0xffffffff, 0x80000000, 0x7fffffff, 0x00200000, 0x00200001, 0xffe00000, 0xffdfffff]
+    for (let i = 0; i < 1200; i++) p.setInput(`w[${i}]`, i < 2 * edge.length ** 2 ? edge[i % 2 === 0 ? (i >> 1) % edge.length : Math.floor((i >> 1) / edge.length)]! : Math.floor(rand() * 4294967296))
+    same(p)
+  })
+
+  it('reads a text with every kind of character, whole, cut and spoiled', () => {
+    const p = moduleProgram(plcWith({ name: 'S', type: 'STRING', at: 4096, length: 12 }, { name: 'Raw', type: 'BYTE', at: 4096, dims: [{ lo: 0, hi: 13 }] }))
+    for (const s of ['', 'a', 'twelve chars', '€uro', 'a€', 'abc\u{1f600}', '\u007f\u0080', '﻿x', 'shorter']) {
+      p.setInput('S', s)
+      same(p)
+    }
+    p.setInput('Raw[0]', 1)
+    p.setInput('Raw[1]', 0)
+    for (let c = 0; c < 256; c++) {
+      p.setInput('Raw[2]', c)
+      same(p)
+    }
+    const rand = seeded(3)
+    for (let k = 0; k < 400; k++) {
+      for (let i = 0; i < 14; i++) p.setInput(`Raw[${i}]`, Math.floor(rand() * (k % 2 ? 256 : 128)))
+      p.setInput('Raw[1]', 0)
+      same(p)
+    }
+  })
+
+  it('reads a few for a project test without copying the rest', () => {
+    const p = moduleProgram(plcWith({ name: 'L1.Big', type: 'TIME', at: 4096, dims: [{ lo: 0, hi: 999 }] }))
+    const plan = p.watchPlan!()!
+    let copies = 0
+    const refresh = plan.refresh!
+    plan.refresh = () => (copies++, refresh())
+    const link = new LocalPlcLink(p)
+    const read = link.tagReader(['Count', 'L1.Eye', 'Nope', 'L1.Big[3]'])!
+    link.stepTask(0, {}, 0.01)
+    // (a project test's names are the listed ones, as they are in the view it would read otherwise)
+    expect([...read()]).toEqual([1, false, undefined, undefined])
+    expect(copies).toBe(0)
+  })
+
+  it('finds an element the second time as it did the first, however many there are', () => {
+    const p = moduleProgram(plcWith({ name: 'L1.Big', type: 'DINT', at: 4096, dims: [{ lo: 0, hi: 14_999 }] }))
+    for (let pass = 0; pass < 2; pass++) for (let i = 0; i < 15_000; i += 7) {
+      p.setInput(`l1.big[${i}]`, i + pass)
+      expect(p.get(`L1.Big[${i}]`)).toBe(i + pass)
+    }
+    for (let k = 0; k < 2; k++) expect([p.get('L1.Big[15000]'), p.get('L1.Nope')]).toEqual([undefined, undefined])
+  })
+
+  it('answers every alias as the table of all of them does', () => {
+    const p = moduleProgram(plcWith({ name: 'L1.V', type: 'INT', at: 4096, dims: [{ lo: 0, hi: 3 }] }, { name: 'L1.T1.Q', type: 'BOOL', at: 4200 }, { name: 'l1.low', type: 'BOOL', at: 4201 }, { name: 'RUN', type: 'BOOL', at: 4202 }, { name: 'Solo', type: 'BOOL', at: 4203 }, { name: 'L1.S', type: 'STRING', at: 4210, length: 4 }, { name: 'Other.X', type: 'BOOL', at: 4204 }, { name: 'COUNT', type: 'STRING', at: 4220, length: 4 }, { name: 'l1.Text', type: 'STRING', at: 4230, length: 4 }))
+    const quick = aliasesOfProgram(p)
+    // (one of its own for each: asking for some names builds the table of all of them)
+    const ask = (name: string): string | undefined => aliasesOfProgram(p).get(name)
+    const whole = soleInstanceAliases(p)
+    for (const name of [...whole.keys(), ...Object.keys(p.watch), 'Run', 'RUN', 'T1', 'T1.Q', 'V', 'V[9]', 'X', 'nope', '', 'l1.low', 'low', 'Low', 'S', 'Count', 'Text']) expect(ask(name), name).toBe(whole.get(name))
+    expect([...quick.keys()].sort()).toEqual([...whole.keys()].sort())
   })
 })
 

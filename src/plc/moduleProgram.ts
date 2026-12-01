@@ -131,6 +131,7 @@ const MAX_LISTED = 50_000
 /** the most the app copies of a module's values at a time. An array past it is left out */
 export const MAX_SHOWN_BYTES = 16 * 1024 * 1024
 const MAX_TEXT = 32767
+const MAX_FOUND = 10_000
 
 /** A module or a manifest this app will not run. */
 export class ModuleError extends Error {}
@@ -395,7 +396,23 @@ function declarations(manifest: ControllerManifest) {
     }
     return { ...a.base, name: `${a.base.name}[${index.map(Number).join(',')}]`, at }
   }
-  const find = (name: string): ModuleVar | undefined => vars.get(name) ?? folded.get(name.toUpperCase()) ?? element(name)
+  // A force or a write finds its element again on every scan, so what was found is kept, up to a number of them.
+  const found = new Map<string, ModuleVar>()
+  const kept = (name: string): ModuleVar | undefined => {
+    const v = folded.get(name.toUpperCase()) ?? element(name)
+    if (v) {
+      if (found.size >= MAX_FOUND) found.clear()
+      found.set(name, v)
+    }
+    return v
+  }
+  const find = (name: string): ModuleVar | undefined => vars.get(name) ?? found.get(name) ?? kept(name)
+  // which program instance a name is under, for the names the link works out without listing every value
+  const instances = manifest.tasks.flatMap((t) => t.programs.map((p) => `${p.toUpperCase()}.`))
+  const shared = (): string[] => [...vars.keys()].filter((n) => !instances.some((p) => n.toUpperCase().startsWith(p)))
+  let roots: Set<string> | null = null
+  const rootOf = (name: string): string => /^[^.]*\.[^.[]*/.exec(name)?.[0].toUpperCase() ?? ''
+  const declares = (name: string): boolean => (roots ??= new Set([...vars.keys(), ...manifest.arrays.map((a) => a.base.name)].map(rootOf))).has(rootOf(name))
   let types: Record<string, string> | null = null
   // a program instance's own variable (`L1.Eye`) or a global, and not a block's member (`L1.T1.Q`)
   const own = (v: ModuleVar): boolean => {
@@ -413,6 +430,8 @@ function declarations(manifest: ControllerManifest) {
     vars,
     find,
     varInfo,
+    shared,
+    declares,
     // one with no direction takes the one the parts' wiring gives it. An addressed one is reached by its address
     bindable: manifest.vars.filter((v) => own(v) && v.dir === null && v.address === null && free(v)).map((v) => v.name),
     inputs: way('in', '%I'),
@@ -455,6 +474,8 @@ export function moduleDeclarations(manifest: ControllerManifest): CompiledProgra
     get,
     port: (name) => ({ set: () => {}, get: () => get(name) }),
     varInfo: d.varInfo,
+    sharedWatchKeys: d.shared,
+    instanceDeclares: d.declares,
     scan: noScan,
     scanTask: noScan,
   }
@@ -663,34 +684,60 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     const copy = viewsOf(new ArrayBuffer(Math.max(8, Math.ceil(top / 8) * 8)))
     const layout: WatchLayout = { keys: list.map((v) => v.name), addrs: addrsOut, kinds, ...(ranges.length > 0 ? { ranges } : {}) }
     const putCopy = (v: ModuleVar, from: number, to: number): void => {
+      const out = to >>> 1
+      if (v.type === 'STRING') {
+        // plain characters are copied as they are, and one that is not is left to the decoder
+        const size = Math.min(m.u16[from >>> 1]!, v.length)
+        let k = 0
+        for (; k < size; k++) {
+          const c = m.u8[from + 2 + k]!
+          if (c > 127) break
+          copy.u16[out + 1 + k] = c
+        }
+        if (k === size) {
+          copy.u16[out] = size
+          return
+        }
+      }
       const s = textOf(v, from)
       const n = Math.min(s.length, unitsOf(v))
       copy.u16[to >>> 1] = n
       for (let k = 0; k < n; k++) copy.u16[(to >>> 1) + 1 + k] = s.charCodeAt(k)
     }
+    // Values that follow one another in the module and in the copy are copied together: one at a time, 50,000 elements
+    // take 2 ms, ten times a second.
+    interface Run {
+      how: 'bytes' | 'time' | 'text' | 'bit'
+      v: ModuleVar
+      from: number
+      to: number
+      count: number
+      /** how far apart they are, in the module and in the copy */
+      stride: number
+      room: number
+    }
+    const runs: Run[] = []
+    const add = (v: ModuleVar, to: number, count: number): void => {
+      const how = v.bit !== null ? 'bit' : isTime(v.type) ? 'time' : isText(v.type) ? 'text' : 'bytes'
+      const last = runs[runs.length - 1]
+      const [stride, size] = [strideOf(v), room(v)]
+      const follows = last && how !== 'bit' && last.how === how && last.v.type === v.type && last.v.length === v.length && v.at === last.from + last.count * stride && to === last.to + last.count * size
+      if (follows) last.count += count
+      else runs.push({ how, v, from: v.at, to, count, stride, room: size })
+    }
+    list.forEach((v, i) => add(v, addrsOut[i]!, 1))
+    ranges.forEach((r, i) => add(plc.manifest.arrays[i]!.base, r.addr, plc.manifest.arrays[i]!.count))
     const refresh = (): void => {
-      for (let i = 0; i < list.length; i++) {
-        const v = list[i]!
-        const to = addrsOut[i]!
-        if (isTime(v.type)) copy.f64[to >>> 3] = read(v) as number
-        else if (isText(v.type)) putCopy(v, v.at, to)
-        else if (v.type === 'BOOL') copy.u8[to] = read(v) ? 1 : 0
+      for (const { how, v, from, to, count, stride, room: size } of runs) {
+        if (how === 'bytes') copy.u8.set(m.u8.subarray(from, from + count * stride), to)
+        else if (how === 'bit') copy.u8[to] = (m.u8[from]! >> v.bit!) & 1
+        else if (how === 'text') for (let k = 0; k < count; k++) putCopy(v, from + k * stride, to + k * size)
         else {
-          const from = addrOf(v)
-          switch (TYPES.get(v.type)!.size) {
-            case 1: copy.u8[to] = m.u8[from]!; break
-            case 2: copy.u16[to >>> 1] = m.u16[from >>> 1]!; break
-            case 4: copy.u32[to >>> 2] = m.u32[from >>> 2]!; break
-            default: copy.u64[to >>> 3] = m.u64[from >>> 3]!
-          }
+          // the two halves as numbers are exact, so their sum rounds once, as the whole integer would; and no bigint is made
+          const [at, out] = [from >>> 2, to >>> 3]
+          for (let k = 0; k < count; k++) copy.f64[out + k] = (m.i32[at + 2 * k + 1]! * 4294967296 + m.u32[at + 2 * k]!) / NS_PER_MS
         }
       }
-      ranges.forEach((r, i) => {
-        const { base, count } = plc.manifest.arrays[i]!
-        if (isTime(base.type)) for (let k = 0; k < count; k++) copy.f64[(r.addr >>> 3) + k] = Number(m.i64[(base.at >>> 3) + k]!) / NS_PER_MS
-        else if (isText(base.type)) for (let k = 0; k < count; k++) putCopy(base, base.at + k * strideOf(base), r.addr + k * room(base))
-        else copy.u8.set(m.u8.subarray(base.at, base.at + count * strideOf(base)), r.addr)
-      })
     }
     refresh()
     return (plan = { layout, memory: copy.bytes, refresh })
@@ -747,6 +794,8 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       return { set: (x) => write(v, x), get: () => read(v), ...(cell ? { cell: { ...cell, writes: !v.constant } } : {}) }
     },
     varInfo: d.varInfo,
+    sharedWatchKeys: d.shared,
+    instanceDeclares: d.declares,
     watchPlan: planned,
     scan(dt) {
       for (let i = 0; i < taskCount; i++) scanTask(i, dt)

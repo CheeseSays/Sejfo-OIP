@@ -415,8 +415,16 @@ export class LocalPlcLink implements PlcLink {
       return q !== undefined && watchLists(table, q) ? q : null
     })
     const out = new Array<TagValue | undefined>(names.length).fill(undefined)
+    if (plan.refresh) {
+      // the plan's memory is a copy of every value (a module's), and bringing it up to date to read a few of them
+      // after each step cost 2 ms on a large one. Each is read where the program keeps it.
+      const ports = keys.map((key) => (key === null ? null : this.prog.port(key)))
+      return () => {
+        for (let i = 0; i < ports.length; i++) out[i] = ports[i]?.get()
+        return out
+      }
+    }
     return () => {
-      plan.refresh?.()
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i]
         if (key != null) out[i] = table[key]

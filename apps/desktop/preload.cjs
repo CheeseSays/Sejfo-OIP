@@ -320,6 +320,18 @@ contextBridge.exposeInMainWorld('oipAgent', {
   },
 })
 
+// The files a compiled program was loaded from, looked at for a new build (moduleWatch.cjs). The page gives the files
+// themselves, and only Electron says where they are. src/editor/program/moduleFile.ts is the typed twin.
+contextBridge.exposeInMainWorld('oipModuleWatch', {
+  watch: (wasm, manifest) => ipcRenderer.send('module:watch', { wasm: webUtils.getPathForFile(wasm), json: webUtils.getPathForFile(manifest) }),
+  unwatch: () => ipcRenderer.send('module:unwatch'),
+  onChange: (cb) => {
+    const listener = (_event, pair) => cb(pair)
+    ipcRenderer.on('module:changed', listener)
+    return () => ipcRenderer.removeListener('module:changed', listener)
+  },
+})
+
 // The live link (liveLink.cjs, docs/live-link.md): what is running, for another program on this computer to watch.
 // src/editor/links/liveLink.ts is the typed twin.
 contextBridge.exposeInMainWorld('oipLiveLink', {

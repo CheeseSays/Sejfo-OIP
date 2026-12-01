@@ -9,6 +9,9 @@ The app makes no exception for any of them. A program outside the simulator that
 A module is two files: the module (`.wasm`) and its manifest (JSON,
 [controller-module.schema.json](controller-module.schema.json)). `npm run check-module -- line.wasm line.json` says
 whether they conform. File > Load Compiled Program, or `npm run add-module`, puts them in a project.
+The desktop app then looks at the two files, until it is closed or the project holds another program: when a compiler has
+written both, it loads them again, and Reload takes the new one into a running simulation. A reload is a restart, so no
+value is kept through it.
 
 This is version 1. It is experimental: it may change until this line is gone.
 

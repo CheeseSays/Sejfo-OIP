@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { assembleProject } from '../project/projectFile'
 import { blankScene } from '../../core/scene/scene'
 import { MAX_MODULE_FILE_BYTES } from '../../core/project/projectModule'
@@ -7,7 +7,7 @@ import { fixtureManifest, fixtureModule, type FixtureOptions } from '../../plc/m
 import { AGENT_TOOLS, type AgentToolContext } from '../agent/tools'
 import { COMMANDS } from '../commands'
 import { EditorStore } from '../store/store'
-import { loadModuleFiles, modulePair } from './moduleFile'
+import { loadAndWatchModule, loadModuleFiles, modulePair, type ModuleWatchApi } from './moduleFile'
 import { importStFile } from './stFileTransfer'
 
 const TEXT = 'PROGRAM Main\nVAR a : BOOL; END_VAR\na := TRUE;\nEND_PROGRAM\n'
@@ -214,5 +214,55 @@ describe('the program text beside a compiled program', () => {
     expect(store.getState().plcModule).toBeNull()
     store.setReadOnly(true)
     expect(command('plc.loadModule').enabled!(ctx())).toBe(false)
+  })
+})
+
+describe('loading it again when its files are written', () => {
+  const name = 'oipModuleWatch'
+  let changed: Parameters<ModuleWatchApi['onChange']>[0] | null = null
+  let watching = 0
+  beforeEach(() => {
+    changed = null
+    watching = 0
+    const api: ModuleWatchApi = { watch: () => void (watching = 1), unwatch: () => void (watching = 0), onChange: (cb) => ((changed = cb), () => (changed = null)) }
+    Object.defineProperty(globalThis, name, { value: api, configurable: true })
+  })
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, name)
+  })
+  const build = async (o: FixtureOptions): Promise<void> => {
+    changed?.({ wasm: fixtureModule(o), json: new Uint8Array(await manifest(o).arrayBuffer()) })
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  const held = (): string | undefined => store.getState().plcModule?.sha256
+  const sha = (o: FixtureOptions): string => sha256HexOfBytes(fixtureModule(o))
+
+  it('takes one build after another, each an undo step', async () => {
+    expect(await loadAndWatchModule(store, [wasm(), manifest()])).toBe(true)
+    expect(watching).toBe(1)
+    await build({ pages: 2 })
+    expect(held()).toBe(sha({ pages: 2 }))
+    await build({ pages: 3 })
+    expect(held()).toBe(sha({ pages: 3 }))
+    store.undo()
+    expect(held()).toBe(sha({ pages: 2 }))
+  })
+
+  it('stops at a program that is not the one it loaded, or none', async () => {
+    for (const other of [() => store.setPlcModule(null), () => store.undo(), () => void store.loadProject(assembleProject(blankScene(), TEXT, [], 'Q'))]) {
+      await loadAndWatchModule(store, [wasm(), manifest()])
+      other()
+      const was = held()
+      await build({ pages: 2 })
+      expect([held(), watching, changed]).toEqual([was, 0, null])
+    }
+  })
+
+  it('watches nothing that did not load, and one pair at a time', async () => {
+    await loadAndWatchModule(store, [wasm(), manifest({ pages: 2 })])
+    expect(watching).toBe(0)
+    await loadAndWatchModule(store, [wasm(), manifest()])
+    await loadAndWatchModule(store, [wasm({ pages: 2 }), manifest({ pages: 2 })])
+    expect(watching).toBe(1)
   })
 })

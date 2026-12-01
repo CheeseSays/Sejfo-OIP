@@ -5,6 +5,7 @@
 import { defineMessages, t } from '../../core/i18n'
 import { MAX_MODULE_FILE_BYTES, projectModule, validateProjectModule } from '../../core/project/projectModule'
 import { moduleOf } from '../../plc/moduleProgram'
+import { moduleKey } from '../../core/project/projectModule'
 import type { EditorStore } from '../store/store'
 
 const M = defineMessages('moduleFile', {
@@ -34,6 +35,53 @@ export function modulePair<F extends { name: string }>(files: readonly F[]): { w
 }
 
 type PickedFile = Pick<File, 'name' | 'size' | 'arrayBuffer'>
+
+/** preload.cjs `window.oipModuleWatch`: the desktop app looks at the files a program was loaded from (apps/desktop/moduleWatch.cjs) */
+export interface ModuleWatchApi {
+  watch(wasm: File, manifest: File): void
+  unwatch(): void
+  onChange(cb: (pair: { wasm: Uint8Array<ArrayBuffer>; json: Uint8Array<ArrayBuffer> }) => void): () => void
+}
+const watchApi = (): ModuleWatchApi | null => (globalThis as { oipModuleWatch?: ModuleWatchApi }).oipModuleWatch ?? null
+let stopWatching: () => void = () => {}
+
+/**
+ * Load the program again each time its two files are written, for as long as the project holds what they were last
+ * loaded as. It does not run until Reload: a restart in the middle of a run is the person's to choose. Desktop only.
+ */
+function watchFiles(store: EditorStore, wasm: File, manifest: File): void {
+  const api = watchApi()
+  stopWatching()
+  stopWatching = () => {}
+  if (!api) return
+  const keyNow = (): string | null => {
+    const m = store.getState().plcModule
+    return m && moduleKey(m)
+  }
+  let key = keyNow()
+  const off = api.onChange(({ wasm: w, json }) => {
+    // another program, another project, or none: these files are nothing of it
+    if (key === null || keyNow() !== key) return stopWatching()
+    const file = (name: string, b: Uint8Array<ArrayBuffer>): PickedFile => ({ name, size: b.length, arrayBuffer: () => Promise.resolve(b.slice().buffer) })
+    loadModuleFiles(store, [file(wasm.name, w), file(manifest.name, json)]).then((ok) => {
+      if (ok) key = keyNow()
+    }).catch((e: unknown) => console.warn('[oip] loading the changed program failed', e))
+  })
+  stopWatching = () => {
+    off()
+    api.unwatch()
+    stopWatching = () => {}
+  }
+  api.watch(wasm, manifest)
+}
+
+/** Load the files picked, and where the app can, watch them. */
+export async function loadAndWatchModule(store: EditorStore, files: readonly File[]): Promise<boolean> {
+  const pair = modulePair(files)
+  const ok = await loadModuleFiles(store, files)
+  if (ok && pair) watchFiles(store, pair.wasm, pair.manifest)
+  return ok
+}
 
 /** Put the compiled program `files` hold in the project, as one undo step. Resolves true when it was. */
 export async function loadModuleFiles(store: EditorStore, files: readonly PickedFile[]): Promise<boolean> {
@@ -96,7 +144,7 @@ export function pickAndLoadModule(store: EditorStore): void {
   input.multiple = true
   input.accept = '.wasm,.json,application/wasm,application/json'
   input.addEventListener('change', () => {
-    loadModuleFiles(store, [...(input.files ?? [])]).catch((e: unknown) => console.warn('[oip] loading the compiled program failed', e))
+    loadAndWatchModule(store, [...(input.files ?? [])]).catch((e: unknown) => console.warn('[oip] loading the compiled program failed', e))
   })
   input.click()
 }

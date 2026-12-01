@@ -7,6 +7,8 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_SIM_HZ } from '../core/types'
 import { StError } from '../plc'
+import { fixtureManifest, fixtureModule } from '../plc/moduleFixture'
+import { moduleProgram, readControllerManifest } from '../plc/moduleProgram'
 import { controllerFor, runnableSource } from '../plc/controller'
 import type { StFault } from '../plc'
 import { PlcHost, shortestHeldIntervalSec } from './plcHost'
@@ -374,5 +376,19 @@ IF Go THEN Label := 'running'; Count := Count + 1; ELSE Label := 'stopped'; END_
     const port = new StubPort()
     host.interleave(port, STEP)
     expect(port.held).toBe(host.snapshot().outputs)
+  })
+})
+
+describe('an event task', () => {
+  it('is timed and counted only on the steps its trigger runs it', () => {
+    const manifest = readControllerManifest({ ...fixtureManifest('a'.repeat(64)), tasks: [{ name: 'E', kind: 'event', trigger: 'L1.Eye', programs: ['L1'] }] })
+    const host = new PlcHost(moduleProgram({ hash: 'x', wasm: fixtureModule(), manifest }), undefined, { inputs: ['Eye'], outputs: [] })
+    const port = new StubPort()
+    for (const Eye of [false, true, true, false, true, false]) {
+      port.writes = { Eye }
+      host.interleave(port, STEP)
+    }
+    expect(host.scanTimes()[0]).toMatchObject({ task: 'E', kind: 'event', scans: 2 })
+    expect(host.snapshot().scansRun).toBe(2)
   })
 })

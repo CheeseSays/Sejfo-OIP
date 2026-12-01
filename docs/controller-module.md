@@ -81,8 +81,15 @@ app.
 that show or edit the program, and decide nothing here.
 
 **Tasks** are in the order `oip_run_task` numbers them. A lower `priority` runs first. `programs` are the program
-instances the task runs, and each is the first part of its variables' names. `kind` may also be `event` or
-`step`, which this version of the app refuses.
+instances the task runs, and each is the first part of its variables' names. `kind` is one of:
+
+| `kind` | |
+|---|---|
+| `periodic` | every `intervalNs`. The default |
+| `event` | when the BOOL its `trigger` names turns on. The app looks once each simulation step, after the periodic tasks, so a pulse shorter than a step may be missed. One that is on from the start runs it |
+| `step` | once each simulation step, after every other task |
+
+Only a periodic task has an interval, and only an event task a `trigger`.
 
 **Variables.** Names compare without case, and no two may be the same.
 

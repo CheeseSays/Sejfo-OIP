@@ -27,6 +27,8 @@ export interface PlcLink {
   readonly tasks?: readonly TaskInfo[]
   /** {@link step}, for one task: write the inputs, scan task `index` by `dt`, return every output */
   stepTask?(index: number, inputs: Readonly<Record<string, TagValue>>, dt: number, inputsRev?: number): Record<string, TagValue>
+  /** whether the last `stepTask` of `index` ran it (CompiledProgram.taskRan) */
+  taskRan?(index: number): boolean
   /** bare scene tag -> the program variable it also names ({@link soleInstanceAliases}); absent or empty for most links */
   readonly aliases?: ReadonlyMap<string, string>
   /** What kind of value the program variable `name` holds, when its declaration says ({@link valueKinds}); undefined
@@ -510,6 +512,10 @@ export class LocalPlcLink implements PlcLink {
 
   stepTask(index: number, inputs: Readonly<Record<string, TagValue>>, dt: number, inputsRev?: number): Record<string, TagValue> {
     return this.cycle(inputs, () => this.prog.scanTask(index, dt), inputsRev)
+  }
+
+  taskRan(index: number): boolean {
+    return this.prog.taskRan?.(index) ?? true
   }
 
   // Every scan stores every input it is given: the program, a force or a write may have changed the variable since

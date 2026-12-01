@@ -187,11 +187,20 @@ export function readControllerManifest(json: unknown): ControllerManifest {
   const whole = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
   const tasks = (json.tasks as unknown[]).map((t): TaskInfo => {
     if (!isRecord(t) || typeof t.name !== 'string' || t.name === '') return bad('has a task that cannot be read')
-    if (t.kind !== undefined && t.kind !== 'periodic') return bad(`has a task that is not periodic (${t.name}, "${String(t.kind)}"), which this app does not run`)
-    if (!whole(t.intervalNs) || t.intervalNs === 0) return bad(`has a task with no interval (${t.name})`)
+    const kind = t.kind ?? 'periodic'
+    if (kind !== 'periodic' && kind !== 'event' && kind !== 'step') return bad(`has a task of a kind the interface does not have (${t.name}, "${String(kind)}")`)
+    if (kind === 'event' ? typeof t.trigger !== 'string' : t.trigger !== undefined) return bad(`has a task whose trigger cannot be read (${t.name})`)
+    if (kind === 'periodic' && (!whole(t.intervalNs) || t.intervalNs === 0)) return bad(`has a task with no interval (${t.name})`)
     const programs = t.programs ?? []
     if (!Array.isArray(programs) || programs.some((p) => typeof p !== 'string' || p === '' || p.includes('.'))) return bad(`has a task whose programs cannot be read (${t.name})`)
-    return { name: t.name, kind: 'periodic', periodSec: t.intervalNs / 1e9, priority: whole(t.priority) ? t.priority : 0, programs: programs as string[] }
+    return {
+      name: t.name,
+      kind,
+      periodSec: kind === 'periodic' ? (t.intervalNs as number) / 1e9 : 0,
+      priority: whole(t.priority) ? t.priority : 0,
+      programs: programs as string[],
+      ...(kind === 'event' ? { trigger: t.trigger as string } : {}),
+    }
   })
   const vars: ModuleVar[] = []
   const arrays: ModuleArray[] = []
@@ -248,6 +257,11 @@ export function readControllerManifest(json: unknown): ControllerManifest {
       take(e.name)
       vars.push(e)
     }
+  }
+  for (const t of tasks) {
+    if (t.trigger === undefined) continue
+    const want = t.trigger.toUpperCase()
+    if (!vars.some((v) => v.type === 'BOOL' && (v.name.toUpperCase() === want || v.address?.toUpperCase() === want))) return bad(`has a task whose trigger is no BOOL it lists (${t.name}, ${t.trigger})`)
   }
   const made = isRecord(json.source) ? json.source.sha256 : undefined
   const source = typeof made === 'string' && /^[0-9a-f]{64}$/.test(made) ? made : undefined
@@ -470,6 +484,9 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
   let m!: Views
   let runTask!: (index: number) => void
   let faulted: Error | null = null
+  // each task's trigger as it last was, and whether its last turn ran it: an event's turn may not
+  let edges: boolean[] = []
+  let ran: boolean[] = []
 
   // (a byte order mark is a character of the text, so it is kept)
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -509,6 +526,8 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     m = viewsOf(ex.memory.buffer as ArrayBuffer)
     const version = fn('oip_interface')()
     if (version !== CONTROLLER_INTERFACE) throw new ModuleError(`the module is for interface version ${String(version)}; this app runs version ${CONTROLLER_INTERFACE}`)
+    edges = plc.manifest.tasks.map(() => false)
+    ran = plc.manifest.tasks.map(() => false)
     for (const [v, n] of [...plc.manifest.vars.map((v) => [v, 1] as const), ...plc.manifest.arrays.map((a) => [a.base, a.count] as const)]) {
       const { size } = TYPES.get(v.type)!
       if (v.at + (n - 1) * strideOf(v) + bytesOf(v) > m.bytes.byteLength || v.at % size !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
@@ -682,6 +701,14 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     clocks[index] = clocks[index]! + BigInt(Math.round(dt * 1e9))
     // one clock for every task, and it never runs backwards
     if (clocks[index]! > now) now = clocks[index]!
+    const trigger = plc.manifest.tasks[index]!.trigger
+    ran[index] = true
+    if (trigger !== undefined) {
+      const on = get(trigger) === true
+      ran[index] = on && !edges[index]
+      edges[index] = on
+      if (!ran[index]) return
+    }
     try {
       runTask(index)
     } catch (e) {
@@ -725,6 +752,7 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       for (let i = 0; i < taskCount; i++) scanTask(i, dt)
     },
     scanTask,
+    taskRan: (index) => ran[index] ?? true,
     restart: start,
   }
 }

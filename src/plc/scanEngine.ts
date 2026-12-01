@@ -32,6 +32,8 @@ export interface Scannable {
 export interface Schedulable extends Scannable {
   readonly tasks: readonly TaskInfo[]
   tickTask(index: number, dt: number): unknown
+  /** whether the last `tickTask` of `index` ran it (CompiledProgram.taskRan); absent when each one does */
+  taskRan?(index: number): boolean
 }
 
 /** Default PLC cycle time: 100 Hz / 10 ms - a typical fast task interval, and short
@@ -82,6 +84,8 @@ export class TaskScheduler {
   #acc: number[] = [0]
   #period: number
   #maxCatchUp: number
+  // the tasks that have a turn each step, in the order they have it
+  #stepTasks: { of: readonly TaskInfo[]; order: number[] } | null = null
   // cumulative telemetry for a HUD / debugging
   #scansRun = 0
   #overruns = 0
@@ -183,13 +187,17 @@ export class TaskScheduler {
         shed = true
       }
     })
-    // the step task: once per step of time, with the whole step as its dt, after the periodic scans
+    // Once per step of time, with the whole step as its dt, after the periodic scans: an event task's look at its
+    // trigger, by priority, and then the step task, which has the lowest.
     if (realDtSec > 0) {
-      tasks.forEach((t, i) => {
-        if (t.kind !== 'step') return
+      if (!this.#stepTasks || this.#stepTasks.of !== tasks) {
+        const of = (kind: TaskInfo['kind']): number[] => tasks.flatMap((t, i) => (t.kind === kind ? [i] : []))
+        this.#stepTasks = { of: tasks, order: [...of('event').sort((a, b) => tasks[a]!.priority - tasks[b]!.priority), ...of('step')] }
+      }
+      for (const i of this.#stepTasks.order) {
         this.target.tickTask(i, realDtSec)
-        scans++
-      })
+        if (this.target.taskRan?.(i) !== false) scans++
+      }
     }
     return { scans, shed }
   }

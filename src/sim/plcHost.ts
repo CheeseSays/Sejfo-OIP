@@ -168,9 +168,10 @@ export class PlcHost {
       tickTask: (index, dt) => {
         const t0 = performance.now()
         const out = ctl.tickTask(index, dt)
-        this.#record(index, performance.now() - t0)
+        if (ctl.taskRan(index)) this.#record(index, performance.now() - t0)
         return out
       },
+      taskRan: (index) => ctl.taskRan(index),
     }
     this.#engine = new TaskScheduler(timed, { ...(periodSec !== undefined ? { periodSec } : {}), maxCatchUp: MAX_SCANS_PER_STEP })
   }

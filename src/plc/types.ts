@@ -765,8 +765,10 @@ export type Value = TagValue | bigint
  */
 export interface TaskInfo {
   name: string
-  kind: 'periodic' | 'step'
+  kind: 'periodic' | 'event' | 'step'
   periodSec: number
+  /** the BOOL whose rising edge runs an event task. Only a controller module has one (docs/controller-module.md) */
+  trigger?: string
   /** IEC's convention: 0 is the highest priority */
   priority: number
   /** program instance names, in the order they run */
@@ -904,6 +906,8 @@ export interface CompiledProgram {
   scan(dt: number): void
   /** one scan of task `index`: each of its program instances once, in order, with the task's reading of the clock moved on by `dt` */
   scanTask(index: number, dt: number): void
+  /** Whether the last `scanTask` of `index` ran it: an event task's turn runs nothing without its edge. Absent: it did. */
+  taskRan?(index: number): boolean
   /**
    * The program back as it was when compiled: every variable at its starting value, every block instance as new, the
    * clock at zero. The scans after it are the scans a newly compiled program makes. On the typed engine only

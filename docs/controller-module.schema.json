@@ -15,11 +15,15 @@
   "$defs": {
     "task": {
       "type": "object",
-      "required": ["name", "intervalNs"],
+      "required": ["name"],
+      "if": { "properties": { "kind": { "const": "periodic" } } },
+      "then": { "required": ["intervalNs"], "not": { "required": ["trigger"] } },
+      "else": { "if": { "properties": { "kind": { "const": "event" } } }, "then": { "required": ["trigger"] }, "else": { "not": { "required": ["trigger"] } } },
       "properties": {
         "name": { "type": "string", "minLength": 1 },
         "kind": { "enum": ["periodic", "event", "step"], "default": "periodic" },
         "intervalNs": { "type": "integer", "minimum": 1 },
+        "trigger": { "type": "string", "minLength": 1, "description": "the BOOL whose rising edge runs an event task" },
         "priority": { "type": "integer", "minimum": 0, "default": 0 },
         "programs": { "type": "array", "items": { "type": "string", "pattern": "^[^.]+$" } }
       }

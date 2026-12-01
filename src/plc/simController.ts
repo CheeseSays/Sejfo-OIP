@@ -94,6 +94,11 @@ export class SimController {
     return this.link.tasks ?? []
   }
 
+  /** whether the last {@link tickTask} of `index` ran it: an event task's turn may not */
+  taskRan(index: number): boolean {
+    return this.link.taskRan?.(index) ?? true
+  }
+
   /** {@link tick}, for one task of a controller: the same frozen input image, the same %I/%Q record */
   tickTask(index: number, dt: number): Record<string, TagValue> {
     if (!this.link.stepTask) throw new Error('this PLC link runs one program; it has no tasks to scan')

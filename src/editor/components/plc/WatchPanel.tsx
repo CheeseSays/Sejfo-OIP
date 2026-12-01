@@ -24,6 +24,7 @@ const M = defineMessages('plcWatch', {
   scanTask: 'Task {task}: last {last}, average {avg}, max {max}, every {interval}',
   scanProgramStep: 'Scan: last {last}, average {avg}, max {max}, every simulation step',
   scanTaskStep: 'Task {task}: last {last}, average {avg}, max {max}, every simulation step',
+  scanTaskEvent: 'Task {task}: last {last}, average {avg}, max {max}, on its trigger',
   scanTitle:
     'How long the scans took to execute on this computer. The interval is simulated time, so a long scan slows the whole simulation instead of making the task late.',
   scanCount: { one: '{count} scan timed', other: '{count} scans timed' },
@@ -121,6 +122,7 @@ function interval(sec: number): string {
 function scanLine(s: ScanTime): string {
   const p = { task: s.task, last: duration(s.lastMs), avg: duration(s.avgMs), max: duration(s.maxMs), interval: interval(s.periodSec) }
   if (s.kind === 'step') return t(s.task === '' ? M.scanProgramStep : M.scanTaskStep, p)
+  if (s.kind === 'event') return t(M.scanTaskEvent, p)
   return t(s.task === '' ? M.scanProgram : M.scanTask, p)
 }
 

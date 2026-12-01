@@ -4,6 +4,9 @@ import { LocalPlcLink } from './link/plcLink'
 import { fixtureModule, fixtureManifest, type FixtureOptions } from './moduleFixture'
 import { CONTROLLER_TYPES, MAX_MODULE_BYTES, moduleDeclarations, moduleOf, ModuleFault, moduleProgram, readControllerManifest, type PlcModule } from './moduleProgram'
 import { surfaceOf } from './programSurface'
+import type { TagValue } from './types'
+import { SimController } from './simController'
+import { TaskScheduler } from './scanEngine'
 import { readFileSync } from 'node:fs'
 import { projectModule } from '../core/project/projectModule'
 import { sha256HexOfBytes } from '../core/sha256'
@@ -188,8 +191,14 @@ describe('what a module may not do', () => {
 
   it('run tasks this app does not schedule', () => {
     const task = (change: object): (() => unknown) => manifest((s) => (s.tasks = [{ ...(s.tasks as object[])[0], ...change }]))
-    expect(task({ kind: 'event' })).toThrow(/not periodic \(Fast, "event"\)/)
-    expect(task({ kind: 'step' })).toThrow(/not periodic/)
+    expect(task({ kind: 'continuous', intervalNs: undefined })).toThrow(/of a kind the interface does not have/)
+    expect(task({ kind: 'cyclic' })).toThrow(/of a kind the interface does not have \(Fast, "cyclic"\)/)
+    expect(task({ kind: 'event' })).toThrow(/trigger cannot be read/)
+    expect(task({ trigger: 'L1.Eye' })).toThrow(/trigger cannot be read/)
+    expect(task({ kind: 'event', trigger: 'L1.Count' })).toThrow(/no BOOL it lists \(Fast, L1\.Count\)/)
+    expect(task({ kind: 'event', trigger: 'L1.Nope' })).toThrow(/no BOOL it lists/)
+    expect(task({ kind: 'event', trigger: '%ix0.3' })).not.toThrow()
+    expect(task({ kind: 'step', intervalNs: undefined })).not.toThrow()
     expect(task({ intervalNs: 0 })).toThrow(/no interval/)
     expect(task({ kind: undefined })).not.toThrow()
     expect(manifest((s) => (s.variables = 1))).toThrow(/lists no tasks or variables/)
@@ -368,5 +377,55 @@ describe('arrays, text and times of a module', () => {
     expect(surfaceOf(moduleDeclarations(m.manifest))).toEqual(surfaceOf(moduleProgram(m)))
     expect(moduleDeclarations(m.manifest).get('S')).toBe('')
     expect(moduleDeclarations(m.manifest).memoryTypes['Big[999]']).toBe('REAL')
+  })
+})
+
+describe('tasks that are not periodic', () => {
+  /** the fixture's one task, as `task` says, on a step of 1/60 s */
+  const rig = (task: object) => {
+    const ctl = new SimController(new LocalPlcLink(moduleProgram({ ...plc(), manifest: manifest((s) => (s.tasks = [{ name: 'T', programs: ['L1'], ...task }]))() }), { inputs: ['Eye'], outputs: ['Run'] }))
+    const engine = new TaskScheduler(ctl)
+    return (inputs: Record<string, TagValue>): [number, unknown, number] => {
+      ctl.setExternalInputs(inputs)
+      const { scans } = engine.advance(1 / 60)
+      return [scans, ctl.watch['L1.Count'], ctl.watch['L1.At'] as number]
+    }
+  }
+
+  it('runs a step task once each step, on the step as its time', () => {
+    const step = rig({ kind: 'step' })
+    expect(step({})).toEqual([1, 1, expect.closeTo(16.6667, 3)])
+    expect(step({})).toEqual([1, 2, expect.closeTo(33.3333, 3)])
+  })
+
+  it('runs an event task on the rising edge of an input alone, and counts only those', () => {
+    for (const [trigger, input] of [['l1.eye', 'Eye'], ['%IX0.3', '%IX0.3']] as const) {
+      const step = rig({ kind: 'event', trigger })
+      expect([false, true, true, false, true].map((on) => step({ [input]: on }).slice(0, 2)), trigger).toEqual([[0, 0], [1, 1], [0, 1], [0, 1], [1, 2]])
+    }
+  })
+
+  it('runs one whose trigger is on from the start, on the time that has passed, and again after a restart', () => {
+    const step = rig({ kind: 'event', trigger: 'L1.Eye' })
+    expect(step({ Eye: true }).slice(0, 2)).toEqual([1, 1])
+    step({ Eye: false })
+    expect(step({ Eye: true })).toEqual([1, 2, expect.closeTo(50, 2)])
+    const p = moduleProgram({ ...plc(), manifest: manifest((s) => (s.tasks = [{ name: 'T', kind: 'event', trigger: 'L1.Eye' }]))() })
+    for (let i = 0; i < 2; i++) {
+      p.setInput('L1.Eye', true)
+      p.scanTask(0, 0.01)
+      expect(p.taskRan!(0)).toBe(true)
+      p.scanTask(0, 0.01)
+      expect(p.taskRan!(0)).toBe(false)
+      p.restart!()
+    }
+  })
+
+  it('takes turns by kind and priority', () => {
+    const order: number[] = []
+    const t = (kind: 'periodic' | 'event' | 'step', priority: number) => ({ name: kind, kind, priority, periodSec: kind === 'periodic' ? 0.01 : 0, programs: [] })
+    const engine = new TaskScheduler({ tasks: [t('step', 0), t('event', 5), t('event', 1), t('periodic', 9)], tick: () => {}, tickTask: (i) => order.push(i), taskRan: (i) => i !== 1 })
+    expect(engine.advance(0.01).scans).toBe(3)
+    expect(order).toEqual([3, 2, 1, 0])
   })
 })

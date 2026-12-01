@@ -791,7 +791,7 @@ const getTags: AgentTool = {
     const us = (ms: number): number => Math.round(ms * 1000) / 1000
     const scanTimes = (controller.plcScanTimes ?? []).map((s) => ({
       task: s.task,
-      intervalMs: s.kind === 'step' ? null : us(s.periodSec * 1000),
+      intervalMs: s.kind !== 'periodic' ? null : us(s.periodSec * 1000),
       scans: s.scans,
       lastMs: us(s.lastMs),
       avgMs: us(s.avgMs),

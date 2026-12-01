@@ -22,6 +22,8 @@ const M = defineMessages('compiledProgram', {
   tasks: 'Tasks',
   task: '{name}: every {ms} ms, runs {programs}',
   taskAlone: '{name}: every {ms} ms',
+  taskEvent: '{name}: when {trigger} turns on',
+  taskStep: '{name}: every simulation step',
   variables: 'Variables',
   variablesShown: '{count} shown',
   variablesSkipped: '{count} shown, {skipped} arrays too large to show',
@@ -76,6 +78,8 @@ export function CompiledProgram({ state, textShown, onToggleText, viewOnly }: Co
             t(M.tasks),
             manifest.tasks
               .map((k) => {
+                if (k.kind === 'event') return t(M.taskEvent, { name: k.name, trigger: k.trigger ?? '' })
+                if (k.kind === 'step') return t(M.taskStep, { name: k.name })
                 const ms = Number((k.periodSec * 1000).toFixed(6))
                 return k.programs.length > 0 ? t(M.task, { name: k.name, ms, programs: k.programs.join(', ') }) : t(M.taskAlone, { name: k.name, ms })
               })

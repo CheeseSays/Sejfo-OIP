@@ -113,15 +113,25 @@ describe('64-bit values, controller side', () => {
     expect(d.ec.sim.forces).toEqual({ Mask: 2 ** 35 + 1 })
   })
 
-  it("forces a function block's value, and writes it only while it is forced", () => {
-    const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s);')
+  it("writes and forces a function block's values, but for an input that is only an edge's previous value", () => {
+    const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; Edge : R_TRIG; Parts : CTU; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s); Edge(CLK := FALSE); Parts(CU := FALSE);')
     program.scan(0.1)
     const plan = program.watchPlan!()!
     const table = memoryTable(plan.layout, plan.memory.slice(0))
     const d = deps(table as Record<string, number | boolean>)
-    for (const key of ['Fill.PT', 'Zones[2].PT']) expect(writePlcValue(d, key, '1'), key).toMatch(/can be forced but not written once/)
-    expect([togglePlcBit(d, 'Fill.IN'), togglePlcBit(d, 'Fill.Q'), togglePlcBit(d, 'Fill.ET.0')]).toEqual([false, false, false])
+    for (const key of ['Edge.CLK', 'Parts.CU']) {
+      expect(writePlcValue(d, key, '1'), key).toMatch(/can be forced but not written once/)
+      expect(togglePlcBit(d, key), key).toBe(false)
+    }
+    for (const key of ['Fill.ET.0', 'Parts.PV.1']) {
+      expect(writePlcValue(d, key, '1'), key).toMatch(/no bits/)
+      expect(togglePlcBit(d, key), key).toBe(false)
+    }
     expect([d.writes, d.ec.sim.forces]).toEqual([[], {}])
+    for (const [key, v] of [['Fill.PT', '70'], ['Zones[2].PT', '1'], ['Parts.CV', '9'], ['Parts.CV.3', '1']] as const) expect(writePlcValue(d, key, v), key).toBeNull()
+    expect([togglePlcBit(d, 'Fill.IN'), togglePlcBit(d, 'Fill.Q')]).toEqual([true, true])
+    expect(d.writes).toEqual(['Fill.PT=70', 'Zones[2].PT=1', 'Parts.CV=9', 'Parts.CV.3=true', 'Fill.IN=false', 'Fill.Q=true'])
+    d.writes.length = 0
     for (const key of ['Fill.ET.0', 'Fill.PT.1', 'Zones[2].PT.0']) expect(forcePlcValue(d, key, '1'), key).toMatch(/no bits/)
     expect(forcePlcValue(d, 'Bits.3', '1')).toBeNull()
     releasePlcForces(d)

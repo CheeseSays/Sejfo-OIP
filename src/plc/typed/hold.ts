@@ -9,7 +9,7 @@
 // force makes that one small module again and no body.
 
 import { heldValue } from '../held'
-import { is64 } from '../runtime'
+import { is64, wrap, wrap64 } from '../runtime'
 import { Bytes, F64, HOLD_APPLY, HOLD_INPUT, HOLD_INPUT64, I32, I64, linkOf, placeOf } from '../scanWasmBase'
 import type { ScalarType, TagValue } from '../types'
 import { memoryOf } from './arena'
@@ -24,6 +24,10 @@ export interface HoldPlace {
   layout: ScalarLayout
   bit?: number
   input?: true
+  /** it is inside a function block */
+  inside?: true
+  /** an input the block keeps only as an edge's previous value: stored, it would hide an edge or make one */
+  edge?: true
 }
 
 /** The program's held values: the module that stores them, over its memory. */
@@ -103,6 +107,23 @@ export function holdValues(tp: TypedProgram, held: readonly { place: HoldPlace; 
   link.table.set(placeOf(link, HOLD_INPUT), made.input as never)
   link.table.set(placeOf(link, HOLD_INPUT64), made.input64 as never)
   return { apply: made.apply }
+}
+
+/** Store a value inside a function block once. False for a place that takes none. */
+export function pokePlace(tp: TypedProgram, p: HoldPlace, v: TagValue): boolean {
+  if (!p.inside || p.edge || !holdable(p, v)) return false
+  const x = stored(p, v)!
+  const arena = tp.arena!
+  if (p.bit === undefined) {
+    arena.store(p.layout, p.addr, p.layout.scalar === 'BOOL' ? x !== 0 : x)
+    return true
+  }
+  const t = p.layout.scalar
+  const word = BigInt(arena.raw(p.layout, p.addr) as number | bigint)
+  const mask = 1n << BigInt(p.bit)
+  const next = x ? word | mask : word & ~mask
+  arena.store(p.layout, p.addr, is64(t) ? wrap64(t, next) : wrap(t, Number(BigInt.asIntN(32, next))))
+  return true
 }
 
 /** Can a force hold this place at this value? */

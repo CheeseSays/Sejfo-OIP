@@ -224,8 +224,9 @@ reads a *frozen* copy of its inputs and writes its outputs once at the end. Two 
   program once, between scans (`LocalPlcLink.force`), so a variable the program writes is overwritten by its next
   scan. A force holds it instead (`LocalPlcLink.setForces`), through the whole scan: the program reads the held value
   whatever the scene feeds and whatever it wrote itself, and the output image and the parts get it. It holds what is
-  inside a function block too, an input as what the call gives (docs/plc-typed-storage.md, "Forces"). A single write does
-  not reach inside a block, and is refused there. A force is set from the Watch dock, a part's tag field in the Inspector, a device's tags
+  inside a function block too, an input as what the call gives (docs/plc-typed-storage.md, "Forces"). A single write
+  reaches inside a block too, until a call gives an input again or the body stores over it, but for an input the block
+  only compares with the call before (a counter's `CU`), which can only be forced. A force is set from the Watch dock, a part's tag field in the Inspector, a device's tags
   dialog (the PLC panel's Devices list), or the right-click menu on a rung's operand or a variable in the code; the
   agent has `force_tag` / `release_forces`. It shows in the warning colour wherever the variable or its part appears:
   the Watch dock, the rungs (an F beside the operand), the Inspector field, the Scene tree and Devices list rows, and

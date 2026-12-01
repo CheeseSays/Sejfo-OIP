@@ -26,8 +26,9 @@ export function heldValue(t: ScalarType | 'ENUM', v: TagValue): Value | null {
   }
 }
 
-/** One forced value of a program on the walker: a place and how to store it, or a standard block's input. */
-export type HeldPlace = { set(): void } | { fb: Fb; input: string; value: Value }
+/** One forced value of a program on the walker: a place and how to store it (`inside`: in a function block), or a
+ *  standard block's input. */
+export type HeldPlace = { set(): void; inside?: boolean } | { fb: Fb; input: string; value: Value }
 
 /** The values a program on the walker holds. */
 export class WalkerHolding {

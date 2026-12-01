@@ -4,7 +4,7 @@
 // and the link-side hooks come in as narrow dependencies (ProgramDeps).
 
 import { controllerOf, controllerTag, partsForController } from '../../core/io/controllerTag'
-import { isWideDigits, lazyTable, watchBit, watchReadOnly, watchHoldsBits } from '../../core/watchTable'
+import { isWideDigits, lazyTable, watchBit, watchGiven, watchHoldsBits, watchReadOnly } from '../../core/watchTable'
 import type { SceneJSON } from '../../core/types'
 import type { PlcFault, SimClient } from '../../sim/client'
 import { commsTags, ControllerError, controllerRuns, LocalPlcLink, runnableSource, StError, unhandledProgramTags } from '../../plc'
@@ -498,16 +498,19 @@ function currentValue(watch: Readonly<Record<string, TagValue>> | null, key: str
   return watch?.[key] ?? (bit ? watchBit(word, Number(bit[2])) : undefined)
 }
 
-/** Is `key`, or the word it is a bit of, inside a function block? A force holds one there; a single write does not reach it. */
+/** Is `key`, or the word it is a bit of, inside a function block? */
 function insideBlock(watch: Readonly<Record<string, TagValue>> | null, key: string): boolean {
   return watch !== null && (watchReadOnly(watch, key) || watchReadOnly(watch, key.replace(/\.[0-9]+$/, '')))
 }
-const writeRefusal = (key: string): string => `'${key}' is inside a function block, where a value can be forced but not written once`
+/** Why a single write may not change `key`, or null: a block's input kept only as an edge's previous value. A force can. */
+function writeRefusal(watch: Readonly<Record<string, TagValue>> | null, key: string): string | null {
+  return watch !== null && watchGiven(watch, key) === 'edge' ? `'${key}' is an input its block only compares with the call before, so it can be forced but not written once` : null
+}
 
 export function togglePlcBit(deps: PlcWriteDeps, key: string): boolean {
   const { ec } = deps
   const watch = ec.plcProgramWatch
-  if (insideBlock(watch, key) && !(key in ec.sim.forces)) return false
+  if (!(key in ec.sim.forces) && writeRefusal(watch, key) !== null) return false
   const cur = watch?.[key]
   // `Status.3`: one bit of a word. The watch holds the word, so the bit is read out of it here and
   // the write goes by the bit's own name, which the program's setInput understands (interpreter.ts)
@@ -515,6 +518,7 @@ export function togglePlcBit(deps: PlcWriteDeps, key: string): boolean {
   const word = bit ? watch?.[bit[1]!] : undefined
   const on = cur === undefined && bit ? watchBit(word, Number(bit[2])) : undefined
   if (bit && on !== undefined) {
+    if (watch && insideBlock(watch, key) && !watchHoldsBits(watch, bit[1]!)) return false
     writeOrHold(deps, key, !on)
     // (shown now when a number holds the word before and after; otherwise the next frame shows it)
     const next = typeof word === 'number' ? withBit(word, Number(bit[2]), !on) : null
@@ -565,7 +569,13 @@ function showWritten(ec: PlcWriteDeps['ec'], key: string, value: number | boolea
 export function writePlcValue(deps: PlcWriteDeps, key: string, text: string): string | null {
   const parsed = parsePlcValue(deps.ec.plcProgramWatch, key, text)
   if ('error' in parsed) return parsed.error
-  if (insideBlock(deps.ec.plcProgramWatch, key) && !(key in deps.ec.sim.forces)) return writeRefusal(key)
+  if (!(key in deps.ec.sim.forces)) {
+    const word = /^(.+)\.[0-9]+$/.exec(key)
+    const watch = deps.ec.plcProgramWatch
+    if (word && watch && watch[key] === undefined && insideBlock(watch, key) && !watchHoldsBits(watch, word[1]!)) return `'${word[1]!}' has no bits that can be written`
+    const refused = writeRefusal(watch, key)
+    if (refused !== null) return refused
+  }
   writeOrHold(deps, key, parsed.value)
   showWritten(deps.ec, key, parsed.value)
   return null

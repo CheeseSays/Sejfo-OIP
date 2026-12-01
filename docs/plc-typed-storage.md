@@ -213,8 +213,11 @@ The editor reads a running program's values from a copy of the arena, not from a
 - **Function blocks.** An instance's outputs are keys. Its inputs, its own variables and the blocks inside it are not,
   and neither is a block inside an array or a structure. They are in the memory already, so a variable that holds a
   block is a range too, and the table answers them by name (`table['Fill.PT']`, `table['Zones[3].Timer.Q']`) at no cost
-  to a scan. A shape that is a block's is `readOnly`: a single write by such a name reaches nothing, so the editor
-  refuses one (`watchReadOnly`). A force holds one ("Forces" below). Gated by `blockWatch.test.ts`.
+  to a scan. A shape that is a block's is `readOnly`: `setInput` does not reach it. A single write from the editor does,
+  by `CompiledProgram.poke`, between scans, until a call or the body stores over it. One input is refused: one the block
+  keeps only as an edge's previous value (a counter's `CU`, a trigger's `CLK`; `watchGiven` answers 'edge'), since a
+  stored one would hide an edge or make one. A force holds any of them ("Forces" below). Gated by `blockWatch.test.ts`
+  and `blockWrite.test.ts`.
 - **Where a table still travels.** A program on the walker, and several simulated controllers in one run (their
   tables are merged by name).
 

@@ -469,7 +469,9 @@ export class LocalPlcLink implements PlcLink {
   /** Write one variable between scans - a toggled bit. The next scan keeps it, or, if the
    *  program drives that place, overwrites it, which is exactly what a toggle promises. */
   force(name: string, value: TagValue): void {
-    this.prog.setInput(this.#resolve(name), value)
+    const at = this.#resolve(name)
+    // (setInput does not write inside a function block, where a program's own names never reach)
+    if (!this.prog.poke?.(at, value)) this.prog.setInput(at, value)
   }
 
   /**

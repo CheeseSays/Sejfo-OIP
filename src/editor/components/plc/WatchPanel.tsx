@@ -16,9 +16,10 @@ import { ContextMenu, type MenuItem } from '../inspector/menu'
 import { canEditDisplay, displayedValues, displayListFull, setDisplayed } from '../../program/displayValues'
 import { MAX_DISPLAY_VALUES } from '../../../core/scene/sceneDisplay'
 import { defineMessages, t } from '../../../core/i18n'
-import { isWideDigits, watchKeysOf, watchReadOnly } from '../../../core/watchTable'
+import { isWideDigits, watchGiven, watchKeysOf } from '../../../core/watchTable'
 
 const M = defineMessages('plcWatch', {
+  givenAgain: '{name} is given by the program at each call of its block, which replaced the value. Force it to hold one',
   scanProgram: 'Scan: last {last}, average {avg}, max {max}, every {interval}',
   scanTask: 'Task {task}: last {last}, average {avg}, max {max}, every {interval}',
   scanProgramContinuous: 'Scan: last {last}, average {avg}, max {max}, every physics step',
@@ -141,6 +142,21 @@ interface ValueCellProps {
  * leaving it writes nothing, since a value written into a running machine should be meant). Text is set in the
  * declaration, so a STRING only shows.
  */
+/** how long after a write to a block's input its value is looked at again: past a few sends of the table */
+const GIVEN_AGAIN_MS = 500
+/** Call before a write to a block's input: when the next call gave it its old value back, which looks like a write that
+ *  did nothing, say so. */
+function sayIfGiven(controller: EditorController, key: string, say: (message: string) => void): void {
+  const before = controller.plcWatch
+  if (!before || watchGiven(before, key) !== 'kept' || key in controller.plcForces) return
+  const was = before[key]
+  setTimeout(() => {
+    const changed = controller.plcWatch
+    // (no new table: the simulation is paused, or stopped)
+    if (changed && changed !== before && changed[key] === was) say(t(M.givenAgain, { name: key }))
+  }, GIVEN_AGAIN_MS)
+}
+
 function ValueCell({ name, rowKey, value, type, live, flash, forced, controller, onError }: ValueCellProps): ReactElement {
   const [draft, setDraft] = useState<string | null>(null)
   const cls = `plc-watch-value${flash ? ' plc-watch-flash' : ''}${forced ? ' plc-watch-forced' : ''}`
@@ -158,7 +174,10 @@ function ValueCell({ name, rowKey, value, type, live, flash, forced, controller,
   if (typeof value === 'boolean')
     return (
       <td className={cls} data-testid="plc-watch-value">
-        <button type="button" className={`plc-watch-cell plc-watch-bool${value ? ' on' : ''}`} data-testid="plc-watch-write" title={t(forced ? M.toggleForcedTitle : M.toggleTitle)} onClick={() => onError(controller.togglePlcBit(rowKey) ? null : t(M.notInProgram))}>
+        <button type="button" className={`plc-watch-cell plc-watch-bool${value ? ' on' : ''}`} data-testid="plc-watch-write" title={t(forced ? M.toggleForcedTitle : M.toggleTitle)} onClick={() => {
+            sayIfGiven(controller, rowKey, onError)
+            onError(controller.togglePlcBit(rowKey) ? null : t(M.notInProgram))
+          }}>
           {text}
         </button>
         {badge}
@@ -179,6 +198,7 @@ function ValueCell({ name, rowKey, value, type, live, flash, forced, controller,
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault()
+              sayIfGiven(controller, rowKey, onError)
               const why = controller.writePlcValue(rowKey, draft)
               onError(why)
               if (why === null) setDraft(null)
@@ -356,8 +376,8 @@ export function WatchPanel({ store, state, controller }: WatchPanelProps): React
       return next
     })
   }
-  // a block's own value takes no single write, until it is forced
-  const isReadOnly = (key: string | null): boolean => key !== null && !(key in forces) && !!controller?.plcWatch && watchReadOnly(controller.plcWatch, key)
+  // a block's input kept only as an edge's previous value takes no single write, until it is forced
+  const isReadOnly = (key: string | null): boolean => key !== null && !(key in forces) && !!controller?.plcWatch && watchGiven(controller.plcWatch, key) === 'edge'
   // Force holds the value the row shows; Release gives it back to the program. Only for a value a write can change.
   const forceButton = (name: string, key: string | null, value: TagValue | undefined): ReactElement | null => {
     if (!writable || key === null || !controller || value === undefined || typeof value === 'string') return null

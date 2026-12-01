@@ -813,7 +813,8 @@ const setTag: AgentTool = {
   name: 'set_tag',
   description:
     'Write a value into the running PLC program (e.g. press a Start button: set it true, then false). Written once, ' +
-    'between scans: a tag the program itself writes is overwritten by its next scan.',
+    'between scans: a tag the program itself writes is overwritten by its next scan, and a function block input ' +
+    '(Fill.PT) by the next call that gives it (force_tag holds one).',
   inputSchema: {
     type: 'object',
     properties: { name: { type: 'string' }, value: { type: ['boolean', 'number'] } },

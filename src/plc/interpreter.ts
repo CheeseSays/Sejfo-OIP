@@ -1206,6 +1206,7 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
       let holder = store(root.name) as Record<string | number, unknown>
       let key: string | number = root.name
       let type: DataType = root.type
+      let inside = false
       while (rest !== '') {
         const step = /^(\.[A-Za-z_][A-Za-z0-9_]*|\.[0-9]+|\[[^\]]*\])/.exec(rest)?.[0]
         if (step === undefined) return null
@@ -1216,6 +1217,7 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
           const [o, k, t] = [holder, key, type]
           const on = bool(value)
           return {
+            ...(inside ? { inside } : {}),
             set: () => {
               const word = o[k]
               if (typeof word === 'bigint') o[k] = wrap64(t, on ? word | (1n << BigInt(bit)) : word & ~(1n << BigInt(bit)))
@@ -1223,7 +1225,10 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
             },
           }
         }
-        if (cur instanceof UserFb) return cur.pou.heldPlace(rest.slice(1), value, true)
+        if (cur instanceof UserFb) {
+          const within = cur.pou.heldPlace(rest.slice(1), value, true)
+          return within && 'set' in within ? { ...within, inside: true } : within
+        }
         if (isFbInstance(cur as DataValue)) {
           // a standard block's output, or one of its inputs
           if (!step.startsWith('.') || !isFb(type)) return null
@@ -1235,6 +1240,7 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
             const v = heldValue(field.layout.scalar, value)
             return step !== rest || v === null ? null : { fb: cur as Fb, input: field.input, value: v }
           }
+          inside = true
           holder = cur as unknown as Record<string, unknown>
           key = field.name
           type = field.layout.scalar
@@ -1264,7 +1270,7 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
       const v = isScalarType(type) ? heldValue(type, value) : isEnum(type) ? heldValue('ENUM', value) : null
       if (v === null) return null
       const [o, k] = [holder, key]
-      return { set: () => void (o[k] = v) }
+      return { ...(inside ? { inside } : {}), set: () => void (o[k] = v) }
     },
     // the external tag surface resolves case-insensitively too, so a hand-typed binding
     // matches the declaration whatever case it was written in
@@ -1458,6 +1464,14 @@ function holdingProgram(program: CompiledProgram): CompiledProgram {
       return names
     },
     applyHeld: () => mine?.apply(),
+    poke(name: string, value: TagValue): boolean {
+      const at = program.place!(name)
+      const place = at && (at.pou as RecordPou).heldPlace(at.name, value)
+      // (a standard block's inputs are its own, and no table of the walker's lists one)
+      if (!place || !('set' in place) || !place.inside) return false
+      place.set()
+      return true
+    },
   })
 }
 

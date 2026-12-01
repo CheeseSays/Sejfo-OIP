@@ -9,7 +9,7 @@ import { configuredProgram, implicitProgram } from '../pou'
 import type { GenInternals } from '../scanCodegen'
 import type { Ast, CompiledProgram, TagValue } from '../types'
 import { aggregateCalls } from './calls'
-import { holdable, type HoldPlace, type Holding, holdValues } from './hold'
+import { holdable, type HoldPlace, type Holding, holdValues, pokePlace } from './hold'
 import { Layouts, TypedUnsupported } from './layout'
 import { allocate, finish, rewind, stackBytes, TypedFn, TypedPou, type TypedProgram, useHolding } from './pou'
 
@@ -84,5 +84,10 @@ export function compileTyped(ast: Ast, fbDefs: FbDefMap, funcDefs: FuncDefMap, s
   const stack = stackBytes(tp, fbDefs.values())
   if (stack > 0) tp.stackBase = tp.sp = allocate(tp, stack)
   finish(tp)
-  return Object.assign(program, { hold, applyHeld: () => holding?.apply() })
+  const poke = (name: string, value: TagValue): boolean => {
+    const at = program.place!(name)
+    const place = at && (at.pou as TypedPou).holdPlace(at.name)
+    return !!place && pokePlace(tp, place, value)
+  }
+  return Object.assign(program, { poke, hold, applyHeld: () => holding?.apply() })
 }

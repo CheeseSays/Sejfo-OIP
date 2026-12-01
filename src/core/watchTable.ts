@@ -65,9 +65,11 @@ export interface WatchLayout {
 }
 
 /** What a place of a range holds: one value (its WATCH_KIND), a structure's fields, or an array. `readOnly`: a function
- *  block's instance (`whole`: a standard block's input, forced only as a whole), whose values its body and its calls set: a force holds one, and a single write does not reach it. */
+ *  block's instance (`whole`: a standard block's input, forced only as a whole), whose values its body and its calls set. `given`: an input
+ *  a call gives. A single write changes a 'kept' one until the next call that gives it; an 'edge' one is the edge's
+ *  previous value, which nothing but a call may set. */
 export type WatchShape =
-  | { kind: number; whole?: true }
+  | { kind: number; whole?: true; given?: 'kept' | 'edge' }
   | { fields: readonly { name: string; off: number; shape: WatchShape }[]; readOnly?: true }
   | { dims: readonly { lo: number; hi: number; stride: number }[]; elem: WatchShape }
 
@@ -96,6 +98,8 @@ interface WatchSource {
   holdsBits?(name: string): boolean
   /** whether `name` is inside a function block ({@link watchReadOnly}) */
   readOnly?(name: string): boolean
+  /** what `name` is of a block's inputs ({@link watchGiven}) */
+  given?(name: string): 'kept' | 'edge' | null
   /** every value of an unlisted array of single values into `out` ({@link readUnlistedArray}) */
   readArray?(name: string, out: WatchValue[]): boolean
 }
@@ -295,6 +299,11 @@ class MemorySource implements WatchSource {
     return locate(this.#layout, name, true)?.readOnly ?? false
   }
 
+  given(name: string): 'kept' | 'edge' | null {
+    const at = placeOf(this.#layout, name, true)
+    return at && 'kind' in at.shape ? (at.shape.given ?? null) : null
+  }
+
   holdsBits(name: string): boolean {
     const at = placeOf(this.#layout, name, true)
     if (at && 'kind' in at.shape) return at.shape.whole !== true && isWordKind(at.shape.kind)
@@ -435,6 +444,10 @@ class OverlaySource implements WatchSource {
   holdsBits(name: string): boolean {
     return watchHoldsBits(this.over, name)
   }
+
+  given(name: string): 'kept' | 'edge' | null {
+    return watchGiven(this.over, name)
+  }
 }
 
 const SOURCE = Symbol('watch source')
@@ -501,6 +514,9 @@ class LazySource implements WatchSource {
   }
   holdsBits(name: string): boolean {
     return watchHoldsBits(this.#built(), name)
+  }
+  given(name: string): 'kept' | 'edge' | null {
+    return watchGiven(this.#built(), name)
   }
   readArray(name: string, out: WatchValue[]): boolean {
     return readUnlistedArray(this.#built(), name, out)
@@ -569,8 +585,14 @@ export function watchHoldsBits(table: Readonly<Record<string, WatchValue>>, name
   return sources.get(table)?.holdsBits?.(name) ?? true
 }
 
-/** Is `name` inside a function block (`Fill.PT`, `Zones[3].Timer.Q`)? A force holds one, and a single write does not
- *  reach it. A table that is a plain object does not know, and says no. */
+/** What `name` is of a function block's inputs: one it keeps until a call gives it again, or one it keeps only as an
+ *  edge's previous value, which no single write may change. Null for anything else. */
+export function watchGiven(table: Readonly<Record<string, WatchValue>>, name: string): 'kept' | 'edge' | null {
+  return sources.get(table)?.given?.(name) ?? null
+}
+
+/** Is `name` inside a function block (`Fill.PT`, `Zones[3].Timer.Q`)? A table that is a plain object does not know, and
+ *  says no. */
 export function watchReadOnly(table: Readonly<Record<string, WatchValue>>, name: string): boolean {
   return sources.get(table)?.readOnly?.(name) ?? false
 }

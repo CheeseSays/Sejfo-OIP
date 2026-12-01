@@ -915,6 +915,9 @@ export interface CompiledProgram {
   hold?(forces: Readonly<Record<string, TagValue>>): ReadonlySet<string>
   /** the POU that answers for a name, and the name there (a qualified name's rest, a direct address's variable) */
   place?(name: string): { pou: object; name: string } | null
+  /** Write a value inside a function block once, between scans: an output, a variable, or an input the block keeps for
+   *  a call that leaves it out. False for any other name, and for an input kept only as an edge's previous value. */
+  poke?(name: string, value: TagValue): boolean
   /** every held value into its place, before and after a scan */
   applyHeld?(): void
 }

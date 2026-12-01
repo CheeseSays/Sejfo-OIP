@@ -691,6 +691,7 @@ export class TypedPou implements Pou {
     let { addr, layout } = root as { addr: number; layout: TypeLayout }
     let bit: number | undefined
     let field: FieldLayout | undefined
+    let inside = false
     for (const step of steps) {
       if (bit !== undefined) return undefined
       if (/^\.[0-9]/.test(step)) {
@@ -711,6 +712,7 @@ export class TypedPou implements Pou {
         if (layout.kind !== 'struct') return undefined
         const key = identKey(step.slice(1))
         const { block, fb } = layout
+        if (block || fb) inside = true
         field = block ? layout.fields.find((x) => (x.input ?? (x.hidden ? null : x.name)) === key) : layout.byKey.get(key)
         if (!field || (!block && field.hidden) || field.ref || field.iface !== undefined) return undefined
         if (fb && runnerOf(this.tp, fb).env.get(key)?.constant) return undefined
@@ -721,7 +723,7 @@ export class TypedPou implements Pou {
     if (layout.kind !== 'scalar' || layout.pointer) return undefined
     const input = field?.input !== undefined
     if (input && bit !== undefined) return undefined
-    return { addr, layout, ...(bit !== undefined ? { bit } : {}), ...(input ? { input: true as const } : {}) }
+    return { addr, layout, ...(bit !== undefined ? { bit } : {}), ...(input ? { input: true as const } : {}), ...(inside ? { inside: true as const } : {}), ...(input && isEdgeInput(field!) ? { edge: true as const } : {}) }
   }
 
   scan(now: number): void {
@@ -1031,6 +1033,10 @@ function planRanges(out: WatchRange[], key: string, layout: TypeLayout, addr: nu
   walk(0, [], addr)
 }
 
+/** Does a standard block keep this input only as an edge's previous value (a counter's CU, a trigger's CLK)? Such a
+ *  field has a name of its own. */
+const isEdgeInput = (f: FieldLayout): boolean => f.input !== undefined && f.input !== f.name
+
 // one shape per layout: a range per element of an array of structures shares it, on the wire too
 const shapes = new WeakMap<TypeLayout, WatchShape | null>()
 /** Every value under a place, as a shape (core/watchTable.ts): what planLeaves would list, and a function block's
@@ -1046,7 +1052,8 @@ function shapeOf(layout: TypeLayout): WatchShape | null {
       // (a block's constant is left out: it is in the declaration, and neither a write nor a force changes it)
       const constant = layout.fb !== undefined && (layout as PouLayout).decls?.get(identKey(f.name))?.constant === true
       const s = name !== null && f.iface === undefined && !f.ref && !constant ? shapeOf(f.layout) : null
-      if (s) fields.push({ name: name!, off: f.off, shape: f.input !== undefined && 'kind' in s ? { ...s, whole: true } : s })
+      const given = f.input !== undefined || (layout.fb !== undefined && (layout as PouLayout).decls?.get(identKey(f.name))?.section === 'VAR_INPUT')
+      if (s) fields.push({ name: name!, off: f.off, shape: given && 'kind' in s ? { ...s, ...(f.input !== undefined ? { whole: true as const } : {}), given: isEdgeInput(f) ? 'edge' : 'kept' } : s })
     }
     shape = fields.length > 0 ? { fields, ...(layout.block || layout.fb ? { readOnly: true as const } : {}) } : null
   } else {

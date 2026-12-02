@@ -1583,7 +1583,7 @@ function broadcastLiveLink() {
 
 async function openLiveLink() {
   if (liveLink) return {}
-  const started = await startLiveLink(liveHost, { port: liveStart.port, token: () => liveToken })
+  const started = await startLiveLink(liveHost, { port: liveStart.port, token: () => liveToken, ask: (what) => askLiveAllowed(what) })
   if (started.error) return { error: started.error }
   liveLink = started
   return {}
@@ -1608,6 +1608,7 @@ async function setLiveLink(win, on) {
     liveAllowed = false
     // turned on again, it only shows: what it may change is asked for again
     liveMay = { ...NO_LIVE_CHANGES }
+    liveDeclined.clear()
     rememberLiveLink()
     broadcastLiveLink()
     return liveLinkState()
@@ -1640,14 +1641,50 @@ const LIVE_CHANGES = {
   write: ['Let those programs change values?', 'Each can then write a value of your PLC program while the simulation runs, as you can in the Watch panel.'],
   force: ['Let those programs force values?', 'Each can then hold a value of your PLC program, whatever the program or the machine sets it to, and release any force.'],
   control: ['Let those programs run and stop the simulation?', 'Each can then run, pause, stop and reload the simulation. Stop ends the run you have open.'],
+  load: ['Let those programs load a compiled program?', 'Each can then put a compiled program (WebAssembly) in your project in place of the one it has, as File > Load Compiled Program does. It runs on Play or Reload, on a worker of its own. Undo takes it back.'],
 }
 
-async function setLiveAllowed(win, what, on) {
+/** what a client that asks for each is asking to do */
+const LIVE_ASKED = {
+  write: 'change values of your PLC program',
+  force: 'force values of your PLC program',
+  control: 'run and stop the simulation',
+  load: 'load a compiled program into your project',
+}
+// A client asked for a change it may not make yet, so the person is asked, once for requests that come together.
+// After a Cancel it is not asked again until they decide in Settings, so a client cannot keep putting questions on
+// the screen.
+const liveDeclined = new Set()
+const liveAsking = new Map()
+function askLiveAllowed(what) {
+  if (!Object.hasOwn(LIVE_CHANGES, what) || liveDeclined.has(what)) return Promise.resolve(false)
+  if (!liveAsking.has(what)) {
+    const wc = liveHost.serving === null ? null : require('electron').webContents.fromId(liveHost.serving)
+    const win = wc ? appWindow(BrowserWindow.fromWebContents(wc)) : null
+    if (win && !win.isDestroyed() && !win.isFocused()) {
+      win.flashFrame(true)
+      win.once('focus', () => !win.isDestroyed() && win.flashFrame(false))
+    }
+    const asked = setLiveAllowed(win, what, true, true).then((s) => {
+      liveAsking.delete(what)
+      if (!s.allowed[what]) liveDeclined.add(what)
+      return s.allowed[what] === true
+    })
+    liveAsking.set(what, asked)
+  }
+  return liveAsking.get(what)
+}
+
+/** `asked`: a client asked for it, rather than the person in Settings, who decides again what was declined. */
+async function setLiveAllowed(win, what, on, asked = false) {
+  if (!asked) liveDeclined.delete(what)
   if (!Object.hasOwn(LIVE_CHANGES, what) || !liveLink || liveMay[what] === on) return liveLinkState()
   if (on) {
     const link = liveLink
     const [message, detail] = LIVE_CHANGES[what]
-    const opts = { type: 'question', title: 'Live Link', message, detail: `This is for every program or web page that has the token. ${detail}`, buttons: ['Allow', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true }
+    const opts = asked
+      ? { type: 'question', title: 'Live Link', message: `A program connected over the live link asks to ${LIVE_ASKED[what]}.`, detail: `Allow lets every program or web page that has the token do this, until you turn it off in Settings > Live link. ${detail}`, buttons: ['Allow', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true }
+      : { type: 'question', title: 'Live Link', message, detail: `This is for every program or web page that has the token. ${detail}`, buttons: ['Allow', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true }
     const { response } = await (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
     // (the link was turned off while the question was open)
     if (response !== 0 || liveLink !== link) return liveLinkState()
@@ -1662,6 +1699,7 @@ async function setLiveAllowed(win, what, on) {
 function newLiveToken() {
   liveToken = newToken()
   liveHost.endAll('the token was replaced')
+  liveDeclined.clear()
   rememberLiveLink()
   broadcastLiveLink()
   return liveLinkState()

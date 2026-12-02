@@ -8,7 +8,7 @@ const { readFileSync, writeFileSync } = require('node:fs')
 const TOKEN = /^[A-Za-z0-9_-]{32,200}$/
 
 /** What a client may change: nothing, until the person allows it. */
-const NO_CHANGES = { write: false, force: false, control: false }
+const NO_CHANGES = { write: false, force: false, control: false, load: false }
 
 /** The remembered choice and token, each undefined when there is none or it does not read. */
 function readLiveLinkSetting(file) {

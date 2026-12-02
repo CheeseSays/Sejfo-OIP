@@ -17,6 +17,9 @@ const VERSION = 1
 const MAX_NAMES = 5000
 const MAX_STREAMS = 8
 const MAX_BODY = 1024 * 1024
+/** a compiled program: a module of up to 16 MB (core/project/projectModule.ts) as base64, and its manifest */
+const MAX_MODULE_BODY = 40 * 1024 * 1024
+const MAX_MODULE_BASE64 = Math.ceil((16 * 1024 * 1024) / 3) * 4
 /** a name longer than this is no variable's */
 const MAX_NAME = 1000
 /** past this much unsent, a stream's values wait and are merged */
@@ -106,8 +109,8 @@ class Stream {
 class LiveLinkHost {
   constructor(opts = {}) {
     this.info = { app: 'Open Industry Project', version: opts.version ?? '' }
-    /** what a client may change: { write, force, control } */
-    this.allowed = opts.allowed ?? (() => ({ write: false, force: false, control: false }))
+    /** what a client may change: { write, force, control, load } */
+    this.allowed = opts.allowed ?? (() => ({ write: false, force: false, control: false, load: false }))
     this.askTimeoutMs = opts.askTimeoutMs ?? ASK_TIMEOUT_MS
     /** id -> { send, keepAwake, program, state } */
     this.windows = new Map()
@@ -307,12 +310,24 @@ function wanted(body) {
 const ACTIONS = new Set(['run', 'pause', 'resume', 'stop', 'reload'])
 const isName = (n) => typeof n === 'string' && n !== '' && n.length > 0 && n.length <= MAX_NAME
 const isProgram = (b) => typeof b.program === 'string' && b.program !== ''
-/** The requests that change something: the permission each needs, and what is wrong with a body, or null. */
+/**
+ * The requests that change something: the permission each needs, and what is wrong with a body, or null. `any`: it is
+ * not of the program a client saw, so it names none. `limit`: the largest body, when it is not MAX_BODY.
+ */
 const CHANGES = {
   '/v1/write': { needs: 'write', ask: 'write', bad: (b) => badValues(b) },
   '/v1/force': { needs: 'force', ask: 'force', bad: (b) => badValues(b) },
   '/v1/release': { needs: 'force', ask: 'release', bad: (b) => (isProgram(b) && (b.all === true ? b.names === undefined : b.all === undefined && Array.isArray(b.names) && b.names.length > 0 && b.names.length <= MAX_NAMES && b.names.every(isName)) ? null : 'the body is {"program": id, "names": [...]} or {"program": id, "all": true}') },
-  '/v1/control': { needs: 'control', ask: 'control', bad: (b) => (ACTIONS.has(b.action) ? null : `the body is {"action": one of ${[...ACTIONS].join(', ')}}`) },
+  '/v1/control': { needs: 'control', ask: 'control', any: true, bad: (b) => (ACTIONS.has(b.action) ? null : `the body is {"action": one of ${[...ACTIONS].join(', ')}}`) },
+  '/v1/program': { needs: 'load', ask: 'program', any: true, limit: MAX_MODULE_BODY, bad: (b) => badModule(b) },
+}
+function badModule(b) {
+  const shape = 'the body is {"wasm": base64, "manifest": {...}}, with a "name" if you like'
+  if (typeof b.wasm !== 'string' || b.wasm === '' || typeof b.manifest !== 'object' || b.manifest === null || Array.isArray(b.manifest)) return shape
+  if (b.name !== undefined && (typeof b.name !== 'string' || b.name === '' || b.name.length > 200)) return 'a name is 1 to 200 characters'
+  if (b.wasm.length > MAX_MODULE_BASE64) return 'the module is larger than 16 MB'
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b.wasm)) return 'wasm is not base64'
+  return null
 }
 function badValues(b) {
   const v = b.values
@@ -322,9 +337,12 @@ function badValues(b) {
   return null
 }
 
-/** Serve `host` on loopback. `token`: a function, so a new one counts at once. */
-function startLiveLink(host, { port = DEFAULT_PORT, token }) {
-  const server = http.createServer((req, res) => {
+/**
+ * Serve `host` on loopback. `token`: a function, so a new one counts at once. `ask(what)`: a change that is not
+ * allowed asks the person, and the request waits for the answer; it resolves true when they allow it.
+ */
+function startLiveLink(host, { port = DEFAULT_PORT, token, ask = () => Promise.resolve(false) }) {
+  const server = http.createServer(async (req, res) => {
     const at = server.address()?.port ?? port
     if (req.headers.host !== `127.0.0.1:${at}` && req.headers.host !== `localhost:${at}`) return send(res, 403, { error: 'this server is at 127.0.0.1' })
     // a browser's question before the request, which carries no token
@@ -342,15 +360,18 @@ function startLiveLink(host, { port = DEFAULT_PORT, token }) {
       return
     }
     const change = Object.hasOwn(CHANGES, path) ? CHANGES[path] : null
-    if (path !== '/v1/stream' && !change) return send(res, 404, { error: 'not found: /v1/hello, /v1/variables and /v1/stream are' })
+    if (path !== '/v1/stream' && !change) return send(res, 404, { error: `not found: /v1/hello, /v1/variables, /v1/stream and ${Object.keys(CHANGES).join(', ')} are` })
     if (!only('POST')) return
-    if (change && !host.allowed()[change.needs]) return send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` })
+    // (the body waits, unread, while the person is asked)
+    if (change && !host.allowed()[change.needs] && !(await ask(change.needs))) return void (!res.destroyed && send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` }))
+    if (res.destroyed) return
     const chunks = []
+    const limit = change?.limit ?? MAX_BODY
     let size = 0
     let over = false
     req.on('data', (c) => {
       size += c.length
-      if (size > MAX_BODY && !over) {
+      if (size > limit && !over) {
         over = true
         send(res, 413, { error: 'the body is too large' }, { Connection: 'close' })
       } else if (!over) chunks.push(c)
@@ -369,7 +390,7 @@ function startLiveLink(host, { port = DEFAULT_PORT, token }) {
         // (asked again: the body took time to come)
         if (!host.allowed()[change.needs]) return send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` })
         if (!sameToken(given[1], token())) return send(res, 401, { error: 'the token was replaced' })
-        if (change.ask !== 'control' && host.window?.program?.id !== body.program) return send(res, 409, { error: 'another program is running, or none' })
+        if (!change.any && host.window?.program?.id !== body.program) return send(res, 409, { error: 'another program is running, or none' })
         return void host.ask(change.ask, body).then((a) => {
           if (res.destroyed) return
           if (!a) return send(res, 503, { error: 'the editor did not answer' })

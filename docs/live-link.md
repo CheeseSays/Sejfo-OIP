@@ -35,7 +35,7 @@ What is running now.
   "oip": 1,
   "app": "Open Industry Project",
   "version": "1.4.0",
-  "allowed": { "write": false, "force": false, "control": false },
+  "allowed": { "write": false, "force": false, "control": false, "load": false },
   "program": { "kind": "text", "id": "<sha256>", "source": "<sha256>", "variables": 412 },
   "state": { "running": true, "paused": false, "speed": 1, "time": 12.3, "fault": null }
 }
@@ -94,9 +94,13 @@ With several windows open, the link is to the one the person used last, and a st
 
 ## Changing things
 
-Each of three permissions is off until the person turns it on in Settings > Live link, which asks first. They are for
-every client that has the token, and turning the link off takes them all back. `hello` says which are on as `allowed`.
-A request without its permission is answered 403.
+Each of four permissions is off until the person turns it on. They are for every client that has the token, and
+turning the link off takes them all back. `hello` says which are on as `allowed`.
+
+A request for a permission that is off asks the person then, and waits for the answer. Allow turns it on, as Settings
+> Live link would, and the request goes on. Cancel answers it 403. After a Cancel that permission is not asked for
+again, and its requests are answered 403 at once, until the person decides in Settings, turns the link off, or makes
+a new token. Requests that come while the question is open wait for the same answer.
 
 | Request | Permission | Body |
 |---|---|---|
@@ -104,6 +108,7 @@ A request without its permission is answered 403.
 | `POST /v1/force` | `force` | the same. Each value is held until it is released |
 | `POST /v1/release` | `force` | `{ "program": "<id>", "names": ["Line.Start"] }`, or `"all": true` for every force, whoever set it |
 | `POST /v1/control` | `control` | `{ "action": "run" }`: or `pause`, `resume`, `stop`, `reload` |
+| `POST /v1/program` | `load` | `{ "wasm": "<base64>", "manifest": { ... }, "name": "line" }` |
 
 `program` is the `id` the client was told. With another program running, or none, nothing is done and the answer is 409.
 A value is `true`, `false` or a number, and is set as a person sets it in the Watch panel. `{ "done": true, "refused": {} }`
@@ -112,4 +117,12 @@ program does not hold through a scan, whose value may be another within one ([co
 Forces). An action that cannot be
 done is answered 409. `run` needs no program: it starts the one the project holds.
 
-Loading a program and writing text are not in version 1.
+`/v1/program` puts a [controller module](controller-module.md) in the project, as File > Load Compiled Program does:
+the module's bytes as base64, and its manifest. `name` is what the project calls it, and is `program` when it is left
+out. It names no program, because it replaces whatever is there. It is one undo step, and the PLC panel says what was
+loaded. A module that does not conform is answered 409 with the reason, and the project keeps what it had. The module
+is at most 16 MB, and a body of this request at most 40 MB. A simulation that is running goes on with the program it
+had until `reload`, and a stopped one starts it with `run`. A program text is kept beside the module and does not run
+while it is there.
+
+Writing program text is not in version 1.

@@ -23,6 +23,7 @@ const M = defineMessages('moduleFile', {
   pickedOther: 'One module (.wasm) and one manifest (.json) are wanted, and these were picked: {names}',
   tooLarge: '{name} is larger than {mb} MB',
   notJson: '{name} is not valid JSON',
+  readOnly: 'This project is view-only here',
   unreadable: '{name} could not be read: {why}',
   checker: 'If you built it, `npm run check-module` says what it does not conform to.', // i18n-ok: the command is literal
 })
@@ -112,7 +113,22 @@ export async function loadModuleFiles(store: EditorStore, files: readonly Picked
   } catch {
     return refuse(t(M.notJson, { name: pair.manifest.name }))
   }
-  const made = validateProjectModule(projectModule(pair.wasm.name.replace(/\.wasm$/i, ''), wasm, parsed as Record<string, unknown>))
+  return loadModuleBytes(store, pair.wasm.name.replace(/\.wasm$/i, ''), wasm, parsed) === null
+}
+
+/**
+ * Put a compiled program in the project, as one undo step, from its bytes and its parsed manifest: what the files
+ * above are read into, and what a client of the live link sends (links/liveLink.ts). Answers why not, or null.
+ */
+export function loadModuleBytes(store: EditorStore, name: string, wasm: Uint8Array<ArrayBuffer>, parsed: unknown): string | null {
+  const refuse = (detail: string, ...items: string[]): string => {
+    store.showStFileReport({ headline: t(M.refused), detail, items: [...items, t(M.nothing)], tone: 'error', keepOnEdit: true })
+    store.revealPanel('st')
+    return detail
+  }
+  // (a link that went view-only while the files were read)
+  if (store.getState().readOnly) return t(M.readOnly)
+  const made = validateProjectModule(projectModule(name, wasm, parsed as Record<string, unknown>))
   if (!made.ok) return refuse(made.error, t(M.checker))
   const module = made.module!
   let manifest: ReturnType<typeof moduleOf>['manifest']
@@ -121,8 +137,6 @@ export async function loadModuleFiles(store: EditorStore, files: readonly Picked
   } catch (e) {
     return refuse(e instanceof Error ? e.message : String(e), t(M.checker))
   }
-  // a link that went view-only while the files were read
-  if (store.getState().readOnly) return false
   store.setPlcModule(module)
   const s = store.getState()
   store.showStFileReport({
@@ -134,7 +148,7 @@ export async function loadModuleFiles(store: EditorStore, files: readonly Picked
     keepOnEdit: true,
   })
   store.revealPanel('st')
-  return true
+  return null
 }
 
 /** Ask for the two files and load them. */

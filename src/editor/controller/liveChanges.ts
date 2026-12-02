@@ -11,6 +11,8 @@ export function liveChanges(ec: Deps): LiveChanges {
     force: (name, text) => ec.forcePlcValue(name, text),
     holds: (name) => ec.forceHolds(name),
     release: (name) => ec.releasePlcForces(name),
+    // (a chunk of its own, as for the File menu's command: commands.ts)
+    load: (name, wasm, manifest) => import('../program/moduleFile').then((m) => m.loadModuleBytes(ec.store, name, wasm, manifest)),
     control(action) {
       const { running, paused } = ec.store.getState()
       if (action === 'run') {

@@ -3,6 +3,7 @@
 //
 // Nothing is worked out while the link is off, and no value is read while nobody watches.
 
+import { base64ToBytes } from '../../core/parts/partAssets'
 import { sha256Hex } from '../../core/sha256'
 import { keySetOf, watchNameOf } from '../../core/watchKeys'
 import { forEachWatchValue, watchKeyCount, type WatchValue } from '../../core/watchTable'
@@ -59,7 +60,7 @@ export interface LiveLinkApi {
 }
 
 /** What a client may be allowed to change. */
-export type LiveChange = 'write' | 'force' | 'control'
+export type LiveChange = 'write' | 'force' | 'control' | 'load'
 
 /** What a client that is allowed to change things does it through (the controller). Each answers why it did not, or null. */
 export interface LiveChanges {
@@ -69,6 +70,8 @@ export interface LiveChanges {
   /** whether a force on it is held through the scans */
   holds(name: string): boolean
   control(action: string): string | null
+  /** put a compiled program in the project, as File > Load Compiled Program does */
+  load(name: string, wasm: Uint8Array<ArrayBuffer>, manifest: unknown): Promise<string | null>
 }
 
 /** The link as Settings shows it. The token is '' while it is off. */
@@ -120,7 +123,11 @@ export class LiveLinkSession {
         this.#sent.clear()
         this.update()
       }),
-      api.onAsk(({ n, what, data }) => api.answer({ n, answer: what === 'variables' ? this.variables() : this.change(what, data) })),
+      api.onAsk(({ n, what, data }) => {
+        const answer = what === 'variables' ? this.variables() : this.change(what, data)
+        if (answer instanceof Promise) void answer.then((a) => api.answer({ n, answer: a }), (e: unknown) => api.answer({ n, answer: { error: e instanceof Error ? e.message : String(e) } }))
+        else api.answer({ n, answer })
+      }),
     ]
     api.attach()
     this.update()
@@ -137,10 +144,15 @@ export class LiveLinkSession {
   private change(what: string, data: unknown): unknown {
     const c = this.changes
     if (!c) return null
-    const d = data as { program?: string; values?: Record<string, number | boolean>; names?: string[]; all?: boolean; action?: string }
+    const d = data as { program?: string; values?: Record<string, number | boolean>; names?: string[]; all?: boolean; action?: string; name?: string; wasm?: string; manifest?: unknown }
     if (what === 'control') {
       const error = c.control(d.action ?? '')
       return error === null ? { done: true } : { error }
+    }
+    if (what === 'program') {
+      const wasm = base64ToBytes(d.wasm ?? '')
+      if (wasm === null || wasm.length === 0) return { error: 'wasm is not base64' }
+      return c.load(d.name ?? 'program', wasm as Uint8Array<ArrayBuffer>, d.manifest).then((error) => (error === null ? { done: true } : { error }))
     }
     // the program a client saw, and not the one that has just replaced it: the same names may mean other things
     const { program, watch } = this.source()

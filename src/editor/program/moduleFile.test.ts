@@ -7,7 +7,8 @@ import { fixtureManifest, fixtureModule, type FixtureOptions } from '../../plc/m
 import { AGENT_TOOLS, type AgentToolContext } from '../agent/tools'
 import { COMMANDS } from '../commands'
 import { EditorStore } from '../store/store'
-import { loadAndWatchModule, loadModuleFiles, modulePair, type ModuleWatchApi } from './moduleFile'
+import { liveChanges } from '../controller/liveChanges'
+import { loadAndWatchModule, loadModuleBytes, loadModuleFiles, modulePair, type ModuleWatchApi } from './moduleFile'
 import { importStFile } from './stFileTransfer'
 
 const TEXT = 'PROGRAM Main\nVAR a : BOOL; END_VAR\na := TRUE;\nEND_PROGRAM\n'
@@ -120,6 +121,23 @@ describe('loading a compiled program from its files', () => {
     })
     expect(await load(slow, manifest())).toBe(false)
     expect(await load(wasm(), manifest())).toBe(false)
+    expect(store.getState().plcModule).toBeNull()
+  })
+
+  it('takes the bytes and the manifest a client of the live link sent, by the same path', async () => {
+    const bytes = fixtureModule()
+    const m = fixtureManifest(sha256HexOfBytes(bytes))
+    const load = liveChanges({ store } as unknown as Parameters<typeof liveChanges>[0]).load
+    expect(await load('sent', bytes, m)).toBeNull()
+    expect([store.getState().plcModule?.name, report()]).toEqual(['sent', expect.stringMatching(/^ok \| Loaded sent/)])
+    store.undo()
+    expect(store.getState().plcModule).toBeNull()
+    expect(await load('sent', bytes, { ...m, oip: 2 })).toMatch(/interface version 2/)
+    expect(report()).toMatch(/^error \| .*Nothing was loaded/)
+    expect(await load('sent', bytes, null)).toMatch(/must hold a compiled program/)
+    expect(store.getState().plcModule).toBeNull()
+    store.setReadOnly(true)
+    expect(loadModuleBytes(store, 'sent', bytes, m)).toMatch(/view-only/)
     expect(store.getState().plcModule).toBeNull()
   })
 

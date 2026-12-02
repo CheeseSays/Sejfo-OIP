@@ -152,6 +152,8 @@ const M = defineMessages('settings', {
   liveForceHint: 'a held value, and releasing any force',
   liveControl: 'Let them run and stop',
   liveControlHint: 'run, pause, stop and reload the simulation',
+  liveLoad: 'Let them load a program',
+  liveLoadHint: 'put a compiled program in the project, as File > Load Compiled Program does',
   liveLinkCouldNotStart: 'The live link could not start: {error}',
   agentConnections: 'Agent connections',
   allowAgents: 'Allow AI agents to connect',
@@ -829,6 +831,7 @@ function LiveLinkGroup(): ReactElement | null {
               ['write', M.liveWrite, M.liveWriteHint],
               ['force', M.liveForce, M.liveForceHint],
               ['control', M.liveControl, M.liveControlHint],
+              ['load', M.liveLoad, M.liveLoadHint],
             ] as const
           ).map(([what, label, hint]) => (
             <Row key={what} label={t(label)} hint={t(hint)}>

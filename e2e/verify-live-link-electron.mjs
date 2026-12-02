@@ -248,7 +248,9 @@ try {
   const post = (path, body, t = token) => fetch(`${base}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${t}` }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }))
   const id = () => mod.last('hello').program.id
   const set = (values) => ({ program: id(), values })
-  check('nothing may be changed until it is allowed', (await Promise.all([post('/v1/write', set({ 'L1.Grown': 5 })), post('/v1/force', set({ 'L1.Grown': 5 })), post('/v1/release', { program: id(), all: true }), post('/v1/control', { action: 'stop' })])).every((r) => r.status === 403))
+  await script([])
+  check('nothing may be changed until it is allowed: it is asked for, and Cancel refuses it', (await Promise.all([post('/v1/write', set({ 'L1.Grown': 5 })), post('/v1/force', set({ 'L1.Grown': 5 })), post('/v1/release', { program: id(), all: true }), post('/v1/control', { action: 'stop' })])).every((r) => r.status === 403))
+  check('...once for each kind, whatever came together', (await asked()).length === 3 && (await asked()).every((q) => /^A program connected over the live link asks to/.test(q)), JSON.stringify(await asked()))
   const allow = async (what, answer) => {
     await script([answer])
     return page.evaluate((w) => window.oipLiveLink.setAllowed(w, true), what)
@@ -264,10 +266,28 @@ try {
   await post('/v1/release', { program: id(), names: ['L1.Grown'] })
   check('...until it is released', (await page.evaluate(() => Object.keys(window.__oip.controller.plcForces).length)) === 0)
   await allow('control', 0)
-  check('all three are remembered', JSON.stringify(remembered().allowed) === '{"write":true,"force":true,"control":true}', JSON.stringify(remembered()))
+  check('all three are remembered', JSON.stringify(remembered().allowed) === '{"write":true,"force":true,"control":true,"load":false}', JSON.stringify(remembered()))
   check('pause and resume', (await post('/v1/control', { action: 'pause' })).status === 200 && !!(await until(() => mod.last('state')?.paused === true)) && (await post('/v1/control', { action: 'resume' })).status === 200 && !!(await until(() => mod.last('state')?.paused === false)))
   check('stop and run', (await post('/v1/control', { action: 'stop' })).status === 200 && !!(await until(() => mod.last('state')?.running === false)) && (await post('/v1/control', { action: 'run' })).status === 200 && !!(await until(() => mod.last('hello')?.program?.kind === 'module', 60000)))
   check('...and not what is done already', (await post('/v1/control', { action: 'run' })).status === 409)
+
+  // --- a program sent over the link ---
+  const sent = Buffer.from(fixtureModule({ pages: 3 }))
+  const sending = { wasm: sent.toString('base64'), manifest: { ...fixtureManifest(sha(sent)), source }, name: 'sent' }
+  await script([1])
+  check('a program sent before that is allowed asks the person, and Cancel refuses it', (await post('/v1/program', sending)).status === 403 && (await asked()).length === 1 && /asks to load a compiled program/.test((await asked())[0]) && (await page.evaluate(() => window.__oip.store.getState().plcModule?.name)) === 'line', JSON.stringify(await asked()))
+  check('...and after a Cancel it is not asked again', (await post('/v1/program', sending)).status === 403 && (await asked()).length === 1)
+  // the person decides in Settings (here: not now), and the next request is asked again
+  await page.evaluate(() => window.oipLiveLink.setAllowed('load', false))
+  await script([0])
+  const before = id()
+  const refused = await post('/v1/program', { ...sending, manifest: { ...sending.manifest, module: sha('another') } })
+  check('Allow lets the request through, and is remembered', (await asked()).length === 1 && remembered().allowed?.load === true, JSON.stringify(remembered().allowed))
+  check('one that does not conform is refused, with the reason, and changes nothing', refused.status === 409 && /another module/.test(refused.body.error ?? '') && (await page.evaluate(() => window.__oip.store.getState().plcModule?.name)) === 'line', JSON.stringify(refused.body))
+  check('one that does is put in the project', (await post('/v1/program', sending)).status === 200 && (await page.evaluate(() => window.__oip.store.getState().plcModule?.sha256)) === sha(sent))
+  await sleep(500)
+  check('...and runs on reload, not before', id() === before && (await post('/v1/control', { action: 'reload' })).status === 200 && !!(await until(() => mod.last('hello')?.program?.id && mod.last('hello').program.id !== before, 60000)))
+  check('...and one undo takes it back', (await page.evaluate(() => { window.__oip.store.undo(); return window.__oip.store.getState().plcModule?.name })) === 'line')
 
   // --- a new build of the two files ---
   const at = { wasm: join(profileDir, 'built.wasm'), json: join(profileDir, 'built.json') }

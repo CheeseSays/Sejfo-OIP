@@ -358,7 +358,7 @@ contextBridge.exposeInMainWorld('oipLiveLink', {
   /** Turn it on (main asks the person first) or off. @param {boolean} on */
   setLink: (on) => ipcRenderer.invoke('livelink:setLink', on === true),
   newToken: () => ipcRenderer.invoke('livelink:newToken'),
-  /** Let clients do one thing (main asks the person first), or stop letting them. @param {'write' | 'force' | 'control'} what @param {boolean} on */
+  /** Let clients do one thing (main asks the person first), or stop letting them. @param {'write' | 'force' | 'control' | 'load'} what @param {boolean} on */
   setAllowed: (what, on) => ipcRenderer.invoke('livelink:setAllowed', what, on === true),
   onLinkChange: (cb) => {
     const listener = (_event, s) => cb(s)

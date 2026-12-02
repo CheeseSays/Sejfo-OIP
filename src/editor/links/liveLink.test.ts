@@ -227,8 +227,9 @@ describe('what a client of the live link changes', () => {
     const api = { attach() {}, detach() {}, program() {}, state() {}, values() {}, answer: (m) => void answers.push(m.answer), onWant: () => () => {}, onAsk: (cb) => ((ask = cb), () => {}) } as Partial<LiveLinkApi> as LiveLinkApi
     const now: LiveSource = { program: text('one'), watch: keyed({ A: 1 }, {}), state: { ...STATE } }
     const put = (kind: string) => (name: string, v: string): string | null => (name === 'Nope' ? 'no such value' : (did.push([kind, name, v]), null))
-    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), holds: (n) => n !== 'Loose', release: (n) => void did.push(['release', n]), control: (a) => (a === 'run' ? 'running already' : (did.push([a]), null)) })
-    return { now, did, send: (what: string, data: unknown) => (ask({ n: 1, what, data }), answers.at(-1)) }
+    const load = (name: string, wasm: Uint8Array, manifest: unknown): Promise<string | null> => (did.push(['load', name, [...wasm], manifest]), Promise.resolve(name === 'bad' ? 'not a module' : null))
+    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), holds: (n) => n !== 'Loose', release: (n) => void did.push(['release', n]), control: (a) => (a === 'run' ? 'running already' : (did.push([a]), null)), load })
+    return { now, did, answers, send: (what: string, data: unknown) => (ask({ n: 1, what, data }), answers.at(-1)) }
   }
   const program = sha256Hex('one')
 
@@ -266,6 +267,22 @@ describe('what a client of the live link changes', () => {
     expect(r.send('control', { action: 'run' })).toEqual({ error: 'running already' })
     expect(r.send('load', { program })).toBeNull()
     expect(r.did).toEqual([['stop']])
+  })
+
+  it('loads a program it was sent, of whatever runs or none, and answers once it is in', async () => {
+    const r = changing()
+    r.now.program = null
+    r.now.watch = null
+    const head = [0, 0x61, 0x73, 0x6d]
+    r.send('program', { wasm: 'AGFzbQ==', manifest: { oip: 1 }, name: 'line' })
+    r.send('program', { wasm: 'AGFzbQ==', manifest: {} })
+    r.send('program', { wasm: 'AGFzbQ==', manifest: {}, name: 'bad' })
+    // (refused before anything is loaded, so answered at once and first)
+    r.send('program', { wasm: '!!', manifest: {} })
+    expect(r.answers).toEqual([{ error: 'wasm is not base64' }])
+    await new Promise((done) => setTimeout(done, 0))
+    expect(r.answers).toEqual([{ error: 'wasm is not base64' }, { done: true }, { done: true }, { error: 'not a module' }])
+    expect(r.did).toEqual([['load', 'line', head, { oip: 1 }], ['load', 'program', head, {}], ['load', 'bad', head, {}]])
   })
 
   it('goes by the state the run is in', () => {

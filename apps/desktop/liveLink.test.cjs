@@ -12,7 +12,7 @@ const { LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, startLiveLink } = requir
 const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
 
 const PROGRAM = { kind: 'text', id: 'a'.repeat(64), source: 'a'.repeat(64), variables: 2 }
-const NONE = { write: false, force: false, control: false }
+const NONE = { write: false, force: false, control: false, load: false }
 const RUN = { running: true, paused: false, speed: 1, time: 1, fault: null }
 
 function page(host, id) {
@@ -31,9 +31,11 @@ function page(host, id) {
 
 async function rig(run) {
   let token = newToken()
-  const may = { write: false, force: false, control: false }
+  const may = { write: false, force: false, control: false, load: false }
   const host = new LiveLinkHost({ version: '9.9.9', askTimeoutMs: 100, allowed: () => may })
-  const link = await startLiveLink(host, { port: 0, token: () => token })
+  /** what the person answers when a change not allowed is asked for: false (Cancel) unless a test says */
+  const person = { answer: () => false, asked: [] }
+  const link = await startLiveLink(host, { port: 0, token: () => token, ask: async (what) => (person.asked.push(what), person.answer(what, may)) })
   const call = (path, { method = 'GET', body, headers = {} } = {}) =>
     new Promise((resolve, reject) => {
       const req = http.request(`${link.url}${path}`, { method, agent: false, headers: { Authorization: `Bearer ${token}`, ...headers } }, (res) => {
@@ -81,7 +83,7 @@ async function rig(run) {
       streams.push(req)
     })
   try {
-    await run({ may, host, link, call, stream, renew: () => (token = newToken()), token: () => token })
+    await run({ may, host, link, call, stream, person, renew: () => (token = newToken()), token: () => token })
   } finally {
     for (const req of streams) req.on('error', () => {}).destroy()
     // (closing it a second time does nothing, and a server left open would keep a failed run from ending)
@@ -337,6 +339,7 @@ const CHANGES = [
   ['/v1/release', 'force', { program: PROGRAM.id, names: ['A'] }],
   ['/v1/release', 'force', { program: PROGRAM.id, all: true }],
   ['/v1/control', 'control', { action: 'stop' }],
+  ['/v1/program', 'load', { wasm: 'AGFzbQ==', manifest: { oip: 1 }, name: 'line' }],
 ]
 
 test('a change needs its own permission, and no other gives it', () =>
@@ -346,7 +349,7 @@ test('a change needs its own permission, and no other gives it', () =>
     p.answer = () => ({ done: true })
     const asks = () => p.sent.filter(([c]) => c === 'livelink:ask').map(([, m]) => m)
     for (const [path, needs, body] of CHANGES) {
-      Object.assign(may, { write: true, force: true, control: true, [needs]: false })
+      Object.assign(may, { write: true, force: true, control: true, load: true, [needs]: false })
       const before = asks().length
       assert.equal((await call(path, { method: 'POST', body: JSON.stringify(body) })).status, 403, path)
       assert.equal(asks().length, before, path)
@@ -363,7 +366,7 @@ test('a change needs its own permission, and no other gives it', () =>
 
 test('a change of another program, or a body it cannot read, does nothing', () =>
   rig(async ({ may, host, call }) => {
-    Object.assign(may, { write: true, force: true, control: true })
+    Object.assign(may, { write: true, force: true, control: true, load: true })
     const p = page(host, 1)
     p.answer = () => ({ done: true })
     const post = async (path, body) => (await call(path, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })).status
@@ -376,7 +379,53 @@ test('a change of another program, or a body it cannot read, does nothing', () =
     assert.equal(await post('/v1/write', `{"program":"${id}","values":{"A":1e999}}`), 400)
     for (const b of [{}, { program: id }, { program: id, names: [] }, { program: id, names: ['A'], all: true }, { program: id, all: false }, { program: id, names: [1] }]) assert.equal(await post('/v1/release', b), 400, JSON.stringify(b))
     for (const b of [{}, { action: 'load' }, { action: 5 }]) assert.equal(await post('/v1/control', b), 400)
+    const m = { oip: 1 }
+    for (const b of [{}, { wasm: 'AGFzbQ==' }, { manifest: m }, { wasm: '', manifest: m }, { wasm: 5, manifest: m }, { wasm: 'AGFzbQ==', manifest: [] }, { wasm: 'AGFzbQ==', manifest: null }, { wasm: 'not base64!', manifest: m }, { wasm: 'AGFzbQ==', manifest: m, name: '' }, { wasm: 'AGFzbQ==', manifest: m, name: 'x'.repeat(201) }]) assert.equal(await post('/v1/program', b), 400, JSON.stringify(b))
     assert.equal(p.sent.filter(([c]) => c === 'livelink:ask').length, 0)
+  }))
+
+test('a change that is not allowed asks the person, and waits for the answer', () =>
+  rig(async ({ may, host, call, person }) => {
+    const p = page(host, 1)
+    host.program(1, PROGRAM)
+    p.answer = () => ({ done: true })
+    const asks = () => p.sent.filter(([c]) => c === 'livelink:ask').map(([, m]) => m)
+    // Allow, after a while: the request goes on, with its body, and the permission is now there
+    person.answer = (what, m) => new Promise((r) => setTimeout(() => r((m[what] = true)), 150))
+    const sending = { wasm: 'AGFzbQ==', manifest: { oip: 1 } }
+    assert.equal((await call('/v1/program', { method: 'POST', body: JSON.stringify(sending) })).status, 200)
+    assert.deepEqual([person.asked, asks().at(-1).data], [['load'], sending])
+    assert.equal((await call('/v1/program', { method: 'POST', body: JSON.stringify(sending) })).status, 200)
+    assert.deepEqual(person.asked, ['load'])
+    // Cancel: refused, and nothing is asked of the editor
+    person.answer = () => false
+    const before = asks().length
+    assert.equal((await call('/v1/write', { method: 'POST', body: JSON.stringify({ program: PROGRAM.id, values: { A: 1 } }) })).status, 403)
+    assert.deepEqual([person.asked, asks().length], [['load', 'write'], before])
+    // a request that is not one, or is asked the wrong way, asks nothing
+    await call('/v1/force')
+    await call('/v1/nothing', { method: 'POST', body: '{}' })
+    assert.deepEqual(person.asked, ['load', 'write'])
+  }))
+
+test('a program may be sent whole, and nothing else that large', () =>
+  rig(async ({ may, host, call }) => {
+    Object.assign(may, { write: true, load: true })
+    const p = page(host, 1)
+    host.program(1, PROGRAM)
+    p.answer = () => ({ done: true })
+    const post = async (path, body) => (await call(path, { method: 'POST', body: JSON.stringify(body) })).status
+    // past what any other request may send, with nothing running that it would have to name
+    const big = 'A'.repeat(4 * 1024 * 1024)
+    host.program(1, null)
+    assert.equal(await post('/v1/program', { wasm: big, manifest: { oip: 1 } }), 200)
+    assert.equal(p.sent.filter(([c]) => c === 'livelink:ask').at(-1)[1].data.wasm.length, big.length)
+    host.program(1, PROGRAM)
+    assert.equal(await post('/v1/write', { program: PROGRAM.id, values: { A: 1 }, pad: big }), 413)
+    assert.equal(await post('/v1/program', { wasm: 'A'.repeat(23 * 1024 * 1024), manifest: { oip: 1 } }), 400)
+    p.answer = () => ({ error: 'the manifest is of another module' })
+    const refused = await call('/v1/program', { method: 'POST', body: JSON.stringify({ wasm: 'AGFzbQ==', manifest: { oip: 1 } }) })
+    assert.deepEqual([refused.status, refused.body.error], [409, 'the manifest is of another module'])
   }))
 
 for (const [what, take, want] of [['a permission taken back', (r) => (r.may.write = false), 403], ['a token replaced', (r) => r.renew(), 401]]) test(`${what} while a body is on its way counts`, () =>

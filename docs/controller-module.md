@@ -26,8 +26,10 @@ WebAssembly version 1, 32-bit, with one memory of its own.
 | `oip_init` | `() -> ()` | puts every variable at its starting value. Called once on each instance, before any task |
 | `oip_run_task` | `(i32) -> ()` | scans one task, by its place in the manifest's `tasks`, and returns |
 | `oip_force` | `(i32, i32, i32, i32) -> ()` | optional: holds a variable through its scans, or lets it go. See Forces |
+| `_initialize` | `() -> ()` | optional: sets up a WASI reactor's runtime. Called once on each instance, before any other export |
 
-It may import these from the module `oip`, and nothing else. A module that imports anything else is refused.
+It may import these from the module `oip`, and the functions of `wasi_snapshot_preview1` (below), and nothing else. A
+module that imports anything else is refused.
 
 | Import | Type | What it does |
 |---|---|---|
@@ -64,6 +66,29 @@ not find every case.
 **A restart** is a new instance on new memory. A module keeps nothing outside its memory.
 
 **A fault** stops the program until it is restarted. The app reads nothing it wrote in that scan.
+
+## WASI
+
+A toolchain whose runtime is built on WASI preview 1 (Go's `wasip1`, Rust's standard library, C with wasi-libc) imports
+some of `wasi_snapshot_preview1` even when the program opens no file. The app answers each of its functions the same way
+every time, so nothing reaches a file, the network or the real clock, and the same inputs at the same times still give
+the same run.
+
+| Function | The answer |
+|---|---|
+| `clock_time_get` | simulated time: the monotonic clocks read 1 s at the module's start (a runtime may refuse a clock at zero), the time of day 2000-01-01 00:00:00 UTC |
+| `clock_res_get` | 1 ns |
+| `random_get` | numbers from a fixed seed, the same after every start |
+| `fd_write` | to 1 or 2: kept, and the first line written in a call that faults is added to the fault's text. To any other: `EBADF` |
+| `poll_oneoff` | a wait on a clock ends at once and moves no time. One on a descriptor: `EBADF` |
+| `proc_exit` | a fault: "the program ended with exit code n" |
+| `args_*`, `environ_*` | none |
+| `sched_yield` | returns |
+| `fd_prestat_get` | `EBADF`: no folder is open to the module |
+| any other | `ENOSYS` |
+
+A program that waits on the clock for something only a later scan would bring never returns, and the scan limit ends
+it. `oip.now_ns` and `clock_time_get` read the same time.
 
 ## The limits
 
@@ -185,3 +210,35 @@ npm run check-module -- line.wasm line.json --stamp
 ```
 
 `--stamp` writes the module's hash into the manifest.
+
+## A runtime in Go
+
+A soft PLC written in Go builds as a WASI reactor. Its variables move through a global array, whose address is fixed
+when the module is linked, so the manifest can name it. The PLC's own runtime goes where the comments are.
+
+```go
+package main
+
+//go:wasmimport oip now_ns
+func nowNs() int64
+
+var io [64]byte // the manifest lists the variables at their place in io
+
+//go:wasmexport oip_interface
+func oipInterface() int32 { return 1 }
+
+//go:wasmexport oip_init
+func oipInit() { io = [64]byte{} /* build the runtime, its clock reading nowNs */ }
+
+//go:wasmexport oip_run_task
+func oipRunTask(task int32) { /* read the inputs from io, scan the task once, write the values to io */ }
+
+func main() {}
+```
+
+```
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o line.wasm .
+```
+
+`io`'s address is `uintptr(unsafe.Pointer(&io[0]))`, the same in every instance of one build. A tool that writes the
+manifest can export a function that answers it and call it once.

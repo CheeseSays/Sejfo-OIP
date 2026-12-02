@@ -2,7 +2,8 @@
 // It conforms to docs/controller-module.md, and nothing another compiler made is kept in the repository for it.
 //
 // Its one program, `L1` on a 10 ms task: Count counts scans, Run follows Eye, At is the clock it read. Mode 1 never
-// returns, 2 divides by zero, 3 asks for a page more of memory and keeps the answer in Grown, 4 traps.
+// returns, 2 divides by zero, 3 asks for a page more of memory and keeps the answer in Grown, 4 traps, 5 calls the one
+// more import a test asks for.
 
 const leb = (n: number): number[] => {
   const out: number[] = []
@@ -52,6 +53,8 @@ export interface FixtureOptions {
   forceIs?: 'memory'
   /** a garbage-collected type among the types */
   gcType?: boolean
+  /** it exports `_initialize`, as a WASI reactor does, which sets Count to 100 */
+  initialize?: boolean
 }
 
 export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
@@ -86,6 +89,7 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     ...mode(2, [...int(1), ...int(WHERE), ...int(WHERE_TEXT.length), 0x10, 1]),
     ...mode(3, [...field(at.Grown), ...int(1), 0x40, 0, 0x36, 2, 0]),
     ...mode(4, [0x00]),
+    ...(o.imports ? mode(5, [0x10, 2]) : []),
   ]
   const body = (code: number[]): number[] => [...leb(code.length + 2), 0, ...code, 0x0b]
   const arg = (k: number): number[] => [...field(at.Last + 4 * k), 0x20, k, 0x36, 2, 0]
@@ -96,7 +100,8 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     // the third of the manifest's variables is Count
     0x20, 0, ...int(2), 0x46, 0x04, 0x40, ...field(at.Held), 0x20, 3, 0x36, 2, 0, 0x0b,
   ]
-  const codes = [body(o.hangInit ? forever : []), body(run), body(int(o.version ?? 1)), ...(o.force ? [body(forcing)] : [])]
+  const initialize = [...field(at.Count), ...int(100), 0x36, 2, 0]
+  const codes = [body(o.hangInit ? forever : []), body(run), body(int(o.version ?? 1)), ...(o.force ? [body(forcing)] : []), ...(o.initialize ? [body(initialize)] : [])]
   const flags = o.memoryFlags ?? 0
   const pages = o.pages ?? 1
   const exports = [
@@ -105,6 +110,7 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     [...text('oip_run_task'), 0, n + 1],
     [...text('oip_interface'), 0, n + 2],
     ...(o.force ? [[...text('oip_force'), 0, n + 3]] : o.forceIs ? [[...text('oip_force'), 2, 0]] : []),
+    ...(o.initialize ? [[...text('_initialize'), 0, n + 3 + (o.force ? 1 : 0)]] : []),
   ]
   const data = [
     [0, ...int(WHERE), 0x0b, ...text(WHERE_TEXT)],
@@ -113,7 +119,7 @@ export function fixtureModule(o: FixtureOptions = {}): Uint8Array<ArrayBuffer> {
     0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     ...section(1, list(types)),
     ...section(2, list(imports)),
-    ...section(3, list([[0], [1], [2], ...(o.force ? [[5]] : [])])),
+    ...section(3, list([[0], [1], [2], ...(o.force ? [[5]] : []), ...(o.initialize ? [[0]] : [])])),
     ...section(5, list([[flags, ...leb(pages), ...(flags & 1 ? leb(Math.max(pages, 4096)) : [])]])),
     ...section(7, list(exports)),
     ...section(10, list(codes)),

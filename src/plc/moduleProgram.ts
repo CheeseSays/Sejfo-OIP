@@ -5,16 +5,17 @@
 //
 // The app owns the clock. A module's one time source is an import, and only a scan moves it.
 //
-// A module is a stranger's code. It reaches nothing but its own memory and the imports listed here, so what it can do
-// is never return, or ask for memory. The memory and the table are capped in the binary before it is compiled
-// (cappedModule). A module that never returns has to be ended from another thread, so `moduleProgram` is called only
-// on a worker that can be terminated (sim/plcThread.worker.ts). The page reads the manifest alone
-// (`moduleDeclarations`), which runs nothing.
+// A module is a stranger's code. It reaches nothing but its own memory, the imports listed here and WASI's fixed
+// answers (moduleWasi.ts), so what it can do is never return, or ask for memory. The memory and the table are capped
+// in the binary before it is compiled (cappedModule). A module that never returns has to be ended from another thread,
+// so `moduleProgram` is called only on a worker that can be terminated (sim/plcThread.worker.ts). The page reads the
+// manifest alone (`moduleDeclarations`), which runs nothing.
 
 import { wideValue, WATCH_KIND, type WatchLayout, type WatchRange } from '../core/watchTable'
 import { sha256HexOfBytes } from '../core/sha256'
 import { moduleBytes, moduleKey, type ProjectModule } from '../core/project/projectModule'
 import { WATCH_ARRAY_MAX } from './pou'
+import { moduleWasi, WASI_MODULE, WasiExit } from './moduleWasi'
 import type { CompiledProgram, NumberCells, ScalarType, TagPort, TagValue, TaskInfo, VarInfo, WatchPlan } from './types'
 
 /** One variable of the manifest that this app has a type for. */
@@ -576,9 +577,11 @@ interface Views {
   bytes: ArrayBuffer
   i8: Int8Array; u8: Uint8Array; i16: Int16Array; u16: Uint16Array; i32: Int32Array; u32: Uint32Array
   f32: Float32Array; f64: Float64Array; i64: BigInt64Array; u64: BigUint64Array
+  dv: DataView
 }
 const viewsOf = (b: ArrayBuffer): Views => ({
   bytes: b,
+  dv: new DataView(b),
   i8: new Int8Array(b), u8: new Uint8Array(b), i16: new Int16Array(b), u16: new Uint16Array(b), i32: new Int32Array(b), u32: new Uint32Array(b),
   f32: new Float32Array(b), f64: new Float64Array(b), i64: new BigInt64Array(b), u64: new BigUint64Array(b),
 })
@@ -622,11 +625,15 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     provided[n] = f
     provided[n + 'f'] = (...a) => Math.fround(f(...a))
   }
+  const wasi = moduleWasi({ memory: () => m.dv, now: () => now })
   const oip: Record<string, (...a: number[]) => unknown> = {}
+  const system: Record<string, (...a: (number | bigint)[]) => unknown> = {}
   for (const i of WebAssembly.Module.imports(compiled)) {
-    if (i.module !== 'oip' || i.kind !== 'function' || !Object.hasOwn(provided, i.name)) throw new ModuleError(`the module imports ${i.module}.${i.name}, which this app does not provide`)
-    oip[i.name] = provided[i.name]!
+    if (i.module === WASI_MODULE && i.kind === 'function') system[i.name] = wasi.provide(i.name)
+    else if (i.module !== 'oip' || i.kind !== 'function' || !Object.hasOwn(provided, i.name)) throw new ModuleError(`the module imports ${i.module}.${i.name}, which this app does not provide`)
+    else oip[i.name] = provided[i.name]!
   }
+  const importObject: WebAssembly.Imports = Object.keys(system).length > 0 ? { oip, [WASI_MODULE]: system } : { oip }
   const addrOf = (v: ModuleVar): number => v.at
 
   /** A new instance: the program as it was compiled, on new memory, its clock at zero. */
@@ -634,7 +641,7 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     now = 0n
     faulted = null
     clocks = new Array<bigint>(taskCount).fill(0n)
-    const ex = new WebAssembly.Instance(compiled, { oip }).exports as Record<string, unknown>
+    const ex = new WebAssembly.Instance(compiled, importObject).exports as Record<string, unknown>
     const fn = (name: string): ((...a: number[]) => unknown) => {
       const f = ex[name]
       if (typeof f !== 'function') throw new ModuleError(`the module does not export ${name}`)
@@ -642,6 +649,9 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     }
     if (!(ex.memory instanceof WebAssembly.Memory)) throw new ModuleError('the module does not export its memory')
     m = viewsOf(ex.memory.buffer as ArrayBuffer)
+    wasi.reset()
+    // a WASI reactor sets up its runtime here, before any other export may be called
+    if (typeof ex._initialize === 'function') startCall(ex._initialize as () => unknown)
     const version = fn('oip_interface')()
     if (version !== CONTROLLER_INTERFACE) throw new ModuleError(`the module is for interface version ${String(version)}; this app runs version ${CONTROLLER_INTERFACE}`)
     edges = plc.manifest.tasks.map(() => false)
@@ -654,7 +664,22 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     held = []
     told = []
     untold = false
-    fn('oip_init')()
+    startCall(fn('oip_init'))
+  }
+  /** What a module's code threw, as its fault, with the first line it wrote while it ran. */
+  const faultOf = (e: unknown): Error => {
+    if (e instanceof ModuleFault) return e
+    const said = wasi.said()
+    const what = e instanceof WasiExit ? e.message : `the program stopped: ${e instanceof Error ? e.message : String(e)}`
+    return new ModuleFault(said === '' ? what : `${what} (${said})`)
+  }
+  const startCall = (f: () => unknown): void => {
+    wasi.mark()
+    try {
+      f()
+    } catch (e) {
+      throw faultOf(e)
+    }
   }
   start()
 
@@ -908,10 +933,11 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
       if (!ran[index]) return
     }
     try {
+      wasi.mark()
       if (untold) tell()
       runTask(index)
     } catch (e) {
-      faulted = e instanceof ModuleFault ? e : new ModuleFault(`the program stopped: ${e instanceof Error ? e.message : String(e)}`)
+      faulted = faultOf(e)
       throw faulted
     }
   }

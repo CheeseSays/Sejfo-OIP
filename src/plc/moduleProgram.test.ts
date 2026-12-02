@@ -101,6 +101,39 @@ describe('a program compiled outside the app', () => {
   })
 })
 
+describe('a module built on WASI', () => {
+  it('runs, with ENOSYS for what WASI has no fixed answer for', () => {
+    const p = moduleProgram(plc({ imports: 'path_open', importFrom: 'wasi_snapshot_preview1' }))
+    p.setInput('L1.Mode', 5)
+    p.scanTask(0, 0.01)
+    p.scanTask(0, 0.01)
+    expect(p.get('L1.Count')).toBe(2)
+  })
+
+  it('is set up by its _initialize before oip_init, on every start', () => {
+    const p = moduleProgram(plc({ initialize: true }))
+    expect(p.get('L1.Count')).toBe(100)
+    p.scanTask(0, 0.01)
+    p.restart!()
+    expect(p.get('L1.Count')).toBe(100)
+  })
+
+  it('faults when it ends itself, until it restarts', () => {
+    const p = moduleProgram(plc({ imports: 'proc_exit', importFrom: 'wasi_snapshot_preview1' }))
+    p.setInput('L1.Mode', 5)
+    expect(() => p.scanTask(0, 0.01)).toThrow(/the program ended with exit code 0/)
+    p.setInput('L1.Mode', 0)
+    expect(() => p.scanTask(0, 0.01)).toThrow(ModuleFault)
+    p.restart!()
+    p.scanTask(0, 0.01)
+    expect(p.get('L1.Count')).toBe(1)
+  })
+
+  it('is refused another system interface', () => {
+    expect(() => moduleProgram(plc({ imports: 'fd_write', importFrom: 'wasi_unstable' }))).toThrow(/imports wasi_unstable\.fd_write/)
+  })
+})
+
 describe('what a module may not do', () => {
   it('grow its memory, whether or not it declared a most', () => {
     for (const memoryFlags of [0, 1]) {

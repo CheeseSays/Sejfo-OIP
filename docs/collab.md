@@ -103,37 +103,11 @@ piece is open source and can be self-hosted.
   The one path a live switch cannot close is a mounted ST editor. It writes its text into the
   shared `Y.Text` directly and reads view-only only when it mounts. Text is the one thing an older
   build cannot damage.
-- **Shared, but gated:** the code in those packages. A part's behavior is JavaScript, and it runs
-  in the part sandbox (SES lockdown + Compartments, [part-sandbox.md](./part-sandbox.md)). The
-  code-trust gate (`src/collab/codeTrust.ts`, applied in `bridge.ts` and the room boot in
-  `main.tsx`) decides whether a room's code runs at all. A package reaches the store only in an
-  admitted form: its data as the room holds it, and its code only if that code is trusted or the
-  room's code is allowed to run. Trusted without asking: any shipped version of this app's own
-  parts (matched by SHA-256 against every released version, `src/editor/parts/shippedBehaviors.ts`), and
-  code this browser wrote into a room (remembered by fingerprint). Held code keeps its params and
-  rig but runs a stand-in (its earlier version, else the built-in of the same id, else nothing).
-  The stand-in is in both the registry and the scene's embedded copies, which the sim falls back
-  to. What happens to the rest depends on where the editor runs
-  ([part-sandbox.md, Rooms](./part-sandbox.md#rooms)):
-  - **Where the part sandbox is on** (lockdown succeeded, in a browser or the desktop): the room's
-    code runs by default, with nothing shown.
-  - **Where lockdown failed:** the code is held until allowed. The
-    prompt asks once per room. Allowing it is remembered per server doc name and covers the
-    room's later code too.
-  - **Safe opens** hold the foreign code for one open even where it would run. That happens with
-    `&nocode` in the link, or automatically when the last open of this room never finished (it
-    froze or crashed the page; `codeTrust.ts` `markRoomOpening`), so a room with a hostile part
-    stays openable.
-
-  Viewers are gated the same as editors. Writes from a client never publish a stand-in as a part's code
-  (`PackageGate.docForm`). **A file exported while code is held carries the stand-in**, because
-  nothing downstream is ever handed the author's source, and an export is downstream. The
-  stand-in explains itself in a comment (`INERT_BEHAVIOR`), and the export names the parts that went
-  out without their code (`noticeHeldCodeInExport`, on Export Project, the only export).
-  Putting the real code in the file instead would defeat the gate. A scene file opened solo has no
-  room and no prompt, so it would run the code that was refused here. Allow the room's code first if
-  you want a file that runs. Gated by `e2e/verify-collab-code-trust.mjs`, which uses a real escape
-  from the part guards and checks that it fires only after "Allow".
+- **Shared:** the code in those packages. A part's behavior is JavaScript. It runs in the part sandbox
+  (SES lockdown + Compartments), for viewers and editors alike, with nothing asked. Where the sandbox
+  could not start, no shared project opens ([part-sandbox.md, Rooms](./part-sandbox.md#rooms)). Gated
+  by `e2e/verify-collab-code-trust.mjs`, which uses a real escape from the part guards and checks that
+  it does not get out.
 - **Presence (ephemeral, not persisted):** cursors, selections, live drag poses, pilot-mode
   avatars, "running a preview" state, and the behavior-editor soft lock.
 - **Local:** the **running simulation**. Each user runs their own sim from the shared scene.

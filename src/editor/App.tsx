@@ -63,7 +63,6 @@ import { AutosaveBanner } from './components/AutosaveBanner'
 import { UnopenedProjectBanner } from './components/UnopenedProjectBanner'
 import { OtherTabBanner } from './components/OtherTabBanner'
 import { NewerBuildBanner } from './components/NewerBuildBanner'
-import { RoomCodePrompt } from './components/RoomCodePrompt'
 import { RoomModulePrompt } from './components/RoomModulePrompt'
 import { NameDialogHost } from './components/NameDialog'
 import { PartChangeDialogHost } from './components/PartChangeDialog'
@@ -1627,8 +1626,7 @@ export function App({ store, sim }: AppProps) {
       <NameDialogHost />
       <PartChangeDialogHost />
       {exportChoices && <ExportProjectDialog store={store} project={exportChoices} onClose={() => setExportChoices(null)} />}
-      {/* in a room: asks before other people's part code runs here (the gate already holds it back) */}
-      <RoomCodePrompt parts={state.scene.parts} />
+      {/* in a room: asks before someone else's compiled program runs here */}
       <RoomModulePrompt held={state.plcModuleHeld} />
       {/* sticky "autosave is failing" warning (usually localStorage quota, e.g. a large imported model) - or,
           while a stored project could not be opened, the banner that explains THAT refusal and its way out */}

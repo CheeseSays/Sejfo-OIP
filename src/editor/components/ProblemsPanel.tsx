@@ -23,9 +23,7 @@
  */
 import { plcModuleOf } from '../program/plcModule'
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import type { HeldPackage } from '../../collab/codeTrust'
 import { onRoomAssetsArriving, roomAssetsArriving } from '../../collab/roomAssets'
-import { getRoomCodeGate } from '../../collab/session'
 import { allPartDiagnostics, partDiagnosticsOverflowed, partDiagnosticsRev, subscribePartDiagnostics } from '../../core/parts/partDiagnostics'
 import type { EditorController } from '../controller'
 import type { EditorState, EditorStore } from '../store/store'
@@ -72,10 +70,6 @@ function useSettled<T>(value: T, ms: number): T {
   return settled
 }
 
-const NONE_HELD: readonly HeldPackage[] = []
-const noSubscribe = (): (() => void) => () => {}
-const noneHeld = (): readonly HeldPackage[] => NONE_HELD
-
 /** What clicking a row does, for its tooltip; null when it has nowhere to go. */
 function rowAction(p: Problem): string | null {
   if (p.offset !== undefined) return t(M.goToLine)
@@ -94,9 +88,6 @@ export function ProblemsPanel({ store, state, controller }: ProblemsPanelProps) 
   // the program as the checks see it: everything below reads this, not state.stProgram, so the rows,
   // their offsets and the fault match all describe one text
   const program = useSettled(state.stProgram, PROGRAM_CHECK_DELAY_MS)
-  // a collab room's part code this browser has not allowed: runtime rows then describe a stand-in (collab/codeTrust.ts)
-  const gate = getRoomCodeGate()
-  const held = useSyncExternalStore(gate?.subscribe ?? noSubscribe, gate?.getHeld ?? noneHeld)
   // a room's models still on their way: the parts whose package waits for one are not checked yet, and the note says so
   const packagesArriving = useSyncExternalStore(onRoomAssetsArriving, roomAssetsArriving)
   // the program's last runtime fault, kept past Stop by the controller; shown only while the program still reads as it
@@ -130,7 +121,6 @@ export function ProblemsPanel({ store, state, controller }: ProblemsPanelProps) 
         packageNames: Object.fromEntries([...state.userPackages, ...state.bundledPackages].map((p) => [p.id, p.name])),
         stepHz: state.simHz,
         runtimeOverflowed: partDiagnosticsOverflowed(),
-        heldCode: held.length,
         packagesArriving,
         externalPlc,
         namedPlcs,
@@ -138,7 +128,7 @@ export function ProblemsPanel({ store, state, controller }: ProblemsPanelProps) 
         plcFault,
         tests,
       }) satisfies Omit<ProblemsInput, 'controller'>,
-    [state.scene, program, state.stDialect, module, moduleProblem, state.packageBuildErrors, state.userPackages, state.bundledPackages, state.simHz, diagnosticsRev, held, packagesArriving, externalPlc, namedPlcs, state.externalPlc.mainName, plcFault, tests],
+    [state.scene, program, state.stDialect, module, moduleProblem, state.packageBuildErrors, state.userPackages, state.bundledPackages, state.simHz, diagnosticsRev, packagesArriving, externalPlc, namedPlcs, state.externalPlc.mainName, plcFault, tests],
   )
   // What the program says is worked out in a worker (program/programWorkerClient.ts): checking and compiling it reads
   // all of it, and this runs at every pause in typing and every scene edit. The last report stays up until the next

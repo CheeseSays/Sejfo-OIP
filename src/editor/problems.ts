@@ -105,8 +105,6 @@ export interface ProblemsInput {
   // What the checks above cannot see, each only for its coverage note (rule 2 in the header). Absent = none.
   /** the runtime diagnostics store stopped recording new entries at its cap (partDiagnosticsOverflowed) */
   readonly runtimeOverflowed?: boolean
-  /** part types from a collab room whose own code is held back, so a stand-in runs in their place */
-  readonly heldCode?: number
   /** a room's models are still being fetched, and a package waiting for one is not loaded yet (collab/roomAssets.ts) */
   readonly packagesArriving?: boolean
   /** Play serves the scene to an external PLC, so the program in this app is not what runs */
@@ -553,14 +551,6 @@ export function collectProblems(input: ProblemsInput, known?: ProgramFacts): Pro
 
   // what nothing above could look at
   if (input.runtimeOverflowed) notes.push('Part runtime problems stopped being recorded after the first 200, so some may be missing here.')
-  const held = input.heldCode ?? 0
-  if (held > 0) {
-    notes.push(
-      held === 1
-        ? '1 part type in this shared project is blocked from running its own code, so its runtime problems come from the stand-in that runs instead.'
-        : `${held} part types in this shared project are blocked from running their own code, so their runtime problems come from the stand-ins that run instead.`,
-    )
-  }
   if (input.externalPlc) notes.push('An external PLC runs the logic when you press Play, so the program checks above are about the program in this app, which does not run.')
 
   problems.sort((a, b) => {

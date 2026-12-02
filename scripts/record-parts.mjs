@@ -4,12 +4,11 @@
 //
 //   1. npm run build-parts            build the parts from their sources (their behavior.ts and rig.json are OUTPUT)
 //   2. bake-part-assets.mjs           re-bake a part's model or texture, only when its source or the optimizer changed
-//   3. shipped-behaviors.mjs          record the new behavior hashes, so older rooms still recognise the app's own code
-//   4. part-corpus.mjs                add the new part versions to test-corpus/, the record every later build must load
-//   5. gen-thumbnails.mjs --stale     re-render the catalog pictures of the parts whose sources changed
+//   3. part-corpus.mjs                add the new part versions to test-corpus/, the record every later build must load
+//   4. gen-thumbnails.mjs --stale     re-render the catalog pictures of the parts whose sources changed
 //
 // Each step is append-only or idempotent, so running it with nothing changed changes nothing. Without these, the unit
-// tests that guard them (shippedBehaviors, partCorpus, shippedAssets, thumbnailSources) fail and name the script to
+// tests that guard them (partCorpus, shippedAssets, thumbnailSources) fail and name the script to
 // run.
 //
 //   npm run parts:record
@@ -33,7 +32,6 @@ step('build the parts', 'npm run build-parts')
 console.log('\n=== part assets')
 if (run('node scripts/bake-part-assets.mjs --check')) console.log('part assets are current')
 else step('bake part assets', 'node scripts/bake-part-assets.mjs')
-step('record shipped behavior hashes', 'node scripts/shipped-behaviors.mjs')
 step('add new part versions to the corpus', 'node scripts/part-corpus.mjs')
 // rendering starts a dev server and a browser, so only when a part's picture is out of date
 console.log('\n=== part thumbnails')

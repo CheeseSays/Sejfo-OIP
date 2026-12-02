@@ -38,7 +38,7 @@ import { isZipData, oipBytesToProject, projectToOipBytes } from '../../core/proj
 import { bakePart } from '../parts/bakePart'
 import { bundledPartById } from '../parts/bundledExamples'
 import type { ProjectModule } from '../../core/project/projectModule'
-import { noticeHeldCodeInExport } from './sceneFile'
+import { noticeLeftOutOfExport } from './sceneFile'
 // the legacy single-key program buffer, read only by the one-time migration below
 import { readStProgram, readStScanMs } from '../program/stProgram'
 import type { EditorStore } from '../store/store'
@@ -840,8 +840,8 @@ export async function downloadProject(store: EditorStore, leaveOut: ExportLeaveO
   await warmShippedAssets(project.packages ?? [])
   const bytes = await projectToOipBytes(project, FOLDER_OPTIONS)
   saveBlob(new Blob([bytes as BlobPart], { type: 'application/zip' }), `${fileStem(project.name)}.oip`)
-  // the library travels in the .oip too, so a room's held code is left out of this one the same way
-  noticeHeldCodeInExport(store)
+  // in a room, say what of it this file left out
+  noticeLeftOutOfExport(store)
 }
 
 /**

@@ -525,7 +525,7 @@ const GATES = [
   },
   {
     script: 'verify-collab-code-trust.mjs',
-    why: "the part sandbox end to end (docs/part-sandbox.md): a room hands everyone its custom parts' code, so a stranger's part must RUN (its display plate says so) while its classic escape stays inside, on the main thread AND the sim worker, for an editor and a view-link viewer alike; and Block must hold the code after a reload, Allow must undo it. Every unit test of the sandbox runs in node - this is the only proof the real page and worker lock down and that a real collab server's packages go through the gate. Stands up its own collab server",
+    why: "the part sandbox end to end (docs/part-sandbox.md): a room hands everyone its custom parts' code, so a stranger's part must RUN (its display plate says so) while its classic escape stays inside, on the main thread AND the sim worker, for an editor and a view-link viewer alike; and a page without the sandbox must open no room at all and say so. Every unit test of the sandbox runs in node - this is the only proof the real page and worker lock down. Stands up its own collab server",
   },
   {
     script: 'verify-plc-force.mjs',

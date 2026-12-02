@@ -5,7 +5,6 @@ import { definitionsUsedBy } from '../core/parts/partPackage'
 import { sameController, type Controller } from '../core/controller'
 import { carryCargoPose, carryingAncestor, cargoPoseOf, isCargoPart, sameCargoPose, withCargoPose } from '../core/frame'
 import { getPackage } from '../core/parts/partRegistry'
-import { PackageGate } from './codeTrust'
 import { applySceneDiff } from './diff'
 import { onRoomAssetsArrived } from './roomAssets'
 import { ModuleGate } from './moduleTrust'
@@ -362,7 +361,6 @@ export class CollabBridge {
   // deep observer on the packages map: a peer's authored/edited custom-part package (geometry + behavior)
   private readonly packagesObserver: (events: Array<Y.YEvent<Y.AbstractType<unknown>>>, txn: Y.Transaction) => void
   private readonly unsubAssets: () => void
-  private readonly unsubGate: () => void
   // observer on the shared edit feed - fires for local AND remote appends (both update the History dock)
   private readonly feedObserver: () => void
   // observers on the shared PLC program (its Y.Text) and its scan time (a `meta` key). Both flow
@@ -389,9 +387,6 @@ export class CollabBridge {
     readOnly = false,
     // the local display name stamped onto feed events at write time (defaults keep tests terse)
     private readonly getActor: () => string = () => 'Someone',
-    // decides whose part CODE may run here (see codeTrust.ts). Every package the doc hands the store goes
-    // through it. The default trusts no code but this client's own, so a caller that omits it gets the safe behaviour.
-    private readonly gate: PackageGate = new PackageGate(),
     // this build's stamp (vite.config.ts __BUILD_TIME__): given, an editor claims the room for its build and goes
     // view-only when a newer build has claimed it (see ROOM_BUILD_META). Absent (tests, a build without git), no check.
     build?: number,
@@ -445,7 +440,6 @@ export class CollabBridge {
 
     // doc -> store for custom-part PACKAGES (geometry + behavior script). Set up regardless of readOnly:
     // a viewer must still receive peers' authored parts to render them. Ignores our own (LOCAL_ORIGIN) writes.
-    // A package arrives ADMITTED: its code only if this client trusts it (codeTrust.ts), viewers included.
     this.packagesObserver = (_events, txn): void => {
       if (txn.origin === LOCAL_ORIGIN) {
         this.lastEdited = editedPackageIds(this.ydoc) // our own part is a delete to notice later, our own delete not news
@@ -455,17 +449,6 @@ export class CollabBridge {
     }
     packagesMap(ydoc).observeDeep(this.packagesObserver)
     this.syncPackagesFromDoc() // adopt any packages already in the doc at join time
-
-    // The user allowed the room's code: register what was held, then re-materialize the scene so its embedded
-    // packages carry the real code too (the sim reads those when the registry lacks one).
-    let trusted = gate.trusted
-    this.unsubGate = gate.subscribe(() => {
-      if (trusted || !gate.trusted) return
-      trusted = true
-      this.docSceneCache = null
-      this.syncPackagesFromDoc()
-      this.applyDisplay(true)
-    })
 
     // A package whose model was not here yet was left out of the room's read (roomAssets.ts); when the bytes land,
     // read the packages and the scene again so its parts appear.
@@ -642,14 +625,8 @@ export class CollabBridge {
 
   /** store -> doc: write one committed package (only its changed fields). LOCAL_ORIGIN so we ignore the echo. */
   private pushPackage(pkg: PartPackage): void {
-    // A held package's stand-in code is swapped back for its author's, so a data edit made here can't erase it.
-    const out = this.gate.docForm(pkg)
-    // Code this client AUTHORED (a new part, or a script it changed) is its own from now on, so a peer's later copy
-    // of it is nothing new to trust. A data edit re-sends code someone else wrote, which stays theirs.
-    const inRoom = packagesMap(this.ydoc).get(pkg.id)?.get('behavior')
-    if (out === pkg && pkg.behavior !== inRoom) this.gate.noteOwn(pkg.behavior)
     // an edit, not a snapshot: for a built-in part it is a fork, and must win over every peer's own copy
-    this.ydoc.transact(() => writePackage(packagesMap(this.ydoc), out, { edited: true }), LOCAL_ORIGIN)
+    this.ydoc.transact(() => writePackage(packagesMap(this.ydoc), pkg, { edited: true }), LOCAL_ORIGIN)
   }
 
   /**
@@ -722,25 +699,21 @@ export class CollabBridge {
     for (const pkg of definitionsUsedBy(scene.parts, getPackage)) {
       const id = pkg.id
       if (map.has(id)) continue
-      const out = this.gate.docForm(pkg) // never a held package's stand-in
-      // a part this client brought (its project's parts, a parts folder), not a room package it is restoring
-      if (out === pkg && !this.gate.cameFromRoom(id)) this.gate.noteOwn(pkg.behavior)
       // a part from this client's own library (authored, or a built-in it forked) is an edit; anything else placed
       // here is a snapshot, which a peer's own copy of a built-in beats
       const mine = this.store.getState().userPackages?.some((u) => u.id === id) ?? false
-      writePackage(map, out, { edited: mine })
+      writePackage(map, pkg, { edited: mine })
     }
   }
 
   /**
-   * doc -> store: register the packages whose ADMITTED form actually differs from what's registered locally. The
+   * doc -> store: register the packages that actually differ from what's registered locally. The
    * id-keyed JSON compare keeps a peer's no-op or our own already-applied change from re-registering (which
    * would needlessly rebuild every instance's visual), and guarantees convergence - once applied, the
-   * registry holds the exact object we compared against, so the next observation is a no-op. Comparing the
-   * admitted form (not the doc's) is what keeps a held package from re-registering on every observation.
+   * registry holds the exact object we compared against, so the next observation is a no-op.
    */
   private syncPackagesFromDoc(): void {
-    const changed = this.gate.review(readPackages(this.ydoc)).filter((p) => {
+    const changed = readPackages(this.ydoc).filter((p) => {
       const cur = getPackage(p.id)
       return cur === undefined || JSON.stringify(cur) !== JSON.stringify(p)
     })
@@ -848,9 +821,9 @@ export class CollabBridge {
     })
   }
 
-  /** the committed scene as the doc holds it (its embedded packages admitted), decoded at most once per doc change */
+  /** the committed scene as the doc holds it, decoded at most once per doc change */
   private docScene(): SceneJSON {
-    if (this.docSceneCache === null) this.docSceneCache = this.gate.admitScene(docToScene(this.ydoc))
+    if (this.docSceneCache === null) this.docSceneCache = docToScene(this.ydoc)
     return this.docSceneCache
   }
 
@@ -894,7 +867,6 @@ export class CollabBridge {
     if (this.presenceRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.presenceRaf)
     this.ydoc.off('afterTransaction', this.afterTxn)
     packagesMap(this.ydoc).unobserveDeep(this.packagesObserver)
-    this.unsubGate()
     this.unsubAssets()
     this.unsubModules()
     eventsArray(this.ydoc).unobserve(this.feedObserver)

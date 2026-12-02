@@ -21,7 +21,8 @@ export type MainToWorker =
   // change applies on the next start; a mid-run change would make one run two different machines.
   // deferStepping: build the world but don't start the loop; the caller sends 'beginStepping' once it has
   // finished furnishing it (see that message).
-  | { type: 'start'; scene: SceneJSON; hz: SimRate; deferStepping?: boolean }
+  // sandboxed: the page confines part code (core/parts/partSandbox.ts), so a worker that cannot refuses the run
+  | { type: 'start'; scene: SceneJSON; hz: SimRate; deferStepping?: boolean; sandboxed?: boolean }
   // Release a world started with `deferStepping`. The frame-1 problem it exists for: 'setDrivenTags' and
   // 'runProgram' are posted after 'start', so a world that began stepping on arrival would run its first
   // behavior tick with an empty driven set, and every comms part reading `tagDriven(tag) ? readTag(tag) :

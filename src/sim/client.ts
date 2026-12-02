@@ -1,6 +1,7 @@
 import type { BoxFrame } from '../core/frame'
 import { FlowFactLog } from '../core/flow/flowFactLog'
 import { clearPartDiagnostics, notePartDiagnosticsDropped, reportPartDiagnostic } from '../core/parts/partDiagnostics'
+import { partSandboxActive } from '../core/parts/partSandbox'
 import { PART_CALL_BEACON_BYTES, readPartCallBeacon } from '../core/parts/partScript'
 import { DEFAULT_SIM_HZ } from '../core/types'
 import { markKeySet } from '../core/watchKeys'
@@ -253,7 +254,7 @@ export class SimClient {
     this.clock.reset()
     this.ensureWorker()
     this.lastSent = scene
-    this.post({ type: 'start', scene, hz, deferStepping: opts?.deferStepping })
+    this.post({ type: 'start', scene, hz, deferStepping: opts?.deferStepping, sandboxed: partSandboxActive() })
     this.armWatchdog()
   }
 

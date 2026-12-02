@@ -2,7 +2,6 @@ import type { ModuleGate } from './moduleTrust'
 import type { HocuspocusProvider } from '@hocuspocus/provider'
 import type { Text as YText } from 'yjs'
 import type { Extension } from '@codemirror/state'
-import type { PackageGate } from './codeTrust'
 
 /**
  * A tiny external store (useSyncExternalStore-shaped) holding the live collaboration state
@@ -266,45 +265,17 @@ export function getCollabContext(): CollabContext | null {
   return context
 }
 
-// --- the room's code trust gate (codeTrust.ts) ---
-
-let codeGate: PackageGate | null = null
-
-/** how this room treats code someone else wrote: run it in the part sandbox, or hold it until allowed */
-export interface RoomCodeMode {
-  /** true: the part sandbox is on (core/parts/partSandbox.ts), so room code runs by default */
-  sandboxed: boolean
-  /** the server doc name, the key an Allow is remembered under (codeTrust.ts) */
-  docName: string
-  /** why this open holds other people's code even though the room would run it: the link said `?nocode`, or the
-   *  last open never finished (codeTrust.ts roomOpenDidNotFinish). Null: an ordinary open. */
-  safe?: 'link' | 'recovered' | null
-}
-let codeMode: RoomCodeMode | null = null
-
-/** set by the room boot; the join prompt and the behavior editor read it (null solo: nothing is ever held) */
-export function setRoomCodeGate(gate: PackageGate | null, mode: RoomCodeMode | null = null): void {
-  codeGate = gate
-  codeMode = gate ? mode : null
-}
+// --- whether the room's compiled program may run here (moduleTrust.ts) ---
 
 let moduleGate: ModuleGate | null = null
 
-/** set by the room boot, beside the code gate; the prompt that allows a room's compiled program reads it */
+/** set by the room boot; the prompt that allows a room's compiled program reads it */
 export function setRoomModuleGate(gate: ModuleGate | null): void {
   moduleGate = gate
 }
 
 export function getRoomModuleGate(): ModuleGate | null {
   return moduleGate
-}
-
-export function getRoomCodeGate(): PackageGate | null {
-  return codeGate
-}
-
-export function getRoomCodeMode(): RoomCodeMode | null {
-  return codeMode
 }
 
 // The room's shared program is not read from here: the Y.Text is mirrored into store state by the

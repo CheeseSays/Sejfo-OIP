@@ -875,14 +875,14 @@ describe('the room build check', () => {
   }
   const OLD = 1_700_000_000
   const NEW = 1_800_000_000
-  const editor = (store: BridgeStore, doc: Y.Doc, build: number) => new CollabBridge(store, doc, undefined, false, undefined, undefined, build)
+  const editor = (store: BridgeStore, doc: Y.Doc, build: number) => new CollabBridge(store, doc, undefined, false, undefined, build)
 
   it('an editor claims an unclaimed room for its build; a viewer never does', () => {
     const doc = new Y.Doc()
     editor(buildStore(doc).store, doc, OLD).destroy()
     expect(readRoomBuild(doc)).toBe(OLD)
     const viewed = new Y.Doc()
-    new CollabBridge(buildStore(viewed).store, viewed, undefined, true, undefined, undefined, NEW).destroy()
+    new CollabBridge(buildStore(viewed).store, viewed, undefined, true, undefined, NEW).destroy()
     expect(readRoomBuild(viewed)).toBeUndefined()
   })
 

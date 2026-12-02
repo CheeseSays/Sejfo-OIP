@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { CollabBridge } from '../collab/bridge'
-import { forgetTrustedRooms } from '../collab/codeTrust'
-import { ModuleGate } from '../collab/moduleTrust'
+import { forgetAllowedModules, ModuleGate } from '../collab/moduleTrust'
 import { seedIfEmpty } from '../collab/provider'
 import { metaMap, PLC_MODULE_META, readPlcModule, writePlcModule } from '../collab/schema'
 import { projectModule, moduleKey, type ProjectModule } from '../core/project/projectModule'
@@ -16,7 +15,7 @@ import { noteSharedProject, startWriteBack } from './project/sharedProject'
 import { plcModuleOf } from './program/plcModule'
 import { EditorStore } from './store/store'
 
-// A room's compiled program from a joining client's side. The peer is raw document writes, as in roomCodeTrust.test.ts.
+// A room's compiled program from a joining client's side. The peer is raw document writes.
 
 const made = (name: string, o: FixtureOptions = {}, more: object = {}): ProjectModule => projectModule(name, fixtureModule(o), { ...fixtureManifest(sha256HexOfBytes(fixtureModule(o))), ...more })
 const good = (name = 'line'): ProjectModule => made(name)
@@ -36,7 +35,7 @@ function join(doc: Y.Doc, gate = new ModuleGate(ROOM), readOnly = false): Editor
   const store = new EditorStore()
   store.setCollabMode(true)
   if (readOnly) store.setReadOnly(true)
-  new CollabBridge(store, doc, undefined, readOnly, () => 'Me', undefined, undefined, gate)
+  new CollabBridge(store, doc, undefined, readOnly, () => 'Me', undefined, gate)
   return store
 }
 const peerPuts = (doc: Y.Doc, m: ProjectModule | null): void => writePlcModule(doc, m, 'remote')
@@ -81,7 +80,6 @@ describe("a room's compiled program", () => {
     expect(plcModuleOf(store.getState())?.state).toBe('ready')
     expect(join(doc).getState().plcModule).not.toBeNull()
     expect(join(doc, new ModuleGate('r-other')).getState().plcModule).toBeNull()
-    expect(join(doc, new ModuleGate(ROOM, true)).getState().plcModule).toBeNull() // a ?nocode open
   })
 
   it('asks again when it is replaced, even under the same name, and when only its manifest is', () => {
@@ -107,7 +105,7 @@ describe("a room's compiled program", () => {
     expect(readPlcModule(doc).state).toBe('here')
     expect(store.getState().plcModule).not.toBeNull()
     expect(join(doc).getState().plcModule).toEqual(good())
-    forgetTrustedRooms() // takes back answers, and this was not one
+    forgetAllowedModules() // takes back answers, and this was not one
     expect(join(doc).getState().plcModule).toEqual(good())
   })
 
@@ -116,7 +114,7 @@ describe("a room's compiled program", () => {
     peerPuts(doc, good())
     new ModuleGate(ROOM).allow(moduleKey(good()))
     expect(join(doc).getState().plcModule).not.toBeNull()
-    forgetTrustedRooms()
+    forgetAllowedModules()
     expect(join(doc).getState().plcModule).toBeNull()
   })
 

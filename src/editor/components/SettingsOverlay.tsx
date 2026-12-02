@@ -31,7 +31,7 @@ import {
   type RendererPref,
   type ShadowQuality,
 } from '../../render/quality'
-import { forgetTrustedRooms, trustedRoomCount } from '../../collab/codeTrust'
+import { allowedModuleCount, forgetAllowedModules } from '../../collab/moduleTrust'
 import { getDisplayName, setDisplayName } from '../../collab/session'
 import { appearancePref, setAppearancePref, type Appearance } from '../appearance'
 import { browserLanguage, languagePref, ownLanguageName, setLanguagePref, translatorSupported, type LanguagePref } from '../autoTranslate'
@@ -116,10 +116,10 @@ const M = defineMessages('settings', {
   collabServerHint: "where the rooms you start are kept, as ws:// or wss://; empty uses the Open Industry Project's server. Links you share name it.",
   collabServerBad: 'not a ws:// or wss:// address, so the default server stays',
   namePlaceholder: 'shown to collaborators',
-  trustedRooms: 'Shared projects allowed to run part code',
-  trustedHint: {
-    one: '{count} shared project; a forgotten one asks again when next opened',
-    other: '{count} shared projects; a forgotten one asks again when next opened',
+  allowedPrograms: 'Compiled programs allowed in shared projects',
+  allowedHint: {
+    one: '{count} program; a forgotten one asks again when its shared project is next opened',
+    other: '{count} programs; a forgotten one asks again when its shared project is next opened',
   },
   forgetAll: 'Forget all',
   partLibraries: 'Part libraries',
@@ -486,18 +486,17 @@ function PreferencesSection({ store, state }: { store: EditorStore; state: Edito
 }
 
 /**
- * Who you are in a room, and what this browser has decided about rooms' part code.
+ * Who you are in a room, and what this browser has allowed rooms to run.
  *
  * The name is also in the Share popover, but that popover is not offered on a view link, so this is where someone
- * watching a room sets a name instead of the default animal. The trust answers ("allow this room's code") are
- * remembered for good, and a security decision needs a way to take it back; this is it. They are shown as counts
- * because a room's stored name is a hash of its secret (codeTrust.ts). Only a browser where the part sandbox could
- * not start stores an answer, so the row shows only when there is one.
+ * watching a room sets a name instead of the default animal. An allowed compiled program (moduleTrust.ts) is
+ * remembered for good, and a security decision needs a way to take it back; this is it. They are shown as a count
+ * because they are stored as hashes. The row shows only when there is one.
  */
 function LiveEditingGroup(): ReactElement {
-  const [trusted, setTrusted] = useState(() => trustedRoomCount())
+  const [allowed, setAllowed] = useState(() => allowedModuleCount())
   // decided once per open, so Forget all greys the button out instead of removing the row under the pointer
-  const [listTrusted] = useState(trusted > 0)
+  const [listAllowed] = useState(allowed > 0)
   const [serverBad, setServerBad] = useState(false)
   return (
     <section className="settings-group">
@@ -536,16 +535,16 @@ function LiveEditingGroup(): ReactElement {
           }}
         />
       </Row>
-      {listTrusted && (
-        <Row label={t(M.trustedRooms)} hint={t(M.trustedHint, { count: trusted })}>
+      {listAllowed && (
+        <Row label={t(M.allowedPrograms)} hint={t(M.allowedHint, { count: allowed })}>
           <button
             type="button"
             className="setting-button"
-            data-testid="setting-forget-trusted"
-            disabled={trusted === 0}
+            data-testid="setting-forget-allowed"
+            disabled={allowed === 0}
             onClick={() => {
-              forgetTrustedRooms()
-              setTrusted(trustedRoomCount())
+              forgetAllowedModules()
+              setAllowed(allowedModuleCount())
             }}
           >
             {t(M.forgetAll)}

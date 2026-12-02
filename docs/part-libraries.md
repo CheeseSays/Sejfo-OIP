@@ -102,8 +102,7 @@ part and signs the index.
 - `oip.community` ("Community"): the listed library, built from the parts repository and in
   `OFFICIAL_PART_LIBRARIES`.
 
-Known limits: the app has no offline starter set of parts. Rooms recognise first-party code by
-`shippedBehaviorHashes`, not by a library's signature.
+Known limits: the app has no offline starter set of parts.
 
 ## Why libraries
 

@@ -2,7 +2,7 @@
 // request.
 //
 // Every path-taking channel (project:write, project:readAt, parts:list, parts:openScript, ...) takes a path from the
-// page. A page can run part code from a collab room (src/collab/codeTrust.ts), and a path is all it takes to write a
+// page. A page can run part code from a collab room (docs/part-sandbox.md), and a path is all it takes to write a
 // file anywhere the user can (a Startup folder runs it at the next login). So main keeps its own list of folders the
 // user chose, and refuses any path outside them. It learns them only from things main saw itself: a native picker, a
 // folder main created, a folder named on the command line, Open Recent, the managed parts folder.

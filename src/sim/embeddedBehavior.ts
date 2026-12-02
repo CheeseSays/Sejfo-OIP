@@ -393,10 +393,8 @@ export function create(source: string, paramsJson = '{}', jointsJson?: string, a
     // The one eval chokepoint for part code lives in core/parts/partScript.ts, shared with the render/headless
     // geometry evaluator so the two can never drift: the determinism scan rejects Date/Math.random/fetch
     // before the source runs, shadowed-global shims catch what the scan can't see, and each create() runs
-    // a fresh top level so module-level closures stay instance-isolated. In-process here, which is not
-    // isolation: running the identical bundle inside QuickJS (a bare host has no globals to reach) is the
-    // unbuilt tier that would make shared parts safe to run. Until then, a room holds peers' part code
-    // back until the user allows it (collab/codeTrust.ts), and SECURITY.md says what that leaves open.
+    // a fresh top level so module-level closures stay instance-isolated. What
+    // isolates a stranger's part is the sandbox it compiles in (docs/part-sandbox.md).
     const { def: captured, error: compileError } = instantiatePartScript(source)
     if (!captured) {
       fail(compileError)

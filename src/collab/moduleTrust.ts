@@ -2,8 +2,7 @@
 //
 // A module is confined (plc/moduleProgram.ts), but it is a stranger's machine code and it can spin a worker until it
 // is ended, so a room's does not run until it is allowed. Consent is to one module in one room, by the hash of what is
-// in it: a module someone puts in its place asks again. That is narrower than the yes given to part code
-// (codeTrust.ts), which is to a whole room.
+// in it: a module someone puts in its place asks again.
 //
 // The bridge hands the store a module only when it is allowed. One that is not reaches the store as its name and hash
 // (editor/program/plcModule.ts HeldModule), so nothing downstream holds bytes it could run by mistake.
@@ -30,6 +29,11 @@ function remember(entry: string): void {
   }
 }
 
+/** how many compiled programs the user has allowed in a room */
+export function allowedModuleCount(): number {
+  return readList().filter((x) => !x.startsWith(`${OWN}:`)).length
+}
+
 /** Forget every "allow this compiled program" given to a room. A module this browser put there itself stays its own. */
 export function forgetAllowedModules(): void {
   try {
@@ -43,18 +47,14 @@ export class ModuleGate {
   private readonly session = new Set<string>()
   private readonly listeners = new Set<() => void>()
 
-  /** `room`: the server document's name, so an edit link and a view link of one room share the answer. `safe`: an open
-   *  that holds the room's code whatever was answered before (codeTrust.ts). */
-  constructor(
-    private readonly room: string | null = null,
-    private readonly safe = false,
-  ) {}
+  /** `room`: the server document's name, so an edit link and a view link of one room share the answer */
+  constructor(private readonly room: string | null = null) {}
 
   allows(key: string): boolean {
     if (this.session.has(key)) return true
     const list = readList()
     if (list.includes(`${OWN}:${key}`)) return true
-    return !this.safe && this.room !== null && list.includes(`${this.room}:${key}`)
+    return this.room !== null && list.includes(`${this.room}:${key}`)
   }
 
   /** this browser put it in the room */

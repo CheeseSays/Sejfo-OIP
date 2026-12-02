@@ -185,8 +185,7 @@ eslint enforces both.
   called has its conveyor surfaces written to the physics table (`ConveyorFacets.syncPart`), so nothing else may write
   a surface entry during a run. A first-party reactive part must give the same run with `wakeAllParts`. Gated by
   `partReact.test.ts`.
-- **After changing a first-party part, re-record it: `npm run parts:record`.** It runs
-  `scripts/shipped-behaviors.mjs` (older rooms recognise built-ins by their behavior copies), `scripts/part-corpus.mjs`
+- **After changing a first-party part, re-record it: `npm run parts:record`.** It runs `scripts/part-corpus.mjs`
   (every shipped part version must still load and behave as recorded; `test-corpus/` is append-only) and, when a model
   or texture changed, `scripts/bake-part-assets.mjs` (`public/part-assets/<sha256>.<ext>`, append-only, never delete
   one). Their tests fail otherwise.

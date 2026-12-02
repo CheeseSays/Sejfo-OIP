@@ -6,6 +6,7 @@
 
 // First: part behaviors step in this worker, so it locks down before anything else runs (core/lockdownBoot.ts)
 import '../../core/lockdownBoot'
+import { NO_SANDBOX, partSandboxActive } from '../../core/parts/partSandbox'
 import type { ProjectJSON } from '../../core/project/project'
 import type { PlcModule } from '../../plc/moduleProgram'
 import { runProjectTestsHere } from './projectTestsLoop'
@@ -14,6 +15,8 @@ import type { ProjectTestRun, ProjectTestsOptions } from './projectTestsRun'
 export interface ProjectTestsAsk {
   project: ProjectJSON
   opts?: ProjectTestsOptions
+  /** the page confines part code, so a worker that cannot refuses the run (core/parts/partSandbox.ts) */
+  sandboxed?: boolean
   /** a program compiled outside the app, run in place of the project's. `steps` counts the steps taken, so the page
    *  can tell a long test from a program that never returned. */
   compiled?: { module: PlcModule; steps: SharedArrayBuffer }
@@ -25,6 +28,7 @@ const send = (reply: ProjectTestsReply): void => self.postMessage(reply)
 
 self.onmessage = (e: MessageEvent<ProjectTestsAsk>) => {
   const { compiled } = e.data
+  if (e.data.sandboxed && !partSandboxActive()) return send({ failed: NO_SANDBOX })
   const steps = compiled ? new Int32Array(compiled.steps) : null
   const module = compiled && steps ? { module: compiled.module, onStep: () => void Atomics.add(steps, 0, 1) } : undefined
   runProjectTestsHere(e.data.project, (run, done, total) => send({ run, done, total }), e.data.opts, undefined, module).then(

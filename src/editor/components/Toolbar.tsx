@@ -4,6 +4,7 @@ import { DEMO_SCENE_NAME } from '../demo/demoScenes'
 import type { MouseEvent, ReactElement, ReactNode } from 'react'
 import { getCollabSnapshot, getPeers, subscribeCollab } from '../../collab/session'
 import { docNameForSecret, EDIT_PREFIX, markRoomForSeed, mintEditSecret, type SeedKind } from '../../collab/rooms'
+import { partSandboxActive } from '../../core/parts/partSandbox'
 import { enterRoomInPlace } from '../roomEntry'
 import { mintOwnerToken, noteSharedProject, ownSharedProject, setSpotlight, stopSharing } from '../project/sharedProject'
 import { currentDocumentId } from '../project/documentStore'
@@ -100,6 +101,7 @@ const M = defineMessages('toolbar', {
   speedItemShort: 'Speed: {speed}× (~{actual}× actual)',
   shareLive: 'Share this project',
   startShare: 'Share this project',
+  noSandbox: "A shared project runs other people's parts in a sandbox, which could not start in this browser. Update the browser or use another one.",
   startLive: 'Share this project',
   share: 'Share',
   canEdit: 'Can edit',
@@ -275,6 +277,7 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
   // resolve to a populated scene rather than an empty one. (`&view=1` on a view link only labels it:
   // the r- doc name alone is what makes it view-only.)
   const copyShareLink = async (mode: 'edit' | 'view' | 'display') => {
+    if (!collab.room && !partSandboxActive()) return alert(t(M.noSandbox))
     const { url, room, mint } = roomLink()
     // the host's own tab always lands in edit mode; only the copied link is demoted
     const linkToCopy = new URL(url.toString())

@@ -364,7 +364,7 @@ const COMMAND_DEFS: readonly Command[] = [
     // parts nothing uses, tests), it asks which to include first (ExportProjectDialog), all ticked. That
     // replaced a separate "Export Scene", which was this trimmed export under a name that made a scene look like a
     // file of its own. A pure export, so it stays available while running, read-only and in a room (whose parts it
-    // carries, with stand-ins for code the room is holding back: noticeHeldCodeInExport).
+    // carries, less what is not here: noticeLeftOutOfExport).
     id: 'file.exportProject',
     label: 'Export Project (.oip)…',
     group: 'File',

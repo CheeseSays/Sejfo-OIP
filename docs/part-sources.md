@@ -141,7 +141,7 @@ capability, a shape kind, a param type), that project needs the old app again. S
   `RETIRED_SHAPE_KINDS` keeps its grace period (`npm run retired-kinds`).
 - **A test proves it.** A corpus of old part versions (every built-in as shipped, plus representative authored
   parts) loads and runs against every build; one that stops loading or behaves differently fails it. Same family as
-  `scripts/shipped-behaviors.mjs` and the snap goldens.
+  the snap goldens.
 
 The other direction needs no promise: a part that needs a newer app asks for the update, and updating the app never
 changes a project's parts.

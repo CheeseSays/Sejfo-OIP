@@ -125,22 +125,22 @@ try {
     'and Automatic clears the override rather than storing one',
   )
 
-  // ── live editing: the name, and taking back the room-code answers ───────────────────────────────
-  expect((await page.locator('[data-testid="setting-forget-trusted"]').count()) === 0, 'with no room-code answers stored, their row is not shown')
+  // ── live editing: the name, and taking back the allowed programs ───────────────────────────────
+  expect((await page.locator('[data-testid="setting-forget-allowed"]').count()) === 0, 'with no allowed programs stored, their row is not shown')
   await page.keyboard.press('Escape')
   await dialogUp(page, false)
-  await page.evaluate(() => localStorage.setItem('oip-web/trusted-rooms', JSON.stringify(['r-a', 'r-b'])))
+  await page.evaluate(() => localStorage.setItem('oip-web/allowed-modules', JSON.stringify(['r-a:k1', 'r-b:k2', 'own:k3'])))
   await open(page)
   const nameInput = page.locator('[data-testid="setting-display-name"]')
   await nameInput.fill('Line tester')
   expect((await page.evaluate(() => localStorage.getItem('oip-web/display-name'))) === 'Line tester', 'the name field saves your name')
   expect(await dialogUp(page, true), 'and typing in it leaves the dialog open')
-  const trustedRow = page.locator('.setting-row', { hasText: 'allowed to run part code' })
-  const trustedHint = await trustedRow.locator('.setting-hint').innerText()
-  expect(/^2 shared projects/.test(trustedHint), `the allowed shared projects are counted (${JSON.stringify(trustedHint)})`)
-  await page.locator('[data-testid="setting-forget-trusted"]').click({ force: true })
-  expect((await page.evaluate(() => localStorage.getItem('oip-web/trusted-rooms'))) === null, 'Forget all clears every Allow')
-  expect(await page.locator('[data-testid="setting-forget-trusted"]').isDisabled(), 'and the button greys out with nothing left')
+  const allowedRow = page.locator('.setting-row', { hasText: 'Compiled programs allowed' })
+  const allowedHint = await allowedRow.locator('.setting-hint').innerText()
+  expect(/^2 programs/.test(allowedHint), `the allowed programs are counted, and not the user's own (${JSON.stringify(allowedHint)})`)
+  await page.locator('[data-testid="setting-forget-allowed"]').click({ force: true })
+  expect((await page.evaluate(() => localStorage.getItem('oip-web/allowed-modules'))) === '["own:k3"]', 'Forget all clears every Allow, and keeps what this browser put there')
+  expect(await page.locator('[data-testid="setting-forget-allowed"]').isDisabled(), 'and the button greys out with nothing left')
   await page.keyboard.press('Escape')
   await dialogUp(page, false)
 

@@ -6,8 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { copyRoomToProjects, roomCopyProject, soloUrl } from './roomCopy'
 import { PROJECT_KEY } from './projectFile'
 import { EditorStore } from '../store/store'
-import { setRoomCodeGate } from '../../collab/session'
-import type { PackageGate } from '../../collab/codeTrust'
 import { PROJECT_VERSION } from '../../core/project/project'
 import type { ProjectJSON } from '../../core/project/project'
 import { SCENE_VERSION } from '../../core/types'
@@ -41,7 +39,6 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  setRoomCodeGate(null)
   vi.unstubAllGlobals()
 })
 
@@ -79,19 +76,6 @@ describe('refusals, which change nothing', () => {
     const store = new EditorStore()
     store.loadProject(project('Line'))
     expect(await copyRoomToProjects(store)).toMatch(/shared project/)
-  })
-
-  // Guards against a held part's stand-in ending up in the copy as a part that silently does nothing.
-  // the working copy is written after the room store is built: building it here goes through a solo load, which
-  // autosaves, where the real room boot never writes the working copy at all
-  it('refuses while the room holds part code back, naming it', async () => {
-    const store = inRoom()
-    storage.setItem(PROJECT_KEY, solo)
-    setRoomCodeGate({ getHeld: () => [{ name: 'Widget' }] } as unknown as PackageGate)
-    expect(await copyRoomToProjects(store)).toMatch(/“Widget”.*Allow its part code/)
-    setRoomCodeGate({ getHeld: () => [{ name: 'A' }, { name: 'B' }] } as unknown as PackageGate)
-    expect(await copyRoomToProjects(store)).toMatch(/^2 part types/)
-    expect(storage.getItem(PROJECT_KEY)).toBe(solo)
   })
 
   it('points at the export where there is no library to put a copy in', async () => {

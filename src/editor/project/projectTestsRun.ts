@@ -8,6 +8,7 @@
 // someone runs the tests. A wasm module in the eager bundle would use up the build's eager-JS budget
 // (scripts/optimize-assets.mjs) on a feature most sessions never invoke.
 
+import { partSandboxActive } from '../../core/parts/partSandbox'
 import { listPackages } from '../../core/parts/partRegistry'
 import type { ProjectJSON } from '../../core/project/project'
 import type { CargoSnapshot } from '../../core/project/projectProbe'
@@ -130,7 +131,7 @@ export async function runProjectTests(
     // it would with no worker. After one, the verdicts shown are not run again under the same names.
     worker.onerror = () => end(() => (compiled ? reject(noWorker()) : runs.length === 0 ? resolve(here()) : reject(new Error('the worker running the tests stopped'))))
     try {
-      worker.postMessage({ project: withRegisteredParts(project), ...(opts ? { opts } : {}), ...(compiled ? { compiled } : {}) } satisfies ProjectTestsAsk)
+      worker.postMessage({ project: withRegisteredParts(project), sandboxed: partSandboxActive(), ...(opts ? { opts } : {}), ...(compiled ? { compiled } : {}) } satisfies ProjectTestsAsk)
     } catch {
       // the project could not be copied to the worker
       end(() => (compiled ? reject(noWorker()) : resolve(here())))

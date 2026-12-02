@@ -4,6 +4,7 @@
 import '../core/lockdownBoot'
 import { subscribePartDiagnostics } from '../core/parts/partDiagnostics'
 import { clearPackages, listPackages } from '../core/parts/partRegistry'
+import { NO_SANDBOX, partSandboxActive } from '../core/parts/partSandbox'
 import { setPartCallBeacon } from '../core/parts/partScript'
 import { DEFAULT_SIM_HZ } from '../core/types'
 import type { SceneJSON } from '../core/types'
@@ -278,6 +279,7 @@ async function handle(msg: MainToWorker): Promise<void> {
       // This worker outlives its runs. A run knows only the packages its scene hands it (SimWorld registers them), so
       // a part whose package the scene lacks fails the same way on every run, not just when no earlier run had it.
       clearPackages()
+      if (msg.sandboxed && !partSandboxActive()) throw new Error(NO_SANDBOX)
       world = new SimWorld(jolt, msg.scene, { benchRaw, forceJsListener, perfParts, hz: msg.hz })
       liveScene = msg.scene
       // ...but don't step it yet when the caller says it has more to send. Ownership ('setDrivenTags') and

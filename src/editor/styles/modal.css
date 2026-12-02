@@ -54,33 +54,6 @@
   line-height: 1.5;
 }
 
-/* asks before a room's part code runs here (components/RoomCodePrompt.tsx, collab/codeTrust.ts) */
-.room-code-dialog {
-  width: min(480px, 100%);
-}
-
-.room-code-list {
-  margin: 0 0 4px;
-  padding: 0 0 0 18px;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.room-code-name {
-  font-weight: 600;
-  margin-right: 6px;
-}
-
-.room-code-note {
-  color: var(--text-dim);
-}
-
-.room-code-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
 /* amber, not the autosave banner's red: nothing is being lost, something is being withheld on purpose */
 .room-code-banner {
   border-color: #7a5a2b;

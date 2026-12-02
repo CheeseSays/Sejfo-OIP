@@ -140,6 +140,8 @@ try {
   })())
 
   // ── Stop sharing ──
+  // watched from before the click: the notice dismisses itself after 8 s, which the owner's page loads below can outlast
+  const toldWhy = o.waitForFunction(() => /shared project was closed/.test(document.body?.innerText ?? ''), undefined, { timeout: 120000, polling: 250 }).then(() => true, () => false)
   await page.locator('button.share-button').click()
   await page.locator('[data-testid=share-stop-sharing]').click()
   await page.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 })
@@ -155,9 +157,9 @@ try {
   // Stop sharing closed the room (server/roomOwners.mjs): the collaborator in it is sent back, and told
   await o.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 }).catch(() => {})
   await waitForApp(o)
-  const told = await o.evaluate(() => ({ room: new URL(location.href).searchParams.get('room'), notice: document.body.innerText }))
+  const told = await o.evaluate(() => ({ room: new URL(location.href).searchParams.get('room') }))
   check('a collaborator still in the room is sent back when it closes', told.room === null && !(await o.evaluate(() => window.__oip.store.getState().collab)), JSON.stringify({ room: told.room }))
-  check('...and told why', /shared project was closed/.test(told.notice))
+  check('...and told why', await toldWhy)
   // and the link no longer opens it, not even from the copy this browser cached
   await o.goto(`${APP_URL}?room=${room}`, { waitUntil: 'domcontentloaded', timeout: 180000 })
   await o.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 }).catch(() => {})

@@ -11,8 +11,9 @@
 
 import { describe, expect, it } from 'vitest'
 import { exportProgram, toPlcopenXml } from './export'
-import { canonicalSyntax, renderIecText, splitProgram } from './exportText'
+import { canonicalSyntax, oneGlobalBlock, renderIecText, splitProgram } from './exportText'
 import { CONFORMANCE_CASES } from '../conformanceCases'
+import { controllerFor, runnableSource } from '../controller'
 
 const PROGRAM = `TYPE Mode : (Idle, Running, Fault); END_TYPE
 FUNCTION_BLOCK Latch
@@ -144,6 +145,31 @@ seal(S := go);`, { banner: false })
     const t = renderIecText('VAR_GLOBAL Level : INT; END_VAR\nVAR x : INT; END_VAR\nx := Level;')
     expect(t.indexOf('VAR_GLOBAL')).toBeGreaterThan(t.indexOf('CONFIGURATION Config0'))
     expect(t.indexOf('VAR_GLOBAL')).toBeLessThan(t.indexOf('RESOURCE Res0'))
+  })
+})
+
+describe("the configuration's globals, in one block as IEC's grammar has them", () => {
+  const blocks = (text: string): number => (text.match(/^\s*VAR_GLOBAL\b/gm) ?? []).length
+
+  it('a program whose controller tags are inputs and outputs goes out with one VAR_GLOBAL', () => {
+    // (a comment above the tags, as the demo has one)
+    const src = 'PROGRAM Line\nVAR_EXTERNAL\n  Go : BOOL;\n  Run : BOOL;\nEND_VAR\nRun := Go;\nEND_PROGRAM\n\n(* the tags *)\nVAR_INPUT\n  Go : BOOL := TRUE;\nEND_VAR\nVAR_OUTPUT\n  Run : BOOL;\nEND_VAR\n'
+    // as File > Export does: the controller that runs Line, then the program as it runs (stFileTransfer.ts)
+    const controller = { tasks: [{ name: 'Fast', intervalMs: 10, priority: 1 }], programs: [{ name: 'Main', type: 'Line', task: 'Fast' }] }
+    const out = exportProgram(runnableSource(src, controllerFor(src, controller, 10)), 'iec-text', { scanMs: 10 }).content
+    expect(blocks(out)).toBe(1)
+    expect(out).toMatch(/\(\* the tags \*\)\n\s+VAR_GLOBAL\n\s+Go : BOOL := TRUE;\n\s+Run : BOOL;\n\s+END_VAR/)
+    expect(oneGlobalBlock(['(* in *)\nVAR_GLOBAL\n  a : INT;\nEND_VAR', '(* out *)\nVAR_GLOBAL\n  b : INT;\nEND_VAR'])).toEqual(['(* in *)\nVAR_GLOBAL\n  a : INT;\n  (* out *)\n  b : INT;\nEND_VAR'])
+  })
+
+  it('merges blocks of one kind in their order, and keeps a CONSTANT or RETAIN block apart', () => {
+    expect(oneGlobalBlock(['VAR_GLOBAL\n  a : INT;\nEND_VAR', 'VAR_GLOBAL CONSTANT\n  k : INT := 2;\nEND_VAR', 'VAR_GLOBAL\n  b : BOOL;\nEND_VAR'])).toEqual([
+      'VAR_GLOBAL\n  a : INT;\n  b : BOOL;\nEND_VAR',
+      'VAR_GLOBAL CONSTANT\n  k : INT := 2;\nEND_VAR',
+    ])
+    const one = ['VAR_GLOBAL x : INT; END_VAR']
+    expect(oneGlobalBlock(one)).toEqual(one)
+    expect(oneGlobalBlock(['VAR_GLOBAL x : INT; END_VAR', 'var_global\n  y : INT;\nend_var'])).toEqual(['VAR_GLOBAL\n x : INT;\n  y : INT;\nEND_VAR'])
   })
 })
 

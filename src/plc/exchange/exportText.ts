@@ -445,7 +445,7 @@ export function renderIecText(source: string, opts: IecTextOptions = {}): string
     ``,
     `CONFIGURATION Config0`,
     // VAR_GLOBALs belong to the CONFIGURATION in IEC, not to file scope
-    ...globals.map(indent),
+    ...oneGlobalBlock(globals).map(indent),
     `  RESOURCE Res0 ON PLC`,
     `    TASK Tick(INTERVAL := T#${scanMs}ms, PRIORITY := 0);`,
     `    PROGRAM Inst0 WITH Tick : ${programName};`,
@@ -456,6 +456,35 @@ export function renderIecText(source: string, opts: IecTextOptions = {}): string
 }
 
 const indent = (block: string): string => block.split('\n').map((l) => `  ${l}`).join('\n')
+
+/**
+ * VAR_GLOBAL blocks as one block for each qualifier, the declarations in the order they came. IEC's grammar gives a
+ * CONFIGURATION one VAR_GLOBAL block, and a strict compiler refuses a second (IronPLC does). The engine takes several,
+ * and the export moves each section it makes global as a block of its own. Blocks of different qualifiers (CONSTANT,
+ * RETAIN) mean different things, so they stay apart.
+ */
+export function oneGlobalBlock(globals: readonly string[]): string[] {
+  const byKind = new Map<string, { lead: string; header: string; bodies: string[] }>()
+  for (const text of globals) {
+    // (a comment written above a section comes with it)
+    const m = /^((?:\s|\(\*[\s\S]*?\*\)|\/\/[^\n]*)*)(VAR_GLOBAL(?:\s+(?:CONSTANT|RETAIN|NON_RETAIN|PERSISTENT)\b)*)/i.exec(text)
+    const end = text.search(/\bEND_VAR\s*;?\s*$/i)
+    // (not one this can read: kept as it is, a block of its own)
+    if (!m || end < 0) {
+      byKind.set(`\0${byKind.size}`, { lead: '', header: '', bodies: [text] })
+      continue
+    }
+    const [, lead, header] = m as unknown as [string, string, string]
+    const kind = header.toUpperCase().replace(/\s+/g, ' ')
+    const body = text.slice(lead.length + header.length, end).replace(/^[ \t]*\r?\n/, '').replace(/\s+$/, '')
+    const at = byKind.get(kind)
+    // a later block's comment goes inside the one block, above its declarations
+    if (at) at.bodies.push(lead.trim() === '' ? body : `  ${lead.trim()}\n${body}`)
+    else byKind.set(kind, { lead, header, bodies: [body] })
+  }
+  if (byKind.size === globals.length) return [...globals]
+  return [...byKind.values()].map(({ lead, header, bodies }) => (header === '' ? bodies[0]! : `${lead}${header}\n${bodies.filter((b) => b !== '').join('\n')}\nEND_VAR`))
+}
 
 /**
  * A file that declares its own PROGRAMs. Its POUs go out as written, in their order; the one thing
@@ -486,7 +515,7 @@ function renderController({ blocks, rest }: { blocks: LibraryBlock[]; rest: stri
   } else {
     out.push(
       `CONFIGURATION Config0`,
-      ...globals.map(indent),
+      ...oneGlobalBlock(globals).map(indent),
       `  RESOURCE Res0 ON PLC`,
       `    TASK Tick(INTERVAL := T#${opts.scanMs ?? 100}ms, PRIORITY := 0);`,
       `    PROGRAM Inst0 WITH Tick : ${program ? declaredLibraryName(program.text, 'PROGRAM') : (opts.programName ?? 'Main')};`,
@@ -505,7 +534,7 @@ function withGlobals(configText: string, globals: string[]): string {
   if (globals.length === 0) return configText
   const header = matchInCode(configText, triviaMask(configText), /\bCONFIGURATION\s+[A-Za-z_]\w*/i)
   if (!header) return configText
-  return `${configText.slice(0, header.end)}\n${globals.map(indent).join('\n')}${configText.slice(header.end)}`
+  return `${configText.slice(0, header.end)}\n${oneGlobalBlock(globals).map(indent).join('\n')}${configText.slice(header.end)}`
 }
 
 // ---- a CONFIGURATION that runs code outside every POU ----

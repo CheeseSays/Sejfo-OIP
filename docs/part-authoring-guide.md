@@ -791,6 +791,12 @@ never repeats the count rule. Things that ride a carrier and move against it (a 
 a second posable array with the same count, posed with the same index; a link can't hang under a posable array,
 because it would follow the row, not one copy. All copies of an array draw as one instanced mesh.
 
+A copy reaches its new pose by moving there during the step, and it pushes whatever it touches at that velocity.
+Its speed for the step is the distance moved divided by the step time, so a jump across the machine hits cargo at
+thousands of m/s. Never move a copy that may be touching cargo a long way in one step. To recycle a carrier, first move it straight down, away from the cargo, on one step.
+Move it back under the bed on the next step, and up into place on the one after. Or pose it along a return run
+under the bed, as the real machine does.
+
 A carrier with its own belt (a cross-belt sorter, a vertical conveyor's powered platforms) is a posable array that
 `conveys`: each copy is a deck of its own, posed like any copy, and run on its own with
 `ctx.setSurfaceSpeed(speed, link, i)` along the copy's local +X (`ctx.setSurfaceSpeed(speed, link)` runs every

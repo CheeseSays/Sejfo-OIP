@@ -15,7 +15,13 @@
     "sqlite3": "^6.0.1",
     "yjs": "^13.6.8"
   },
+  "//overrides-tar": [
+    "GHSA-25mm-r35j-6hgm (an extraction that never completes after a failing entry) covers tar from 7.5.22 to",
+    "before 8, and sqlite3 and node-gyp take tar 7. 7.5.21 is the last release before it. tar runs only while",
+    "sqlite3 installs, never on what a client sends. Drop this once sqlite3 and node-gyp take a fixed tar."
+  ],
   "overrides": {
-    "sqlite3": "$sqlite3"
+    "sqlite3": "$sqlite3",
+    "tar": "7.5.21"
   }
 }

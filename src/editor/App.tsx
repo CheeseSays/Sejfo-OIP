@@ -1370,7 +1370,7 @@ export function App({ store, sim }: AppProps) {
           </Suspense>
         )}
         {!viewError && <ViewportLoadingCover />}
-        {view && getCollabContext() && !presenting && <PresenceOverlay view={view} />}
+        {view && getCollabContext() && !presenting && <PresenceOverlay view={view} store={store} />}
       </div>
       {/* The maximized panel: same grid cell as the viewport, painted over it (see the CSS).
           Rendered here - after the viewport, before the right columns - so DOM order alone

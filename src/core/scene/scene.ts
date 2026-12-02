@@ -294,6 +294,15 @@ export function setNextIdSuffix(suffix: string): void {
   ID_SUFFIX = suffix
 }
 
+/**
+ * The same suffix for the id of a new part definition, `user.part-3-a3f` in a room: a part id names a folder and allows
+ * no `~`. Two editors creating a part at once, or one working offline, would otherwise pick the same free id, and a room
+ * keeps one part per id, so one of the two would be lost. Empty in solo mode.
+ */
+export function partIdSuffix(): string {
+  return ID_SUFFIX === '' ? '' : `-${ID_SUFFIX.replace(/^~/, '')}`
+}
+
 /** the highest numeric id already minted for `prefix` in the scene */
 function maxIdNum(scene: SceneJSON, prefix: string): number {
   let max = 0

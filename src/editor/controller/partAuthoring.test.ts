@@ -5,7 +5,9 @@ import { buildPackage, manifestOfPackage } from '../../sim/buildPackage'
 import { validatePart } from '../../sim/validatePart'
 import { gripConfigKey, jointPlcBehavior, readJointPlcConfig } from '../jointPlcControl'
 import { getPackage } from '../../core/parts/partRegistry'
-import { addGripArea, deleteRigNode, editRigLink, renameRigNode, selectedGripArea, setGripPlcControl, setRigJoint, type AuthoringDeps } from './partAuthoring'
+import { addGripArea, addNewPart, deleteRigNode, editRigLink, renameRigNode, saveAsNewPart, selectedGripArea, setGripPlcControl, setRigJoint, type AuthoringDeps } from './partAuthoring'
+import { setNextIdSuffix } from '../../core/scene/scene'
+import { clearPackages } from '../../core/parts/partRegistry'
 
 const ID = 'test.joint-fields'
 const turn = 2 * Math.PI
@@ -199,5 +201,40 @@ describe('a grip area', () => {
     deleteRigNode(ec, ID, 'grip')
     expect(readJointPlcConfig(getPackage(ID)!.behavior)).toBeNull()
     expect(validatePart(manifestOfPackage(getPackage(ID)!), getPackage(ID)!.behavior).diagnostics).toEqual([])
+  })
+})
+
+// A room keeps one part per id. Two editors making a part at once, or one offline, start from the same project.
+describe('the id of a new part in a room', () => {
+  afterEach(() => {
+    setNextIdSuffix('')
+    clearPackages()
+  })
+  const deps = (): AuthoringDeps => {
+    const parts: PartPackage[] = []
+    return { readOnly: false, store: { getState: () => ({ userPackages: parts, bundledPackages: [] }), addUserPackage: (p: PartPackage) => void parts.push(p) } } as unknown as AuthoringDeps
+  }
+  const made = (suffix: string, make: (ec: AuthoringDeps) => string | null, ec = deps()): string | null => {
+    setNextIdSuffix(suffix)
+    try {
+      return make(ec)
+    } finally {
+      setNextIdSuffix('')
+    }
+  }
+
+  it('differs between two clients that make one from the same project', () => {
+    const a = made('~a1', (ec) => addNewPart(ec.store))
+    clearPackages()
+    const b = made('~b2', (ec) => addNewPart(ec.store))
+    expect(a).toBe('user.part-1-a1')
+    expect(b).toBe('user.part-1-b2')
+    expect(made('', (ec) => addNewPart(ec.store))).toBe('user.part-1')
+  })
+
+  it('carries the suffix once in a variant of a part made here', () => {
+    const ec = deps()
+    const first = made('~a1', (e) => addNewPart(e.store), ec)!
+    expect(made('~a1', (e) => saveAsNewPart(e, first), ec)).toBe('user.part-1-2-a1')
   })
 })

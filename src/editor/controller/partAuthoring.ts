@@ -7,6 +7,7 @@ import { packageCategory, sameCategory } from '../../core/parts/partCategory'
 import { behaviorMentions, renameRigJoint as renamedJoints, renameRigLink, renameRigNameRefs } from '../../core/parts/partPackage'
 import { validatePartPackage } from '../../core/parts/partValidate'
 import { asNewPartFrom } from '../../core/builtInVersion'
+import { partIdSuffix } from '../../core/scene/scene'
 import { bytesToBase64 } from '../../core/parts/partAssets'
 import { fitRigToModel } from '../../core/parts/modelFit'
 import { meshLinkBox, parseGlb, type Box3Like } from '../../core/glbBox'
@@ -486,10 +487,12 @@ export function saveAsNewPart(ec: AuthoringDeps, packageId: string): string | nu
   const state = ec.store.getState()
   const src = state.userPackages.find((p) => p.id === packageId) ?? getPackage(packageId)
   if (!src) return null
-  const stem = packageId.replace(/^[^.]*\./, '') || 'part'
+  const own = partIdSuffix()
+  // a part made here already carries this client's suffix, which the variant's id puts back once
+  const stem = (own !== '' && packageId.endsWith(own) ? packageId.slice(0, -own.length) : packageId).replace(/^[^.]*\./, '') || 'part'
   let n = 1
-  let id = `user.${stem}`
-  while (hasPackage(id)) id = `user.${stem}-${++n}`
+  let id = `user.${stem}${own}`
+  while (hasPackage(id)) id = `user.${stem}-${++n}${own}`
   const name = n === 1 ? `${src.name} (variant)` : `${src.name} (variant ${n})`
   const base = state.bundledPackages.find((b) => b.id === (src.origin?.appPart ?? packageId))
   const pkg = asNewPartFrom(src, id, name, base)
@@ -553,8 +556,9 @@ export function createBlankPart(ec: AuthoringDeps, from?: ImportedPart): string 
 export function addNewPart(store: AuthoringDeps['store'], from?: ImportedPart): string {
   // a free package id, skipping any already registered (e.g. a reload that restored user parts)
   let n = store.getState().userPackages.length + 1
-  let packageId = `user.part-${n}`
-  while (hasPackage(packageId)) packageId = `user.part-${++n}`
+  const own = partIdSuffix()
+  let packageId = `user.part-${n}${own}`
+  while (hasPackage(packageId)) packageId = `user.part-${++n}${own}`
   const manifest: PackageManifest = {
     id: packageId,
     name: from?.name ?? `My Part ${n}`,

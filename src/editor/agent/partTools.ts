@@ -9,7 +9,7 @@ import { manifestOfPackage, type PackageManifest, type PartPackage, type PartPac
 import { partFootprint } from '../../core/parts/partGeometry'
 import { drawnElsewhere, emptyBox, growBox, meshLinkBox, parseGlb } from '../../core/glbBox'
 import { qApply, rigWorldPoses, type RigParams } from '../../core/rig/rigPose'
-import { createSdkPart } from '../../core/scene/scene'
+import { createSdkPart, partIdSuffix } from '../../core/scene/scene'
 import { checkManifestAgainst, type SchemaProblem } from '../../core/manifestSchemaCheck'
 import { stepUpAxisGuess, type StepUpAxis } from '../../core/stepToGlb'
 import { validatePart, type PartDiagnostic } from '../../sim/validatePart'
@@ -530,8 +530,9 @@ export const createPart: AgentTool = {
       if (hasPackage(id)) throw new AgentToolError(`'${id}' already exists: edit_part_definition changes it`)
     } else {
       const stem = `user.${slug(name)}`
-      id = stem
-      for (let n = 2; hasPackage(id); n++) id = `${stem}-${n}`
+      const own = partIdSuffix()
+      id = `${stem}${own}`
+      for (let n = 2; hasPackage(id); n++) id = `${stem}-${n}${own}`
     }
     const category = optStr(args, 'category') ?? patch.category
     const manifest: PackageManifest = {

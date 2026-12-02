@@ -16,12 +16,15 @@
     "yjs": "^13.6.8"
   },
   "//overrides-tar": [
-    "GHSA-25mm-r35j-6hgm (an extraction that never completes after a failing entry) covers tar from 7.5.22 to",
-    "before 8, and sqlite3 and node-gyp take tar 7. 7.5.21 is the last release before it. tar runs only while",
-    "sqlite3 installs, never on what a client sends. Drop this once sqlite3 and node-gyp take a fixed tar."
+    "sqlite3 and node-gyp ask for tar 7, and the advisories of 2026-12-02 (GHSA-mhqm-9wj8-w7r4 and others) cover",
+    "every tar 7 and are fixed only from 8.0.2. tar 8 keeps the CommonJS entry they require, and needs Node 22 or",
+    "later. tar runs only while sqlite3 installs, never on what a client sends. sqlite3 installs a prebuilt binary",
+    "(Linux x64 and arm64, Windows, macOS), which needs no tar. Its fallback, a node-gyp build from source, fails",
+    "under tar 8 (node-gyp streams into tar.extract, which tar 8 refuses), so a platform without a prebuilt binary",
+    "cannot install the server. Drop this once sqlite3 and node-gyp take a fixed tar."
   ],
   "overrides": {
     "sqlite3": "$sqlite3",
-    "tar": "7.5.21"
+    "tar": "8.0.5"
   }
 }

@@ -30,7 +30,6 @@ const M = defineMessages('folderLink', {
       'These files changed in the folder "{folder}": {files}. They are not loaded while the project is shared, and edits made here are not saved to the folder until you choose.',
   },
   stopSharing: 'Stop sharing',
-  stopSharingRunning: 'Stop the simulation first',
   overwrite: 'Overwrite folder',
   overwriteTip: 'Replace those files with the shared version. The folder changes are lost.',
   overwriteBrokenTip: "Replace the folder's changed files with the project as it is here. The folder changes are lost.",
@@ -119,7 +118,7 @@ export function FolderLinkBanner({
    * version. Unlink is not offered: it fixes neither side, and a shared project cannot link a folder again.
    */
   heldWhileShared?: string[] | null
-  /** Stop sharing is possible now (the `file.stopSharing` command's enablement: not while running) */
+  /** Stop sharing is possible now (the `file.stopSharing` command's enablement) */
   canStopSharing?: boolean
   onStopSharing?: () => void
   onOverwrite?: () => void
@@ -165,7 +164,6 @@ export function FolderLinkBanner({
             type="button"
             className="autosave-banner-action"
             disabled={!canStopSharing}
-            title={canStopSharing ? undefined : t(M.stopSharingRunning)}
             onClick={onStopSharing}
           >
             {t(M.stopSharing)}

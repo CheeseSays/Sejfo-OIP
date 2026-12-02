@@ -241,6 +241,8 @@ const MSG_MODULE_HELD = defineMessage('command.plc.removeModule.held', 'The comp
 
 /** Edits are blocked while the sim runs or on a read-only (view) link - the toolbar's rule, hoisted. */
 const editable = (ctx: CommandCtx): boolean => !ctx.state.running && !ctx.state.readOnly
+/** An action that leaves this project for another (open, copy, stop sharing) ends a run anyway, so it stops the run itself. */
+const leavesProject = (ctx: CommandCtx): boolean => !ctx.state.readOnly
 /** The program is in a dialect this build reads (core/dialect.ts), so a command may rewrite it as IEC text. */
 const readsProgram = (ctx: CommandCtx): boolean => isKnownDialect(ctx.state.stDialect) && !runsCompiled(ctx)
 /** The project runs a compiled program, so its program text is not what a command would be changing. */
@@ -340,7 +342,7 @@ const COMMAND_DEFS: readonly Command[] = [
     // one of the user's only when they edit it or keep a copy (store.stashDemoSession).
     label: 'Open Demo',
     group: 'File',
-    enabled: editable,
+    enabled: leavesProject,
     // rebuilt from this build's source every time, so the example is never a stale copy
     run: ({ store, controller }) => openDemoScene(store, controller),
   },
@@ -407,12 +409,12 @@ const COMMAND_DEFS: readonly Command[] = [
     id: 'file.copyRoom',
     label: 'Make a Copy',
     group: 'File',
-    enabled: (ctx) => ctx.state.collab && !ctx.state.running,
-    // Running is the global block the toolbar explains; outside a room, say what the command is for.
+    enabled: (ctx) => ctx.state.collab,
+    // outside a room, say what the command is for
     disabledReason: (ctx) => (ctx.state.collab ? null : t(MSG_COPY_ROOM_SOLO)),
-    run: ({ store }) => {
+    run: ({ store, controller }) => {
       if (!confirm(t(MSG_COPY_ROOM_CONFIRM))) return
-      void copyRoomToProjects(store).then((error) => {
+      void copyRoomToProjects(store, controller).then((error) => {
         if (error !== null) alert(t(MSG_COPY_ROOM_FAILED, { error }))
       }).catch((e: unknown) => alert(t(MSG_COPY_ROOM_FAILED, { error: errorText(e) })))
     },
@@ -423,12 +425,12 @@ const COMMAND_DEFS: readonly Command[] = [
     id: 'file.stopSharing',
     label: 'Stop Sharing This Project',
     group: 'File',
-    enabled: (ctx) => ctx.state.collab && !ctx.state.running && ownSharedProject() !== null,
+    enabled: (ctx) => ctx.state.collab && ownSharedProject() !== null,
     disabledReason: (ctx) => (ctx.state.collab && ownSharedProject() !== null ? null : t(MSG_STOP_SHARING_NONE)),
-    run: ({ store }) => {
+    run: ({ store, controller }) => {
       const shared = ownSharedProject()
       if (!shared) return
-      void stopSharing(store, shared).then((error) => {
+      void stopSharing(store, shared, controller).then((error) => {
         if (error !== null) alert(t(MSG_STOP_SHARING_FAILED, { error }))
       }).catch((e: unknown) => alert(t(MSG_STOP_SHARING_FAILED, { error: errorText(e) })))
     },
@@ -532,8 +534,8 @@ const COMMAND_DEFS: readonly Command[] = [
     label: 'Open Project Folder…',
     group: 'File',
     shellOnly: true,
-    enabled: editable,
-    run: ({ store }) => void openProjectFromFolder(store),
+    enabled: leavesProject,
+    run: ({ store, controller }) => void openProjectFromFolder(store, controller),
   },
   {
     // One command, two implementations: the desktop's native picker, and the browser's File System

@@ -15,6 +15,7 @@ import { currentDocumentId, writeDocument } from './documentStore'
 import { flushWorkingCopy, loadStoredProject, saveStoredProject } from './projectFile'
 import { soloUrl } from './roomCopy'
 import { keepUnreadParts, missingPartsText, partsWithoutDefinition } from './roomUnread'
+import type { EditorController } from '../controller'
 import type { EditorStore } from '../store/store'
 import { documentSceneOf } from '../store/storeDocument'
 
@@ -255,7 +256,9 @@ function closeRoom(shared: SharedProject): Promise<boolean> {
  * (one from before owner tokens, or an older server), the user is asked whether to stop anyway, since the links would
  * then still open it. Returns why it could not, having changed nothing, or null when the page is on its way.
  */
-export async function stopSharing(store: EditorStore, shared: SharedProject): Promise<string | null> {
+export async function stopSharing(store: EditorStore, shared: SharedProject, controller?: Pick<EditorController, 'leaveForSceneSwap'> | null): Promise<string | null> {
+  // the tab opens the project solo, which ends the run anyway: it is stopped, not a reason to refuse
+  controller?.leaveForSceneSwap()
   if (store.getState().running) return 'Stop the simulation first.'
   const waits = writeBack(store, shared)
   if (waits.length > 0) return `${missingPartsText(waits)} Wait for it, or delete it from the scene, then stop sharing.`

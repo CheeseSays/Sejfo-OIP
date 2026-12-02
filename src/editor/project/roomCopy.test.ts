@@ -98,4 +98,14 @@ describe('refusals, which change nothing', () => {
     expect(await copyRoomToProjects(store)).toMatch(/Export Project/)
     expect(storage.getItem(PROJECT_KEY)).toBe(solo)
   })
+
+  it('stops a run only where it can and nothing else refuses', async () => {
+    const store = inRoom()
+    store.setState({ running: true })
+    expect(await copyRoomToProjects(store)).toMatch(/Stop the simulation first/)
+    const leaveForSceneSwap = vi.fn()
+    // (refused for want of a library, after the run would no longer have been a reason)
+    expect(await copyRoomToProjects(store, { leaveForSceneSwap })).toMatch(/Export Project/)
+    expect(leaveForSceneSwap).not.toHaveBeenCalled()
+  })
 })

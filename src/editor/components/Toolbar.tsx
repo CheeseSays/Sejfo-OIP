@@ -95,7 +95,6 @@ const M = defineMessages('toolbar', {
   stopSharing: 'Stop sharing',
   stopSharingSub: 'Work on {name} alone again. Links you gave out stop working.',
   stopSharingDemoSub: 'Back to the example on your own. Links you gave out stop working.',
-  stopSharingRunning: 'Stop the simulation first',
   moreActions: 'More actions',
   speedItem: 'Speed: {speed}×',
   speedItemShort: 'Speed: {speed}× (~{actual}× actual)',
@@ -309,7 +308,7 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
 
   const stopSharingProject = async () => {
     const shared = ownSharedProject()
-    const error = shared ? await stopSharing(store, shared) : null
+    const error = shared ? await stopSharing(store, shared, controller) : null
     if (error !== null) alert(error)
   }
 
@@ -604,11 +603,11 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
                   </button>
                 )}
                 {collab.room && ownSharedProject() && (
-                  <button className="share-option share-back" data-testid="share-stop-sharing" disabled={state.running} onClick={() => void stopSharingProject()}>
+                  <button className="share-option share-back" data-testid="share-stop-sharing" onClick={() => void stopSharingProject()}>
                     <span className="share-option-text">
                       <span className="share-option-label">{t(M.stopSharing)}</span>
                       <span className="share-option-sub">
-                        {state.running ? t(M.stopSharingRunning) : ownSharedProject()!.demo ? t(M.stopSharingDemoSub) : t(M.stopSharingSub, { name: ownSharedProject()!.project })}
+                        {ownSharedProject()!.demo ? t(M.stopSharingDemoSub) : t(M.stopSharingSub, { name: ownSharedProject()!.project })}
                       </span>
                     </span>
                   </button>

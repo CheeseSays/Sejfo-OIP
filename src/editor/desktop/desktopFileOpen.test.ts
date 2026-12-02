@@ -51,17 +51,28 @@ describe('a project or part file opened from outside the app (desktopFileOpen.ts
     expect(alerts).toEqual(["Couldn't import “bad.oippart”:\ninvalid package: x", "couldn't read gone.oip: ENOENT"])
   })
 
-  it('refuses while running or view-only, and says why, importing nothing', async () => {
-    const ctrl = controller()
-    for (const state of [{ running: true }, { readOnly: true }]) {
-      await openDocumentFile(fakeStore(state), ctrl, { name: 'x.oip', kind: 'project', bytes })
-      await openDocumentFile(fakeStore(state), ctrl, { name: 'x.oippart', kind: 'part', bytes })
+  it('stops a run and opens the file, rather than asking for it to be opened again', async () => {
+    for (const [name, kind] of [['x.oip', 'project'], ['x.oippart', 'part']] as const) {
+      const state = { running: true }
+      const ctrl = Object.assign(controller(), { leaveForSceneSwap: vi.fn(() => void (state.running = false)) })
+      await openDocumentFile(fakeStore(state), ctrl, { name, kind, bytes })
+      expect(ctrl.leaveForSceneSwap, name).toHaveBeenCalledOnce()
     }
+    expect(importProjectFile).toHaveBeenCalledOnce()
+    expect(alerts).toEqual([])
+  })
+
+  it('refuses where it cannot stop the run, and view-only, and says why, importing nothing', async () => {
+    const ctrl = Object.assign(controller(), { leaveForSceneSwap: vi.fn() })
+    await openDocumentFile(fakeStore({ running: true }), null, { name: 'x.oip', kind: 'project', bytes })
+    for (const name of ['x.oip', 'x.oippart']) await openDocumentFile(fakeStore({ readOnly: true, running: true }), ctrl, { name, kind: name.endsWith('part') ? 'part' : 'project', bytes })
     expect(importProjectFile).not.toHaveBeenCalled()
     expect(ctrl.importPart).not.toHaveBeenCalled()
-    expect(alerts).toHaveLength(4)
+    // a view-only window's run is not stopped by a file it will not open
+    expect(ctrl.leaveForSceneSwap).not.toHaveBeenCalled()
+    expect(alerts).toHaveLength(3)
     expect(alerts[0]).toMatch(/Stop the simulation first/)
-    expect(alerts[2]).toMatch(/view-only/)
+    expect(alerts.slice(1).every((a) => /view-only/.test(a))).toBe(true)
   })
 
   it('opens a project and imports a part in a shared project too, as the app\'s own Import does', async () => {

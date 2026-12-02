@@ -26,6 +26,7 @@ import { folderDisplayName, getOipProjectApi } from './desktopProjectApi'
 import type { FolderRead } from './desktopProjectApi'
 import { hasUnwrittenEdits, releaseFolder, restoreFolderSync, saveIntoFolder, saveToFolderNow, syncFolderNow, syncedFolderPath } from '../project/projectFolderSync'
 import type { SceneSwapGuard } from '../project/projectFolderLink'
+import type { EditorController } from '../controller'
 import type { EditorStore } from '../store/store'
 
 export { getOipProjectApi } from './desktopProjectApi'
@@ -37,12 +38,15 @@ const M = defineMessages('desktopProject', {
 })
 
 /** File > Open Project Folder…: pick a folder and open the project in it. */
-export async function openProjectFromFolder(store: EditorStore): Promise<void> {
+export async function openProjectFromFolder(store: EditorStore, controller?: Pick<EditorController, 'leaveForSceneSwap'> | null): Promise<void> {
   const api = getOipProjectApi()
   // a shared project is left for the one opened, as any open project is (adoptFolderProject clears its room)
   if (!api) return
   const picked = await api.pickOpenFolder()
-  if (picked) await openFolderRead(store, picked)
+  // (once a folder is picked: a run is stopped by the opening, not by a picker that was cancelled)
+  if (!picked) return
+  controller?.leaveForSceneSwap()
+  await openFolderRead(store, picked)
 }
 
 /** Open a folder the app already knows the path of: File > Open Recent, a second launch naming one. */

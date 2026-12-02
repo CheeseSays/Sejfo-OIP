@@ -13,8 +13,8 @@ import type { EditorStore } from '../store/store'
 /** Why a file cannot be imported right now, or null when it can (the same rules as File > Import Project). */
 function blockedReason(store: EditorStore): string | null {
   const s = store.getState()
-  if (s.running) return 'Stop the simulation first, then open the file again.'
   if (s.readOnly) return 'This window is view-only.'
+  if (s.running) return 'Stop the simulation first, then open the file again.'
   return null
 }
 
@@ -24,6 +24,8 @@ export async function openDocumentFile(store: EditorStore, controller: EditorCon
     alert(file.error)
     return
   }
+  // opening a file is a clear ask, and a run is only a run: it is stopped rather than the file refused
+  if (store.getState().running && !store.getState().readOnly) controller?.leaveForSceneSwap()
   const blocked = blockedReason(store)
   if (blocked !== null) {
     alert(`Couldn't open “${file.name}”. ${blocked}`)

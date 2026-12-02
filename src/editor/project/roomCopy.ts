@@ -19,6 +19,7 @@ import type { ProjectJSON } from '../../core/project/project'
 import { createDocument, supportsDocumentLibrary } from './documentStore'
 import { loadStoredProject } from './projectFile'
 import { missingPartsText, partsWithoutDefinition } from './roomUnread'
+import type { EditorController } from '../controller'
 import type { EditorStore } from '../store/store'
 
 /** The URL a copy boots at: this one without the room, so the load is a solo one. */
@@ -40,20 +41,23 @@ export function roomCopyProject(store: EditorStore): ProjectJSON {
  * null when the page is on its way to the copy.
  */
 /** Why the room's document cannot be taken out as a project now, or null when it can. */
-function takeOutRefusal(store: EditorStore): string | null {
+function takeOutRefusal(store: EditorStore, stoppable: boolean): string | null {
   const state = store.getState()
   if (!state.collab) return 'Only a shared project is copied this way.'
-  if (state.running) return 'Stop the simulation first: a copy is of the project, not of a run.'
+  if (state.running && !stoppable) return 'Stop the simulation first: a copy is of the project, not of a run.'
   const missing = partsWithoutDefinition(store.snapshotProject())
   if (missing.length > 0) return `${missingPartsText(missing)} Make the copy once they are here.`
   if (state.plcModuleHeld) return `The compiled program “${state.plcModuleHeld.name}” isn't allowed to run here, so a copy would not hold it. Allow it, then make the copy.`
   return null
 }
 
-export async function copyRoomToProjects(store: EditorStore): Promise<string | null> {
-  const refused = takeOutRefusal(store)
+export async function copyRoomToProjects(store: EditorStore, controller?: Pick<EditorController, 'leaveForSceneSwap'> | null): Promise<string | null> {
+  const refused = takeOutRefusal(store, !!controller)
   if (refused !== null) return refused
   if (!supportsDocumentLibrary()) return 'This browser cannot store projects. Export Project (.oip) makes a copy you can import after leaving the room.'
+  // the page goes to the copy, which ends the run anyway: it is stopped once nothing else refuses, and the copy
+  // taken of the project as it is with no run
+  controller?.leaveForSceneSwap()
   const copy = roomCopyProject(store)
   // the solo project this browser had before it joined: filed first, so the copy replacing it loses nothing
   const outgoing = loadStoredProject()?.project ?? null

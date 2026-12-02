@@ -2,9 +2,9 @@
 // browser's library, and the tab opens it. The room is not touched, and its link still opens it (Back does too).
 //
 // It is the export-leave-import round trip done as one step, because two steps of that trip fail in a room.
-// Importing is refused inside a room. A room's compiled program that this browser has not allowed is left out of an
-// export, which says so only after the file is written (sceneFile.noticeLeftOutOfExport). Here it refuses the copy up
-// front.
+// Importing is refused inside a room. A room with a part this client cannot read yet (roomUnread.ts) exports without
+// it, and says so only after the file is written. Here that refuses the copy up front, so a copy is never a project
+// that does not open.
 //
 // Not a fork that stays linked: no "pull the room's changes", no merge. The copy is an ordinary
 // document from the moment it exists.
@@ -18,6 +18,7 @@ import { serializeProject } from '../../core/project/project'
 import type { ProjectJSON } from '../../core/project/project'
 import { createDocument, supportsDocumentLibrary } from './documentStore'
 import { loadStoredProject } from './projectFile'
+import { missingPartsText, partsWithoutDefinition } from './roomUnread'
 import type { EditorStore } from '../store/store'
 
 /** The URL a copy boots at: this one without the room, so the load is a solo one. */
@@ -43,6 +44,8 @@ function takeOutRefusal(store: EditorStore): string | null {
   const state = store.getState()
   if (!state.collab) return 'Only a shared project is copied this way.'
   if (state.running) return 'Stop the simulation first: a copy is of the project, not of a run.'
+  const missing = partsWithoutDefinition(store.snapshotProject())
+  if (missing.length > 0) return `${missingPartsText(missing)} Make the copy once they are here.`
   if (state.plcModuleHeld) return `The compiled program “${state.plcModuleHeld.name}” isn't allowed to run here, so a copy would not hold it. Allow it, then make the copy.`
   return null
 }

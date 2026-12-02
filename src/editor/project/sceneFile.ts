@@ -9,6 +9,8 @@ import type { EditorController } from '../controller'
 import type { EditorState, EditorStore, SceneFileContents } from '../store/store'
 import { documentSceneOf } from '../store/store'
 import { sceneToProject } from '../../core/project/project'
+import type { ProjectJSON } from '../../core/project/project'
+import { missingPartsText, partsWithoutDefinition } from './roomUnread'
 import { definitionsUsedBy } from '../../core/parts/partPackage'
 import { getPackage } from '../../core/parts/partRegistry'
 import { canCreateProject, createProjectFrom } from './newProject'
@@ -90,13 +92,15 @@ export function sceneFileText(state: EditorState): string {
 }
 
 /**
- * Say so when a file leaves this client without the room's compiled program, which is not allowed to run here. Called
- * by every path that writes a file out of the app: the project export (projectFile.downloadProject), the one export
- * since format 4.
+ * Say so when a file leaves this client without all of the room: its compiled program, not allowed to run here, or a
+ * part whose definition is not here (roomUnread.ts). Called by every path that writes a file out of the app: the
+ * project export (projectFile.downloadProject), the one export since format 4.
  */
-export function noticeLeftOutOfExport(store: EditorStore): void {
+export function noticeLeftOutOfExport(store: EditorStore, project: ProjectJSON): void {
   const compiled = store.getState().plcModuleHeld
   if (compiled) store.showSaveNotice('Saved without the compiled program', `“${compiled.name}” isn't allowed to run here, so it was saved without it.`)
+  const missing = store.getState().collab ? partsWithoutDefinition(project) : []
+  if (missing.length > 0) store.showSaveNotice('Saved without some parts', `${missingPartsText(missing)} Export again once they are here, or the file may not open.`)
 }
 
 const PROJECT_PICKED =

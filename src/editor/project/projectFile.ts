@@ -841,7 +841,7 @@ export async function downloadProject(store: EditorStore, leaveOut: ExportLeaveO
   const bytes = await projectToOipBytes(project, FOLDER_OPTIONS)
   saveBlob(new Blob([bytes as BlobPart], { type: 'application/zip' }), `${fileStem(project.name)}.oip`)
   // in a room, say what of it this file left out
-  noticeLeftOutOfExport(store)
+  noticeLeftOutOfExport(store, project)
 }
 
 /**

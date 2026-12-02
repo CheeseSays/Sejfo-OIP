@@ -146,10 +146,17 @@ The sandbox confines code; it cannot stop it hanging the page (above). An editor
 A visitor closes the tab, as with any website. The owner has the server's room snapshots to restore
 ([server/DEPLOY.md](../server/DEPLOY.md)).
 
+What a room hands over as a part is checked as a stored project's parts are (`packageFromMap` in
+`src/collab/schema.ts`), and one that fails is left out. One bad part makes a project unopenable, and a room is
+written back into its owner's project. A part that is left out, or whose model has not arrived, is not a deleted one:
+the owner's project keeps its own definition of it, and is not written while it has none
+(`src/editor/project/roomUnread.ts`).
+
 ## Gates
 
 - `src/editor/partSandbox.test.ts`: escapes blocked, no host globals, intrinsics frozen, determinism and the loop
   budget intact, every built-in part still builds.
+- `src/editor/roomParts.test.ts`: what a room hands over as a part, and what is written back of it.
 - `e2e/verify-collab-code-trust.mjs`: a stranger's part runs and does not get out, and no room opens without the sandbox.
 - `apps/desktop/folderGrants.test.cjs` and `endpointConsent.test.cjs`.
 - Every e2e gate runs the app locked down, since the app locks itself down at boot.

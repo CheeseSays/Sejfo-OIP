@@ -7,6 +7,7 @@ import { base64ToBytes, bytesToBase64 } from '../core/parts/partAssets'
 import { projectModule, validateProjectModule, type ProjectModule } from '../core/project/projectModule'
 import type { ParamSpec, ParamValue, PartInstance, PartType, SceneJSON, SdkPart, SimRate } from '../core/types'
 import { upgradeStoredPackage } from '../core/parts/partUpgrade'
+import { validatePartPackage } from '../core/parts/partValidate'
 import { withRecordedEmptyMaterials } from '../core/parts/partOrigin'
 import type { PartPackage } from '../core/parts/partPackage'
 import { validateController } from '../core/controller'
@@ -461,8 +462,35 @@ function packageFields(pkg: PartPackage): { behavior: string; def: string; blob:
   }
 }
 
-/** reconstruct a package from its per-package Y.Map, or null if it's malformed */
+// What each entry said when it was last checked, and the answer: a room is read on every change to it, and the fields
+// are the same strings until someone writes them.
+const checked = new WeakMap<Y.Map<unknown>, { def: unknown; behavior: unknown; blob: unknown; ok: boolean }>()
+
+/** Does the package read from `m` pass the check a stored project's packages pass? A bad one makes a project that
+ *  holds it unopenable (core/project/project.ts), and the owner's project is written back from the room. */
+function packageIsValid(id: string, m: Y.Map<unknown>, pkg: PartPackage): boolean {
+  const [def, behavior, blob] = [m.get('def'), m.get('behavior'), m.get('blob')]
+  const was = checked.get(m)
+  if (was && was.def === def && was.behavior === behavior && was.blob === blob) return was.ok
+  const problems = validatePartPackage(pkg)
+  if (problems.length > 0) console.warn(`[room] the part "${id}" was left out: ${problems.map((p) => `${p.field} ${p.message}`).join('; ')}`)
+  checked.set(m, { def, behavior, blob, ok: problems.length === 0 })
+  return problems.length === 0
+}
+
+/** A package from its per-package Y.Map, or null when it cannot be read: malformed, invalid, saved by a newer build, or
+ *  waiting for a model. Never throws, since an entry is whatever a peer wrote. */
 export function packageFromMap(id: string, m: Y.Map<unknown>): PartPackage | null {
+  try {
+    const pkg = decodePackage(id, m)
+    return pkg && packageIsValid(id, m, pkg) ? pkg : null
+  } catch (e) {
+    console.warn(`[room] the part "${id}" could not be read`, e)
+    return null
+  }
+}
+
+function decodePackage(id: string, m: Y.Map<unknown>): PartPackage | null {
   const def = m.get('def')
   const behavior = m.get('behavior')
   if (typeof def !== 'string' || typeof behavior !== 'string') return null
@@ -529,6 +557,15 @@ export function editedPackageIds(ydoc: Y.Doc): Set<string> {
   const out = new Set<string>()
   packagesMap(ydoc).forEach((m, id) => {
     if (m instanceof Y.Map && m.get('edited') === true) out.add(id)
+  })
+  return out
+}
+
+/** The ids the room has an entry for and this client cannot read (packageFromMap): not deleted, only not here. */
+export function unreadPackageIds(ydoc: Y.Doc): Set<string> {
+  const out = new Set<string>()
+  packagesMap(ydoc).forEach((m, id) => {
+    if (!(m instanceof Y.Map) || packageFromMap(id, m) === null) out.add(id)
   })
   return out
 }

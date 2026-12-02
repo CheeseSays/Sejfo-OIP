@@ -63,6 +63,7 @@ import { EditorStore } from './store/store'
 import { liveChannel } from './live/liveChannel'
 import { followTarget, type FollowTarget } from './live/followTarget'
 import { registerRoomEntry } from './roomEntry'
+import { setRoomUnreadParts } from './project/roomUnread'
 import { claimRoom, isStoppingSharing, ownSharedProject, setRoomNameWriter, sharedDemo, sharedProjectOf, startWriteBack } from './project/sharedProject'
 import { soloUrl } from './project/roomCopy'
 import { defaultCollabUrl, linkCollabServer } from '../collab/collabServer'
@@ -406,6 +407,8 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
     if (mayExist) roomAssets.setLocalAssetSource(() => (soloDocOrDefault().scene.packages ?? []).flatMap((p) => p.assets ?? []))
   }
   const { ydoc, provider, idb, whenSynced, serverSynced, whenServerSynced } = connectRoom(resolved)
+  // a part the room has and this client cannot read yet is not one that was deleted (project/roomUnread.ts)
+  setRoomUnreadParts(() => schema.unreadPackageIds(ydoc))
   // Its owner closed the room (Stop sharing, server/roomOwners.mjs): told while in it, or refused on the way in. Back to
   // the app on its own, saying why, rather than on a copy of the room this browser happens to have cached.
   const leaveClosed = (): void => {

@@ -44,7 +44,7 @@ import type { FolderRead, FolderRecordPatch } from '../desktop/desktopProjectApi
 import type { SceneSwapGuard } from './projectFolderLink'
 import type { EditorStore } from '../store/store'
 import { onShippedAssetsWarmed } from '../parts/shippedAssetCache'
-import { onSharedWriteBack, ownSharedProject, sharedProjectNow } from './sharedProject'
+import { onSharedWriteBack, ownSharedProject, sharedProjectNow, sharedProjectWaits } from './sharedProject'
 import { FOLDER_OPTIONS } from './folderOptions'
 
 /**
@@ -150,6 +150,12 @@ function mineFiles(s: EditorStore, _theirs: readonly ProjectFolderFile[] | null)
   return projectToFolderFiles(shared ? sharedProjectNow(s, shared) : s.snapshotProject(), FOLDER_OPTIONS)
 }
 
+/** the project's room has a part this client cannot read yet, so the folder waits for it, as the project does */
+function waitsForRoom(s: EditorStore): boolean {
+  const shared = s.getState().collab ? ownSharedProject() : null
+  return shared !== null && sharedProjectWaits(s, shared)
+}
+
 /** Everything but the generated agent guide, which is written after any real write. */
 function withGuide(ops: FolderWriteOp[], mine: readonly ProjectFolderFile[]): FolderWriteOp[] {
   const guide = fileText(mine, AGENT_GUIDE)
@@ -209,6 +215,7 @@ async function round(reason: 'poll' | 'write'): Promise<void> {
   ensurePolling()
   const moved = sig.signature !== l.signature || l.theirs === null
   if (!moved && !(reason === 'write' && l.dirty)) return
+  if (waitsForRoom(s)) return
   if (moved) {
     const read = await l.api.readAt(l.root)
     if (gen !== generation) return
@@ -404,7 +411,7 @@ export function flushFolderSyncNow(): void {
 function flushWrites(): void {
   const l = link
   const s = store
-  if (!l || !s || !l.dirty || l.baseline === null || l.theirs === null || !mayWrite(s) || s.getState().folderConflict) return
+  if (!l || !s || !l.dirty || l.baseline === null || l.theirs === null || !mayWrite(s) || s.getState().folderConflict || waitsForRoom(s)) return
   // a host that cannot write synchronously (a browser folder handle) gets the async round instead, from
   // visibilitychange: a page going to the background is usually still alive long enough to finish it
   if (!l.api.writeSync) return

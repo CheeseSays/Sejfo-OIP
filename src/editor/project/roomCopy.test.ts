@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { copyRoomToProjects, roomCopyProject, soloUrl } from './roomCopy'
 import { PROJECT_KEY } from './projectFile'
 import { EditorStore } from '../store/store'
+import { setRoomUnreadParts } from './roomUnread'
 import { PROJECT_VERSION } from '../../core/project/project'
 import type { ProjectJSON } from '../../core/project/project'
 import { SCENE_VERSION } from '../../core/types'
@@ -39,6 +40,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setRoomUnreadParts(null)
   vi.unstubAllGlobals()
 })
 
@@ -76,6 +78,18 @@ describe('refusals, which change nothing', () => {
     const store = new EditorStore()
     store.loadProject(project('Line'))
     expect(await copyRoomToProjects(store)).toMatch(/shared project/)
+  })
+
+  // A copy without a placed part's definition would be a project that does not open.
+  // the working copy is written after the room store is built: building it here goes through a solo load, which
+  // autosaves, where the real room boot never writes the working copy at all
+  it('refuses while a placed part cannot be read yet, naming it', async () => {
+    const store = inRoom()
+    storage.setItem(PROJECT_KEY, solo)
+    store.applyRemote({ version: SCENE_VERSION, parts: [{ id: 'p', type: 'part', packageId: 'me.widget', position: [0, 0, 0], rotationY: 0, params: {} } as never] })
+    setRoomUnreadParts(() => new Set(['me.widget']))
+    expect(await copyRoomToProjects(store)).toMatch(/“me.widget”.*could not be read/)
+    expect(storage.getItem(PROJECT_KEY)).toBe(solo)
   })
 
   it('points at the export where there is no library to put a copy in', async () => {

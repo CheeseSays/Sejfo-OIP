@@ -105,9 +105,10 @@ piece is open source and can be self-hosted.
   build cannot damage.
 - **Shared:** the code in those packages. A part's behavior is JavaScript. It runs in the part sandbox
   (SES lockdown + Compartments), for viewers and editors alike, with nothing asked. Where the sandbox
-  could not start, no shared project opens ([part-sandbox.md, Rooms](./part-sandbox.md#rooms)). Gated
-  by `e2e/verify-collab-code-trust.mjs`, which uses a real escape from the part guards and checks that
-  it does not get out.
+  could not start, no shared project opens ([part-sandbox.md, Rooms](./part-sandbox.md#rooms)). A
+  package is checked as it is read (`packageFromMap`), and an invalid one is left out. Gated by
+  `roomParts.test.ts` and `e2e/verify-collab-code-trust.mjs`, which uses a real escape from the part
+  guards and checks that it does not get out.
 - **Presence (ephemeral, not persisted):** cursors, selections, live drag poses, pilot-mode
   avatars, "running a preview" state, and the behavior-editor soft lock.
 - **Local:** the **running simulation**. Each user runs their own sim from the shared scene.

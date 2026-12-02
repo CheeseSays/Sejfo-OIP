@@ -157,8 +157,12 @@ try {
   await app.evaluate(({ clipboard: c }) => c.writeText(''))
   await click('setting-live-copy-token')
   let token = await until(async () => { const c = await clipboard(); return /^[\w-]{43}$/.test(c) ? c : null })
+  await app.evaluate(({ clipboard: c }) => c.writeText(''))
+  await click('setting-live-copy-connection')
+  const connection = await until(async () => { const c = await clipboard(); return c.includes('#') ? c : null })
   await app.evaluate(({ clipboard: c }, text) => c.writeText(text), clipboardBefore)
   check('Copy puts the token on the clipboard, and the page never shows it', !!token && !(await page.evaluate((t) => document.body.innerText.includes(t), token)))
+  check('...and Copy connection the address and the token in one', connection === `${base}#${token}`, connection ?? '')
   await page.evaluate(() => window.__oip.store.setSettingsOpen?.(false))
   await page.keyboard.press('Escape')
 
@@ -217,9 +221,10 @@ try {
 
   // --- the example client ---
   const file = join(profileDir, 'main.st')
-  const runClient = async (text) => {
+  const runClient = async (text, byConnection = false) => {
     writeFileSync(file, text)
-    const c = spawn(process.execPath, [join(here, '..', 'scripts', 'live-link-client.mjs'), '--url', base, '--source', file, full], { env: { ...process.env, OIP_LIVE_TOKEN: token } })
+    const how = byConnection ? { args: [], env: { OIP_LIVE: `${base}#${token}` } } : { args: ['--url', base], env: { OIP_LIVE_TOKEN: token } }
+    const c = spawn(process.execPath, [join(here, '..', 'scripts', 'live-link-client.mjs'), ...how.args, '--source', file, full], { env: { ...process.env, ...how.env } })
     let out = ''
     c.stdout.on('data', (d) => (out += d))
     c.stderr.on('data', (d) => (out += d))
@@ -230,6 +235,7 @@ try {
   const good = await runClient(TWO)
   check('the example client shows the values, and knows its source', good.includes(`it is ${file}`) && good.includes(`${full} = `), good.split('\n').slice(0, 3).join(' | '))
   check('...and that another is not the one running', (await runClient(ONE)).includes('it is NOT'))
+  check('...and connects by the one connection string too', (await runClient(TWO, true)).includes(`${full} = `))
 
   // --- a module ---
   await page.evaluate(() => window.__oip.controller.stop())

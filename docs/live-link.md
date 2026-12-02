@@ -19,6 +19,10 @@ is given both by the person. The address is `http://127.0.0.1:5190`, and every r
 Authorization: Bearer <token>
 ```
 
+Settings also copies both as one connection, the address with the token after a `#`:
+`http://127.0.0.1:5190#<token>`. A client that asks for one thing to paste takes that, and splits it at the `#`. The
+token is never sent in a URL: it goes in the header.
+
 A request without it is answered 401, and one that does not name this server in its `Host` header 403. A page of any
 site may connect once its user has given it the token. A new token, made in Settings, disconnects whoever has the old one.
 

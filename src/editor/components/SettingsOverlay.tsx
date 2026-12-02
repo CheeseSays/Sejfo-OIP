@@ -141,6 +141,8 @@ const M = defineMessages('settings', {
   liveLink: 'Live link',
   liveLinkAllow: 'Let other programs watch the running program',
   liveLinkHint: 'a program or web page you give the token to can see its values. It can change only what you allow below.',
+  liveLinkConnection: 'Connection',
+  liveLinkConnectionHint: 'the address and the token in one, to paste into the program that is to watch',
   liveLinkUrl: 'Address',
   liveLinkUrlHint: 'give this and the token to the program that is to watch',
   liveLinkToken: 'Token',
@@ -809,6 +811,10 @@ function LiveLinkGroup(): ReactElement | null {
       </Row>
       {link.enabled && (
         <>
+          <Row label={t(M.liveLinkConnection)} hint={t(M.liveLinkConnectionHint)}>
+            {/* the token after a #, which a client splits off (docs/live-link.md, Connecting) */}
+            <CopyButton text={`${link.url}#${link.token}`} testId="setting-live-copy-connection" />
+          </Row>
           <Row label={t(M.liveLinkUrl)} hint={t(M.liveLinkUrlHint)}>
             <span className="setting-control-pair">
               <span className="setting-path" data-testid="setting-live-url" title={link.url}>

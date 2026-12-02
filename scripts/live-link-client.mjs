@@ -1,10 +1,12 @@
 // A client of the live link in one file (docs/live-link.md): prints what the open editor is running and its values as
 // they change. Uses nothing but Node, and imports nothing of the app, as any other client would. Copy it freely.
 //
+//   OIP_LIVE=<connection> node scripts/live-link-client.mjs [--source <file>] [name ...]
 //   OIP_LIVE_TOKEN=<token> node scripts/live-link-client.mjs [--url http://127.0.0.1:5190] [--source <file>] [name ...]
 //
-// With no names it watches every variable. `--source`: the file you think is running. Its hash is held against the
-// program's, as a client that draws values over source must.
+// The connection is what Settings > Live link copies: the address, then the token after a #. With no names it watches
+// every variable. `--source`: the file you think is running. Its hash is held against the program's, as a client
+// that draws values over source must.
 /* global process, console, fetch, TextDecoder */
 
 import { createHash } from 'node:crypto'
@@ -15,12 +17,13 @@ const option = (name) => {
   const i = args.indexOf(name)
   return i < 0 ? null : args.splice(i, 2)[1]
 }
-const url = option('--url') ?? 'http://127.0.0.1:5190'
+const [connectionUrl, connectionToken] = (process.env.OIP_LIVE ?? '').split('#')
+const url = option('--url') ?? (connectionUrl || 'http://127.0.0.1:5190')
 const sourceFile = option('--source')
 const source = sourceFile ? createHash('sha256').update(readFileSync(sourceFile)).digest('hex') : null
-const token = process.env.OIP_LIVE_TOKEN
+const token = process.env.OIP_LIVE_TOKEN ?? connectionToken
 if (!token) {
-  console.error('set OIP_LIVE_TOKEN to the token in Settings > Live link')
+  console.error('set OIP_LIVE to the connection Settings > Live link copies, or OIP_LIVE_TOKEN to its token')
   process.exit(2)
 }
 

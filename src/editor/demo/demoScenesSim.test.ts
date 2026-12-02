@@ -79,9 +79,9 @@ describe('demo cell - headless acceptance run', () => {
           scans++
           shared ??= Object.keys(shipped).filter((k) => k in st)
           for (const k of shared) if (shipped[k] !== st[k] && mismatches.length < 10) mismatches.push(`t=${time.toFixed(2)} ${k}: shipped ${String(shipped[k])}, all-ST ${String(st[k])}`)
-          seen.arm.add(shipped['Main.Step'])
+          seen.arm.add(shipped['Main.ArmStep'])
           seen.out.add(shipped['Main.OutStep'])
-          seen.truck.add(shipped['Main.Truck.Step'])
+          seen.truck.add(shipped['Main.Truck.TripStep'])
           pallets = Number(shipped['Pallets'])
         },
       },

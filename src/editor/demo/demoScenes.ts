@@ -1330,7 +1330,7 @@ VAR_OUTPUT
   Exec : BOOL;
   Fork : BOOL;
   Want : BOOL;
-  Step : INT;
+  TripStep : INT;
   Slot : INT;
   Done : BOOL;
 END_VAR
@@ -1350,47 +1350,47 @@ IF Moving THEN
   IF Started AND Idle THEN Moving := FALSE; END_IF;
 END_IF;
 
-Lift(IN := Enable AND (Step = 20) AND NOT Moving, PT := T#600ms);
-Drop(IN := Enable AND (Step = 30) AND NOT Moving, PT := T#600ms);
+Lift(IN := Enable AND (TripStep = 20) AND NOT Moving, PT := T#600ms);
+Drop(IN := Enable AND (TripStep = 30) AND NOT Moving, PT := T#600ms);
 
 (* this trip's pick: PickStride 0 picks from the same rows every trip; above 0, each trip's pick starts that many
    rows further on *)
 pk :=PickBase + PickStride * Slot;
 Send := -1;
 IF Enable THEN
-  CASE Step OF
-    0:  IF Request AND Idle AND NOT Done THEN Want := TRUE;         Step := 5;  END_IF;
-    5:  IF Grant THEN wi := 0;                                      Step := 6;  END_IF;
+  CASE TripStep OF
+    0:  IF Request AND Idle AND NOT Done THEN Want := TRUE;         TripStep := 5;  END_IF;
+    5:  IF Grant THEN wi := 0;                                      TripStep := 6;  END_IF;
     6:  IF NOT Moving THEN
           IF wi < WayOut THEN  Send := WayBase + wi; wi := wi + 1;
-          ELSE                 Send := pk;                    Step := 12; END_IF;
+          ELSE                 Send := pk;                    TripStep := 12; END_IF;
         END_IF;
-    12: IF NOT Moving THEN     Send := pk + 1;                Step := 14; END_IF;
-    14: IF NOT Moving THEN     Send := pk + 2;                Step := 16; END_IF;
-    16: IF NOT Moving THEN     Send := pk + 3;                Step := 20; END_IF;
+    12: IF NOT Moving THEN     Send := pk + 1;                TripStep := 14; END_IF;
+    14: IF NOT Moving THEN     Send := pk + 2;                TripStep := 16; END_IF;
+    16: IF NOT Moving THEN     Send := pk + 3;                TripStep := 20; END_IF;
     20: IF NOT Moving THEN
           Fork := TRUE;
-          IF Lift.Q THEN       Send := pk + 4; wi := 0;       Step := 22; END_IF;
+          IF Lift.Q THEN       Send := pk + 4; wi := 0;       TripStep := 22; END_IF;
         END_IF;
     22: IF NOT Moving THEN
           IF wi < WayMid THEN  Send := WayBase + WayOut + wi; wi := wi + 1;
-          ELSE                 Send := DropBase + 4 * Slot;         Step := 24; END_IF;
+          ELSE                 Send := DropBase + 4 * Slot;         TripStep := 24; END_IF;
         END_IF;
-    24: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 1;     Step := 25; END_IF;
-    25: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 2;     Step := 30; END_IF;
+    24: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 1;     TripStep := 25; END_IF;
+    25: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 2;     TripStep := 30; END_IF;
     30: IF NOT Moving THEN
           Fork := FALSE;
-          IF Drop.Q THEN       Send := DropBase + 4 * Slot + 3; wi := 0; Step := 32; END_IF;
+          IF Drop.Q THEN       Send := DropBase + 4 * Slot + 3; wi := 0; TripStep := 32; END_IF;
         END_IF;
     32: IF NOT Moving THEN
           IF wi < WayIn THEN   Send := WayBase + WayOut + WayMid + wi; wi := wi + 1;
           ELSE
             Slot := Slot + 1;
             IF Slot > Slots - 1 THEN Slot := Slots - 1; Done := TRUE; END_IF;
-            Send := 0;                                             Step := 40;
+            Send := 0;                                             TripStep := 40;
           END_IF;
         END_IF;
-    40: IF NOT Moving THEN      Want := FALSE;                      Step := 0;  END_IF;
+    40: IF NOT Moving THEN      Want := FALSE;                      TripStep := 0;  END_IF;
   END_CASE;
 END_IF;
 IF Send >= 0 THEN
@@ -1426,7 +1426,7 @@ END_VAR
 VAR
   State   : INT; (* 0 idle, 1 the outer eye blocked, 2 muted, 9 expired *)
   Broken  : BOOL; (* the load has reached the curtain in this muting *)
-  Limit   : TON;
+  MuteTimer : TON;
 END_VAR
 
 IF NOT Enable THEN
@@ -1440,8 +1440,8 @@ ELSE
     9: IF NOT (A1 OR A2) THEN State := 0; END_IF;
   END_CASE;
 END_IF;
-Limit(IN := State = 2, PT := MaxTime);
-IF Limit.Q THEN State := 9; END_IF;
+MuteTimer(IN := State = 2, PT := MaxTime);
+IF MuteTimer.Q THEN State := 9; END_IF;
 Muted := State = 2;
 Expired := State = 9;
 Clear := Ossd OR Muted;
@@ -1476,7 +1476,7 @@ VAR
   Shifted    : R_TRIG;
   layerDone  : BOOL;
 
-  Step       : INT;
+  ArmStep    : INT;
   OutStep    : INT := 100;
   Moving     : BOOL;
   Started    : BOOL;
@@ -1529,6 +1529,77 @@ VAR
   tripped    : BOOL;
   (* every emergency stop on the line released: their normally-closed contacts in series, as on a safety relay *)
   eStopOk    : BOOL;
+END_VAR
+VAR_EXTERNAL
+  EStop      : BOOL;
+  EStopDock  : BOOL;
+  EStopGate  : BOOL;
+  EStopSupply : BOOL;
+  EStopOutfeed : BOOL;
+  FlexRun    : BOOL;
+  CaseCurtain : BOOL;
+  CaseMuteA1 : BOOL;
+  CaseMuteA2 : BOOL;
+  CaseMuted  : BOOL;
+  FeedCurtain : BOOL;
+  FeedMuteA1 : BOOL;
+  FeedMuteA2 : BOOL;
+  FeedMuted  : BOOL;
+  OutCurtain : BOOL;
+  OutMuteA1  : BOOL;
+  OutMuteA2  : BOOL;
+  OutMuted   : BOOL;
+  Start      : BOOL;
+  Stop       : BOOL;
+  Guard      : BOOL;
+  ArmEnable  : BOOL;
+  CycleEnable : BOOL;
+  BoxAtEye   : BOOL;
+  Cases      : DINT;
+  RowReady   : BOOL;
+  LayerReady : BOOL;
+  ArmIdle    : BOOL;
+  ArmExec    : BOOL;
+  PalletIn   : BOOL;
+  LoadOut    : BOOL;
+  ArmCmd     : INT;
+  LaneFull   : BOOL;
+  TurnCmd    : REAL;
+  Pallets    : DINT;
+  TurnDone   : BOOL;
+  WrapInPos  : BOOL;
+  WrapStart  : BOOL;
+  WrapDone   : BOOL;
+  TurnEye    : BOOL;
+  RackIdle   : BOOL;
+  RackCmd    : INT;
+  RackFork   : BOOL;
+  RackExec   : BOOL;
+  MagLevel   : INT;
+  PalletReady : BOOL;
+  SupplyIdle : BOOL;
+  SupplyCmd  : INT;
+  SupplyFork : BOOL;
+  SupplyExec : BOOL;
+  Infeed     : REAL;
+  RowForm    : REAL;
+  ShiftSpeed : REAL;
+  SpawnRun   : BOOL;
+  LoadFlex   : BOOL;
+  FlexFull   : BOOL;
+  PalletOut  : REAL;
+  DeckRun    : REAL;
+  TurnRun    : REAL;
+  Lane       : REAL;
+  PalletLift : BOOL;
+  DispBusy   : BOOL;
+  PalletInfeed : REAL;
+  PalletXfer : REAL;
+  PalletDispense : BOOL;
+  Turn       : BOOL;
+  Shift      : BOOL;
+  Tower      : INT;
+  StartLamp  : BOOL;
 END_VAR
 LADDER
   (* the emergency stops: the operator station's, the trailer's, the cell gate's, the pallet supply's and the
@@ -1583,18 +1654,18 @@ LADDER
   |LoadOut| LoadLeft(CLK);
   (* the arm's cycle: every step tests the step as the scan found it. The robot runs its own jobs (its Inspector):
      job 1 picks the layer and lifts it clear, job 2 + n places it as course n and goes home *)
-  MOVE(IN := Step, OUT => armNow);
+  MOVE(IN := ArmStep, OUT => armNow);
   GE(IN1 := placeIdx, IN2 := ${COURSES - 1}, OUT) (lastLayer);
   EQ(IN1 := OutStep, IN2 := 0, OUT) (outIdle);
   (* 0: a layer is ready and the pallet has room: pick it *)
   EQ(IN1 := armNow, IN2 := 0, OUT) |safe| (R picking);
-  EQ(IN1 := armNow, IN2 := 0, OUT) |safe| |layerDone| |/palletFull| MOVE(IN := layerIdx, OUT => placeIdx) MOVE(IN := 1, OUT => ArmCmd) MOVE(IN := 10, OUT => Step) (S ArmExec) (S Moving) (R Started) (S picking);
+  EQ(IN1 := armNow, IN2 := 0, OUT) |safe| |layerDone| |/palletFull| MOVE(IN := layerIdx, OUT => placeIdx) MOVE(IN := 1, OUT => ArmCmd) MOVE(IN := 10, OUT => ArmStep) (S ArmExec) (S Moving) (R Started) (S picking);
   (* 10: the layer is up off the deck, so the deck is clear for the next one; place this one *)
-  EQ(IN1 := armNow, IN2 := 10, OUT) |safe| |/Moving| MOVE(IN := 0, OUT => rowPhase) MOVE(IN := 0, OUT => rowSent) MOVE(IN := 0, OUT => rowsPushed) ADD(IN1 := layerIdx, IN2 := 1, OUT => layerIdx) ADD(IN1 := placeIdx, IN2 := 2, OUT => ArmCmd) MOVE(IN := 20, OUT => Step) (R picking) (S ArmExec) (S Moving) (R Started) (layerStep);
+  EQ(IN1 := armNow, IN2 := 10, OUT) |safe| |/Moving| MOVE(IN := 0, OUT => rowPhase) MOVE(IN := 0, OUT => rowSent) MOVE(IN := 0, OUT => rowsPushed) ADD(IN1 := layerIdx, IN2 := 1, OUT => layerIdx) ADD(IN1 := placeIdx, IN2 := 2, OUT => ArmCmd) MOVE(IN := 20, OUT => ArmStep) (R picking) (S ArmExec) (S Moving) (R Started) (layerStep);
   GE(IN1 := layerIdx, IN2 := ${COURSES}, OUT) |layerStep| MOVE(IN := 0, OUT => layerIdx);
   (* 20: placed and home; after the last layer the pallet goes out, once the outfeed is free *)
-  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |lastLayer| |outIdle| MOVE(IN := 100, OUT => OutStep) MOVE(IN := 0, OUT => Step) (S palletFull);
-  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |/lastLayer| MOVE(IN := 0, OUT => Step);
+  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |lastLayer| |outIdle| MOVE(IN := 100, OUT => OutStep) MOVE(IN := 0, OUT => ArmStep) (S palletFull);
+  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |/lastLayer| MOVE(IN := 0, OUT => ArmStep);
   (* the outfeed: its steps test the step as the scan found it, after the arm may have started it *)
   MOVE(IN := OutStep, OUT => outNow);
   (* 100: the load may leave once the staging lane is clear: square the turntable to receive it. A load leaving the
@@ -1622,12 +1693,12 @@ LADDER
   (* the rack truck fetches the load once the lane is full, and not while it is still filling. A truck box's power
      flow in is its Enable and out is its Exec, which is what the coil after it carries to the truck *)
   |LaneFull| |/laneRun| (request);
-  |safe| Truck(Enable, Idle := RackIdle, Grant := TRUE, Request := request, PickBase := ${AGV_PICK_BASE}, WayBase := ${AGV_WAY_BASE}, WayOut := ${RACK_WAYS.out}, WayMid := ${RACK_WAYS.mid}, WayIn := ${RACK_WAYS.in}, DropBase := ${RACK_BAY_BASE}, Slots := ${RACK_SLOTS}, Cmd => RackCmd, Fork => RackFork, Step => TruckStep, Slot => TruckSlot, Done => TruckDone) (RackExec);
+  |safe| Truck(Enable, Idle := RackIdle, Grant := TRUE, Request := request, PickBase := ${AGV_PICK_BASE}, WayBase := ${AGV_WAY_BASE}, WayOut := ${RACK_WAYS.out}, WayMid := ${RACK_WAYS.mid}, WayIn := ${RACK_WAYS.in}, DropBase := ${RACK_BAY_BASE}, Slots := ${RACK_SLOTS}, Cmd => RackCmd, Fork => RackFork, TripStep => TruckStep, Slot => TruckSlot, Done => TruckDone) (RackExec);
   (* the supply truck loads the dispenser once its magazine is empty and nothing is waiting in its bay - held a second,
      because the magazine reads empty the moment its last pallet is set down, a moment before the bay eye sees it *)
   EQ(IN1 := MagLevel, IN2 := 0, OUT) |/PalletReady| MagEmpty(IN, PT := T#1000ms);
   |MagEmpty.Q| (resupply);
-  |safe| Supply(Enable, Idle := SupplyIdle, Grant := TRUE, Request := resupply, PickBase := ${SUPPLY.pickBase}, PickStride := ${SUPPLY.pickStride}, WayBase := 0, WayOut := 0, WayMid := 0, WayIn := 0, DropBase := ${SUPPLY.dropBase}, Slots := ${SUPPLY.slots}, Cmd => SupplyCmd, Fork => SupplyFork, Step => S3Step, Slot => S3Slot, Done => S3Done) (SupplyExec);
+  |safe| Supply(Enable, Idle := SupplyIdle, Grant := TRUE, Request := resupply, PickBase := ${SUPPLY.pickBase}, PickStride := ${SUPPLY.pickStride}, WayBase := 0, WayOut := 0, WayMid := 0, WayIn := 0, DropBase := ${SUPPLY.dropBase}, Slots := ${SUPPLY.slots}, Cmd => SupplyCmd, Fork => SupplyFork, TripStep => S3Step, Slot => S3Slot, Done => S3Done) (SupplyExec);
   (* the drives: at their speed, or stopped *)
   |safe| |/picking| (feeding);
   SEL(G := feeding, IN0 := 0.0, IN1 := InfeedSpeed, OUT => Infeed);

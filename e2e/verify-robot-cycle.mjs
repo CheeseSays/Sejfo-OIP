@@ -1,7 +1,7 @@
 // Focused check: the demo six-axis robot actually runs its pick-and-place cycle in the real app
 // (full async worker + ST program). Loads ?scene=demo, presses Play (auto-attach), then drives the
 // controller while the Jolt worker runs, tracking each joint's angular range (survives reloads) and the
-// PLC Step to confirm the robot moves and the program reaches its place job (Step 20: the robot runs its own
+// PLC ArmStep to confirm the robot moves and the program reaches its place job (ArmStep 20: the robot runs its own
 // pick and place jobs, and the program only sequences them).
 // Headless SwiftShader can crash the GPU process under render load, so every step is reload-tolerant.
 // Run: node e2e/verify-robot-cycle.mjs [--headed]
@@ -90,11 +90,11 @@ async function ensureReady(page) {
   // ensure the ST program is attached; if auto-attach missed (headless), attach the scene's program
   return page.evaluate(() => {
     for (let i = 0; i < 3; i++) window.__oip.controller.tick(0.05)
-    if (!('Main.Step' in (window.__oip.controller.plcWatch ?? {}))) {
+    if (!('Main.ArmStep' in (window.__oip.controller.plcWatch ?? {}))) {
       // attach through the program's controller table: the demo's program is two PROGRAMs, and the table picks one
       if (window.__oip.store.getState().stProgram) { window.__oip.controller.attachProgram(); for (let i = 0; i < 3; i++) window.__oip.controller.tick(0.05) }
     }
-    return { ok: true, rid: window.__rb?.rid, attached: 'Main.Step' in (window.__oip.controller.plcWatch ?? {}), running: window.__oip.store.getState().running }
+    return { ok: true, rid: window.__rb?.rid, attached: 'Main.ArmStep' in (window.__oip.controller.plcWatch ?? {}), running: window.__oip.store.getState().running }
   })
 }
 
@@ -123,7 +123,7 @@ async function main() {
     // Exit on evidence from the robot, not on a box moving. `carried` only says some box left the pick
     // point by 0.5 m, and on the palletizing cell the row conveyor does that on its own. Exiting on
     // `carried` alone stops the loop seconds in, before the arm has moved (measured: joint range
-    // [0,0,0,0,0,0], Step 0), and the verdict then fails for lack of the motion it didn't wait for.
+    // [0,0,0,0,0,0], ArmStep 0), and the verdict then fails for lack of the motion it didn't wait for.
     const armMoved = () => range.some((r) => r.max > r.min && ((r.max - r.min) * 180) / Math.PI > 5)
     while (Date.now() - t0 < 90000 && !(carried && armMoved())) {
       try {
@@ -132,7 +132,7 @@ async function main() {
         const s = await page.evaluate(() => {
           const w = Object.fromEntries(Object.entries(window.__oip.controller.plcWatch ?? {}).map(([k, v]) => [k.replace(/^Main\./, ''), v])) || {}
           const rb = window.__rb || {}
-          return { j: rb.joints, jmin: rb.jmin, jmax: rb.jmax, step: w.Step, w, simTime: rb.simTime, count: rb.count, frames: rb.frames, jointFrames: rb.jointFrames, tagFrames: rb.tagFrames, lastTags: rb.lastTags, tableBoxSeen: rb.tableBoxSeen, maxCarry: rb.maxCarry, tableBoxNow: rb.tableBoxNow, armEnable: w.ArmEnable }
+          return { j: rb.joints, jmin: rb.jmin, jmax: rb.jmax, step: w.ArmStep, w, simTime: rb.simTime, count: rb.count, frames: rb.frames, jointFrames: rb.jointFrames, tagFrames: rb.tagFrames, lastTags: rb.lastTags, tableBoxSeen: rb.tableBoxSeen, maxCarry: rb.maxCarry, tableBoxNow: rb.tableBoxNow, armEnable: w.ArmEnable }
         })
         if (s.j) {
           samples++
@@ -151,7 +151,7 @@ async function main() {
         if (samples % 30 === 1) {
           const w = s.w
           const jd = s.j ? KEYS.map((k) => +(((s.j[k] ?? 0) * 180) / Math.PI).toFixed(0)) : null
-          console.log(`  snap s#${samples} simT=${typeof s.simTime === 'number' ? s.simTime.toFixed(2) : s.simTime} Step=${w.Step} ArmCmd=${w.ArmCmd} ArmEnable=${s.armEnable} | tableBoxSeen=${s.tableBoxSeen} maxCarry=${typeof s.maxCarry === 'number' ? s.maxCarry.toFixed(2) : s.maxCarry} tableBoxNow=${JSON.stringify(s.tableBoxNow)} | joints=${JSON.stringify(jd)}`)
+          console.log(`  snap s#${samples} simT=${typeof s.simTime === 'number' ? s.simTime.toFixed(2) : s.simTime} ArmStep=${w.ArmStep} ArmCmd=${w.ArmCmd} ArmEnable=${s.armEnable} | tableBoxSeen=${s.tableBoxSeen} maxCarry=${typeof s.maxCarry === 'number' ? s.maxCarry.toFixed(2) : s.maxCarry} tableBoxNow=${JSON.stringify(s.tableBoxNow)} | joints=${JSON.stringify(jd)}`)
         }
         await page.waitForTimeout(50)
       } catch (e) {
@@ -175,7 +175,7 @@ async function main() {
   const maxJointRange = Math.max(...degRange)
   console.log('\nsamples:', samples, 'reloads handled:', reloads)
   console.log('per-joint angular range (deg):', JSON.stringify(degRange))
-  console.log('max PLC Step reached:', maxStep, '| reached the place job (saw Step 20):', sawPlacing)
+  console.log('max PLC ArmStep reached:', maxStep, '| reached the place job (saw ArmStep 20):', sawPlacing)
   console.log('box on feed table seen:', tableBoxSeen, '| max carry distance from pick (m):', +maxCarry.toFixed(2), '| carried a box off the table:', carried)
   // carrying a box off the table is the strongest single signal: it requires motion, the PLC
   // Execute/Busy handshake, and a successful grab (the loop exits as soon as it's seen, so it may stop

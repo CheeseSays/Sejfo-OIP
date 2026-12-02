@@ -40,7 +40,7 @@ const eastRun = (fences: PartInstance[]): PartInstance =>
 const SCAN = 0.1 // s per PLC scan, as the sim interleaves it
 
 /** The demo program as the Controller runs it (its table's CONFIGURATION appended), with Main's variables read by
- *  their bare names as the cell's own tags are: `Step` is `Main.Step`, `Tower` the controller's tag. */
+ *  their bare names as the cell's own tags are: `ArmStep` is `Main.ArmStep`, `Tower` the controller's tag. */
 function compileDemo(controller: Controller = DEMO_CONTROLLER): Pick<ReturnType<typeof compile>, 'get' | 'setInput' | 'scan'> {
   const p = compile(runnableSource(DEMO_PROGRAM, controller))
   return {
@@ -2171,7 +2171,7 @@ describe('PLC demo scene', () => {
     expect(p.get('ArmCmd')).toBe(2) // place it as course 1
     expect(p.get('ArmExec')).toBe(true)
     runJob(step) // placed, and the arm is home
-    expect(p.get('Step')).toBe(0)
+    expect(p.get('ArmStep')).toBe(0)
     expect(p.get('layerIdx')).toBe(1)
     // the lane is clear and the next layer starts back on the straight row
     expect(p.get('rowPhase')).toBe(0)
@@ -2253,7 +2253,7 @@ describe('PLC demo scene', () => {
         step({ ArmIdle: true }, 2)
         const cmd = p.get('ArmCmd') as number
         if (cmd >= 2 && cmd <= 4 && !courses.includes(cmd)) courses.push(cmd)
-        if (p.get('Step') === 0) break // back at rest - a finished load goes to OutStep now, never to Step
+        if (p.get('ArmStep') === 0) break // back at rest - a finished load goes to OutStep now, never to ArmStep
       }
       step({ RowReady: false, LayerReady: false })
       runWhile(4)
@@ -2269,7 +2269,7 @@ describe('PLC demo scene', () => {
       for (let i = 0; i < 40; i++) {
         step({ ArmIdle: false })
         step({ ArmIdle: true }, 2)
-        if (p.get('Step') === 0) break // back at rest - a finished load goes to OutStep now, never to Step
+        if (p.get('ArmStep') === 0) break // back at rest - a finished load goes to OutStep now, never to ArmStep
       }
       step({ RowReady: false, LayerReady: false })
       runWhile(4)
@@ -2337,7 +2337,7 @@ describe('PLC demo scene', () => {
     expect(p.get('palletFull')).toBe(false)
     expect(p.get('PalletFeed')).toBe(false)
     expect(p.get('layerIdx')).toBe(0)
-    expect(p.get('Step')).toBe(0)
+    expect(p.get('ArmStep')).toBe(0)
     expect(p.get('SpawnRun')).toBe(true)
   })
 
@@ -2382,7 +2382,7 @@ describe('PLC demo scene', () => {
     fillPallet(r)
     expect(p.get('palletFull')).toBe(true)
     expect(p.get('OutStep') as number).toBeGreaterThanOrEqual(100) // the outfeed has the load, already running…
-    expect(p.get('Step')).toBe(0) //                                  …and the arm is back on the line, not in it
+    expect(p.get('ArmStep')).toBe(0) //                                  …and the arm is back on the line, not in it
 
     runWhile(6, undefined, () => p.get('outRun') === true)
     step({}, 3) // the load passes the off-deck eye and clears it - the build deck is empty from this scan
@@ -2414,7 +2414,7 @@ describe('PLC demo scene', () => {
     fillPallet(r)
     step({}, 6)
     expect(p.get('OutStep')).toBe(100) // the outfeed is parked, waiting for the lane…
-    expect(p.get('Step')).toBe(0) //      …and the arm is idle rather than parked inside the route
+    expect(p.get('ArmStep')).toBe(0) //      …and the arm is idle rather than parked inside the route
     expect(p.get('PalletOut')).toBe(0)
     expect(p.get('palletFull')).toBe(true) // no fresh pallet is fed while the finished one has nowhere to go
     expect(p.get('Tower')).toBe(1 | 2) // green AND amber: running, but the outfeed needs the lane cleared
@@ -2454,7 +2454,7 @@ describe('PLC demo scene', () => {
     const raw = compileDemo()
     expect(raw.get('palletFull')).toBe(true)
     expect(raw.get('OutStep')).toBe(100)
-    expect(raw.get('Step')).toBe(0)
+    expect(raw.get('ArmStep')).toBe(0)
     // ...and layerIdx is 0, not 3: it counts courses onto the pallet being built. It also picks the row parity,
     // and the case line starts feeding immediately, so seeding it with the outgoing load's count lays the first
     // row of the first layer the wrong way round.
@@ -2561,11 +2561,11 @@ describe('PLC demo scene', () => {
     step()
     formLayer(r)
     expect(p.get('ArmCmd')).toBe(1)
-    const stepAt = p.get('Step')
+    const stepAt = p.get('ArmStep')
 
     step({ Guard: false }, 5) // the gate opens
     expect(p.get('safe')).toBe(false)
-    expect(p.get('Step')).toBe(stepAt) // the sequence is frozen where it stood
+    expect(p.get('ArmStep')).toBe(stepAt) // the sequence is frozen where it stood
     expect(p.get('Infeed')).toBe(0)
     expect(p.get('Turn')).toBe(false) // the plow retracts out of the lane
     expect(p.get('Shift')).toBe(false)
@@ -2578,13 +2578,13 @@ describe('PLC demo scene', () => {
     expect(p.get('RunLamp')).toBe(false)
     expect(p.get('Tower')).toBe(0)
     expect(p.get('ready')).toBe(true)
-    expect(p.get('Step')).toBe(stepAt)
+    expect(p.get('ArmStep')).toBe(stepAt)
 
     step({ Start: true }) // ...and a Start picks up where it left off
     step({ Start: false })
     expect(p.get('safe')).toBe(true)
     expect(p.get('RunLamp')).toBe(true)
-    expect(p.get('Step')).toBe(stepAt)
+    expect(p.get('ArmStep')).toBe(stepAt)
   })
 })
 
@@ -2611,7 +2611,7 @@ describe('the demo in two languages (Palletizer in ladder, PalletTruck in ST)', 
     const shared = Object.keys(st.watch).filter((k) => k in shipped.watch && k in ld.watch)
     // the comparison covers the machine, not just its I/O: its steps and counts, each truck as its block shows it, the
     // timers (a block's own variables are not in the watch, so the trucks are held by what they put out)
-    for (const k of ['Main.Step', 'Main.OutStep', 'Main.layerIdx', 'Main.Truck.Step', 'Main.Truck.Want', 'Main.RowPacked.ET', 'Tower', 'RackCmd', 'SupplyCmd', 'Main.S3Step']) expect(shared).toContain(k)
+    for (const k of ['Main.ArmStep', 'Main.OutStep', 'Main.layerIdx', 'Main.Truck.TripStep', 'Main.Truck.Want', 'Main.RowPacked.ET', 'Tower', 'RackCmd', 'SupplyCmd', 'Main.S3Step']) expect(shared).toContain(k)
     expect(shared.length).toBeGreaterThan(90)
     // sticky inputs, each flipping now and then; Stop, the E-stop and Guard mostly closed, so the line gets somewhere
     const flip: Record<string, number> = {
@@ -2653,9 +2653,9 @@ describe('the demo in two languages (Palletizer in ladder, PalletTruck in ST)', 
           expect.fail(`scan ${scan}: ${differ.slice(0, 8).map((k) => `${k} all-ST ${String(a[k])} / ${name} ${String(b[k])}`).join(', ')}\ninputs ${JSON.stringify(inputs)}`)
         }
       }
-      seen.arm.add(a['Main.Step'])
+      seen.arm.add(a['Main.ArmStep'])
       seen.out.add(a['Main.OutStep'])
-      seen.truck.add(a['Main.Truck.Step'])
+      seen.truck.add(a['Main.Truck.TripStep'])
     }
     // ...and the walk reached every step of all three machines, or it compared idle programs
     expect([...seen.arm].sort((x, y) => Number(x) - Number(y))).toEqual([0, 10, 20])

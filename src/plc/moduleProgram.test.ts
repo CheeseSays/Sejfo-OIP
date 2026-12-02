@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { memoryTable } from '../core/watchTable'
 import { aliasesOfProgram, LocalPlcLink, soleInstanceAliases } from './link/plcLink'
 import { fixtureModule, fixtureManifest, type FixtureOptions } from './moduleFixture'
-import { CONTROLLER_TYPES, CONTROLLER_UNITS, MAX_MODULE_BYTES, moduleDeclarations, moduleHolds, moduleOf, ModuleFault, moduleProgram, readControllerManifest, TEXT_FORMS, type PlcModule } from './moduleProgram'
+import { cappedModule, CONTROLLER_TYPES, CONTROLLER_UNITS, MAX_MODULE_BYTES, moduleDeclarations, moduleHolds, moduleOf, ModuleFault, moduleProgram, readControllerManifest, TEXT_FORMS, type PlcModule } from './moduleProgram'
 import { seeded } from './scanEngineOracle'
 import { surfaceOf } from './programSurface'
 import type { TagValue } from './types'
@@ -115,6 +115,13 @@ describe('what a module may not do', () => {
     new DataView(ex.memory.buffer).setInt32(2048 + 16, 3, true)
     ex.oip_run_task(0)
     expect(ex.memory.buffer.byteLength).toBe(2 * 65536)
+  })
+
+  it('run on any memory but the 64 MB every module is given, whatever it asks for', () => {
+    for (const memoryFlags of [0, 1]) {
+      const ex = new WebAssembly.Instance(new WebAssembly.Module(cappedModule(fixtureModule({ memoryFlags }))), { oip: { now_ns: () => 0n, fault: () => {} } }).exports as { memory: WebAssembly.Memory }
+      expect(ex.memory.buffer.byteLength).toBe(MAX_MODULE_BYTES)
+    }
   })
 
   it('start with too much memory, share it, or bring types outside it', () => {

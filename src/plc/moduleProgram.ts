@@ -86,7 +86,7 @@ export interface PlcModule {
 /** The version of the interface this app runs (docs/controller-module.md). */
 export const CONTROLLER_INTERFACE = 1
 const PAGE_BYTES = 65536
-/** the most memory a module may start with, and it may not grow past its start */
+/** the most memory a module may ask for. Every module runs with this much from its start, and its memory never grows */
 export const MAX_MODULE_BYTES = 64 * 1024 * 1024
 const MAX_TABLE = 65536
 
@@ -304,12 +304,14 @@ export function readControllerManifest(json: unknown): ControllerManifest {
 }
 
 /**
- * The module's bytes with the most its memory and its table may grow to set to what they start at, so neither grows
- * while it runs. WebAssembly gives a host no other way to cap a memory the module makes itself. Refused: more than
- * the caps, a shared or a 64-bit memory, and any type but a plain function's (a garbage-collected type would be
- * memory outside the cap).
+ * The module's bytes with its memory set to start at {@link MAX_MODULE_BYTES} and its table at what it asks for, and
+ * neither able to grow. WebAssembly gives a host no other way to cap a memory the module makes itself. A memory that
+ * never grows keeps every view of it valid, the ports' cells too. It starts at the cap because a runtime with a heap
+ * (Go's) takes what it starts with before it asks to grow. Refused: more than the caps, a shared or a 64-bit memory,
+ * and any type but a plain function's (a garbage-collected type would be memory outside the cap).
+ * `declared.bytes` is set to the memory the module itself asks to start with: the manifest's variables must be in it.
  */
-export function cappedModule(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+export function cappedModule(bytes: Uint8Array, declared?: { bytes: number }): Uint8Array<ArrayBuffer> {
   const bad = (what: string): never => {
     throw new ModuleError(`the module ${what}`)
   }
@@ -368,9 +370,11 @@ export function cappedModule(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
         const min = u32()
         if (flags === 1) u32()
         total += min
-        body.push(1, ...leb(min), ...leb(min))
+        const start = id === 5 ? MAX_MODULE_BYTES / PAGE_BYTES : min
+        body.push(1, ...leb(start), ...leb(start))
       }
       if (id === 5 && total * PAGE_BYTES > MAX_MODULE_BYTES) bad(`asks for ${Math.ceil((total * PAGE_BYTES) / 1048576)} MB of memory; the most is ${MAX_MODULE_BYTES / 1048576} MB`)
+      if (id === 5 && declared) declared.bytes = total * PAGE_BYTES
       if (id === 4 && total > MAX_TABLE) bad('asks for too large a table')
       if (at !== end) bad('has a section of the wrong length')
       parts.push(Uint8Array.from([id, ...leb(body.length), ...body]))
@@ -586,7 +590,8 @@ const viewsOf = (b: ArrayBuffer): Views => ({
 export function moduleProgram(plc: PlcModule): CompiledProgram {
   const d = declarations(plc.manifest)
   const taskCount = plc.manifest.tasks.length
-  const compiled = new WebAssembly.Module(cappedModule(plc.wasm))
+  const declared = { bytes: 0 }
+  const compiled = new WebAssembly.Module(cappedModule(plc.wasm, declared))
   let clocks: bigint[] = []
   let now = 0n
   let m!: Views
@@ -642,7 +647,7 @@ export function moduleProgram(plc: PlcModule): CompiledProgram {
     edges = plc.manifest.tasks.map(() => false)
     ran = plc.manifest.tasks.map(() => false)
     for (const [v, n] of [...plc.manifest.vars.map((v) => [v, 0] as const), ...plc.manifest.arrays.map((a) => [a.base, a.dims.reduce((n, d) => n + (d.hi - d.lo) * d.stride, 0)] as const)]) {
-      if (v.at + n + bytesOf(v) > m.bytes.byteLength || v.at % alignOf(v) !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
+      if (v.at + n + bytesOf(v) > declared.bytes || v.at % alignOf(v) !== 0) throw new ModuleError(`the manifest puts ${v.name} outside the module's memory, or where its type cannot be`)
     }
     runTask = fn('oip_run_task')
     force = typeof ex.oip_force === 'function' ? (ex.oip_force as typeof force) : null

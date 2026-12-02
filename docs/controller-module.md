@@ -67,7 +67,9 @@ not find every case.
 
 ## The limits
 
-- Memory may start at 64 MB at most, and does not grow: `memory.grow` answers -1.
+- Memory may ask to start at 64 MB at most. The app gives every module 64 MB from its start, and it does not grow:
+  `memory.grow` answers -1. A runtime with a heap takes what it starts with before it asks for more. The manifest's
+  variables must be in the memory the module asks for.
 - The table may start with 65,536 entries at most, and does not grow.
 - Only function types. No shared or 64-bit memory, and no garbage-collected types.
 - The file may be 16 MB.

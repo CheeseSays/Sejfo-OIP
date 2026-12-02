@@ -161,6 +161,10 @@ try {
   check('the switch really left this page without the sandbox', !alone.frozen, JSON.stringify(alone))
   check('without the sandbox the link opens no room, and none of its parts are here', !alone.collab && !alone.room && !alone.part && !alone.pwned, JSON.stringify(alone))
   check('and the page says why', alone.notice === 'Shared projects do not open here', alone.notice)
+  // past the 8 s other notices last (NoticeToast): this one is the only word on why the link opened nothing
+  await sleep(7000)
+  const stillShown = await c.evaluate(() => /Shared projects do not open here/.test(document.body?.innerText ?? ''))
+  check('and keeps saying it until it is dismissed', stillShown)
   await ctxC.close()
 
   // ...and a shared project of the user's own opens as last saved, view only, with the saved copy left whole

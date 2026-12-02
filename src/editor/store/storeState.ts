@@ -79,6 +79,8 @@ export interface Notice {
   message: string
   /** one follow-up the toast offers as a button: a command id (editor/commands.ts), run on click */
   action?: { label: string; command: string }
+  /** stays until dismissed: it says why a link did not open what it named, which a timer could take away unread */
+  stay?: boolean
 }
 
 /** "Use Snap" grid increments (Configure Snap dialog) */

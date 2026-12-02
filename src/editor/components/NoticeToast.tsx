@@ -18,7 +18,7 @@ const DISMISS_MS = 8000
  *
  * Same corner and look as the part build toasts; `tone` picks the accent, because an amber toast on this surface
  * reads as "something went wrong" and an informational notice must not. The timer is keyed on the notice itself,
- * so an unrelated re-render does not keep pushing its dismissal back.
+ * so an unrelated re-render does not keep pushing its dismissal back. A notice marked `stay` has no timer.
  */
 export function NoticeToast({
   notice,
@@ -37,11 +37,12 @@ export function NoticeToast({
   const dismissRef = useRef(onDismiss)
   dismissRef.current = onDismiss
   const key = notice?.key
+  const stay = notice?.stay === true
   useEffect(() => {
-    if (key === undefined) return
+    if (key === undefined || stay) return
     const timer = setTimeout(() => dismissRef.current(), DISMISS_MS)
     return () => clearTimeout(timer)
-  }, [key])
+  }, [key, stay])
 
   if (!notice) return null
   return (

@@ -390,6 +390,8 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
     store.showSaveNotice(
       'This shared project is on another server',
       `This shared project is kept on ${new URL(otherServer).host}, not on the Open Industry Project's server. What you do in it goes there. If you did not expect that, close this tab.`,
+      undefined,
+      { stay: true },
     )
   }
   if (!resolved.view) {
@@ -749,6 +751,8 @@ function openWithoutSandbox(): void {
   store.showSaveNotice(
     'Shared projects do not open here',
     `Other people's parts run in a sandbox, which could not start in this browser.${mine ? ' Your shared project is shown as it was last saved here, view only.' : ''} Update the browser or use another one.`,
+    undefined,
+    { stay: true },
   )
 }
 
@@ -778,6 +782,8 @@ else if (room) {
     store.showSaveNotice(
       'Share link not recognized',
       'This link does not name a shared project, so the editor opened on its own. Ask whoever sent it for a new link from Share.',
+      undefined,
+      { stay: true },
     )
   }).catch((e: unknown) => console.error('[oip] opening the shared project failed', e))
 } else {
@@ -787,7 +793,9 @@ else if (room) {
     const url = new URL(location.href)
     url.searchParams.delete('closed')
     history.replaceState(history.state, '', url.pathname + url.search + url.hash)
-    store.showSaveNotice('That shared project was closed', 'Its owner stopped sharing it, so its links no longer open it. Ask them to share it again.')
+    store.showSaveNotice('That shared project was closed', 'Its owner stopped sharing it, so its links no longer open it. Ask them to share it again.', undefined, {
+      stay: true,
+    })
   }
   // the desktop app booted to take a browser's project (Open in Desktop App; desktopHandoff.ts asks before importing)
   const handoff = DESKTOP_SHELL ? params.get('handoff') : null

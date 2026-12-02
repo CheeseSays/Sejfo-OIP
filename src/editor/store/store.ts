@@ -408,8 +408,8 @@ export class EditorStore {
   }
 
   /** Say what a save did and where the work is (editor/project/saveProject.ts, projectFolderSync). */
-  showSaveNotice(title: string, message: string, action?: Notice['action']): void {
-    this.setState({ saveNotice: { key: this.noticeSeq++, title, message, ...(action ? { action } : {}) } })
+  showSaveNotice(title: string, message: string, action?: Notice['action'], opts?: { stay?: boolean }): void {
+    this.setState({ saveNotice: { key: this.noticeSeq++, title, message, ...(action ? { action } : {}), ...(opts?.stay ? { stay: true } : {}) } })
   }
 
   /** Dismiss the save notice (its timer, the user's ✕, or its action). */

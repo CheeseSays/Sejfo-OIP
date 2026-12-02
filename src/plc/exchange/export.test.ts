@@ -648,6 +648,12 @@ L(S := Go, r := FALSE);
     }
   })
 
+  it('warns of a variable named as a standard function, a block instance too, and not of a longer name', () => {
+    const said = exportProgram('VAR Limit : TON; Max, LimitHigh, Bcd_To_Int : INT; END_VAR\nLimit(IN := TRUE, PT := T#1s);\nMax := 1;', 'iec-text').warnings.join(' ')
+    expect(said).toMatch(/Limit, Max: this name is an IEC standard function/)
+    expect(said).not.toMatch(/LimitHigh|Bcd_To_Int/)
+  })
+
   it('says nothing of the other SFC qualifiers, or of a longer name', () => {
     const said = exportProgram('VAR N, L, D, P, SD, Set, Reset : BOOL; END_VAR\nN := L;', 'iec-text').warnings.join(' ')
     expect(said).not.toMatch(/named S or R/)

@@ -706,6 +706,17 @@ const SFC_KEYWORD_NAMES = new Set(['STEP', 'INITIAL_STEP', 'TRANSITION', 'ACTION
  */
 const CALENDAR_TYPE_WORDS = new Set(Object.keys(CALENDAR_TYPE_NAMES))
 
+/**
+ * IEC's standard function names, which this engine leaves usable as names and MATIEC does not: measured, it refused
+ * a variable named each of these, and built BCD_TO_INT and INT_TO_BCD. A timer called Limit was the demo's case. The
+ * IL operators among the standard functions (ADD, GT, ...) are in IL_OPERATOR_NAMES.
+ */
+const STANDARD_FUNCTION_NAMES = new Set([
+  'ABS', 'SQRT', 'LN', 'LOG', 'EXP', 'EXPT', 'SIN', 'COS', 'TAN', 'ASIN', 'ACOS', 'ATAN', 'TRUNC',
+  'SHL', 'SHR', 'ROL', 'ROR', 'MOVE', 'SEL', 'MAX', 'MIN', 'LIMIT', 'MUX',
+  'LEN', 'LEFT', 'RIGHT', 'MID', 'CONCAT', 'INSERT', 'DELETE', 'REPLACE', 'FIND',
+])
+
 /** Declared names that collide with one of a set of reserved words, in the author's own spelling. */
 function reservedNames(ast: Ast, reserved: Set<string>): string[] {
   const hits = new Set<string>()
@@ -1261,6 +1272,12 @@ function exportWarnings(ast: Ast): string[] {
   if (sfcNames.length > 0) {
     warnings.push(
       `${sfcNames.join(', ')}: this name is a Sequential Function Chart keyword, and a toolchain that also reads SFC (MATIEC does) reserves it even in ST. The program is valid here and will not build there; rename it before exporting to such a target.`,
+    )
+  }
+  const functionNames = reservedNames(ast, STANDARD_FUNCTION_NAMES)
+  if (functionNames.length > 0) {
+    warnings.push(
+      `${functionNames.join(', ')}: this name is an IEC standard function, which a strict toolchain (MATIEC) refuses as a variable name. The program is valid here and will not build there; rename it before exporting to such a target.`,
     )
   }
   const calendarNames = reservedNames(ast, CALENDAR_TYPE_WORDS)

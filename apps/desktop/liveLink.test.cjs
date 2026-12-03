@@ -9,7 +9,7 @@ const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { test } = require('node:test')
 const { LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, startLiveLink, tokenHash } = require('./liveLink.cjs')
-const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
+const { liveLinkAtStartup, MAX_REFUSED, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
 
 const PROGRAM = { kind: 'text', id: 'a'.repeat(64), source: 'a'.repeat(64), variables: 2 }
 const NONE = { write: false, force: false, control: false, load: false }
@@ -420,32 +420,49 @@ test('what is remembered, and when it is served', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oip-live-'))
   try {
     const file = join(dir, 'live-link.json')
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [] })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [], refused: [] })
     const token = newToken()
     writeLiveLinkSetting(file, { enabled: true, token })
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token, allowed: NONE, clients: [] })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token, allowed: NONE, clients: [], refused: [] })
     // a paired program is remembered by its token's hash while the link is on, and one that does not read is dropped
     const client = { name: 'IronPLC Playground', origin: 'http://127.0.0.1:58445', hash: tokenHash(newToken()), added: 1 }
     writeLiveLinkSetting(file, { enabled: true, token, clients: [client, { ...client, hash: 'not a hash' }, { ...client, origin: 5 }] })
     assert.deepEqual(readLiveLinkSetting(file).clients, [{ ...client, allowed: NONE }])
     writeLiveLinkSetting(file, { enabled: true, token, clients: [{ ...client, allowed: { load: true, control: 'yes', other: true } }] })
     assert.deepEqual(readLiveLinkSetting(file).clients[0].allowed, { ...NONE, load: true })
-    writeLiveLinkSetting(file, { enabled: false, token, clients: [client] })
+    writeLiveLinkSetting(file, { enabled: false, token, clients: [client], refused: ['http://a.test'] })
     assert.deepEqual(readLiveLinkSetting(file).clients, [])
+    assert.deepEqual(readLiveLinkSetting(file).refused, [])
+    // on by default (no choice made) keeps its programs and what it was allowed, as on by the person does
+    writeLiveLinkSetting(file, { enabled: undefined, token, allowed: { ...NONE, write: true }, clients: [client] })
+    assert.equal(readLiveLinkSetting(file).enabled, undefined)
+    assert.equal(readLiveLinkSetting(file).clients.length, 1)
+    assert.equal(readLiveLinkSetting(file).allowed.write, true)
+    // the refused pages: kept once each, the newest MAX_REFUSED, and nothing that is not an address
+    const many = Array.from({ length: MAX_REFUSED + 5 }, (_, i) => `http://p${i}.test`)
+    writeFileSync(file, JSON.stringify({ token, refused: ['http://a.test', 'http://a.test', 5, '', ...many] }))
+    const refused = readLiveLinkSetting(file).refused
+    assert.equal(refused.length, MAX_REFUSED)
+    assert.equal(refused.at(-1), many.at(-1))
+    writeLiveLinkSetting(file, { token, refused: ['http://a.test'] })
+    assert.deepEqual(readLiveLinkSetting(file).refused, ['http://a.test'])
     writeFileSync(file, JSON.stringify({ enabled: 'yes', token: 'short' }))
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [] })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [], refused: [] })
     writeFileSync(file, '{')
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [] })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [], refused: [] })
     assert.equal(readFileSync(file, 'utf8'), '{')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
   const at = (env, isolated, saved) => liveLinkAtStartup({ env, isolated, saved, defaultPort: 5190 })
-  assert.deepEqual(at({}, false, undefined), { serve: false, port: 5190 })
+  // on by default; off when the person turned it off, and in an isolated profile (every gate)
+  assert.deepEqual(at({}, false, undefined), { serve: true, port: 5190 })
+  assert.deepEqual(at({}, false, false), { serve: false, port: 5190 })
+  assert.deepEqual(at({}, true, undefined), { serve: false, port: 5190 })
   assert.deepEqual(at({}, false, true), { serve: true, port: 5190 })
   assert.deepEqual(at({}, true, true), { serve: false, port: 5190 })
   assert.deepEqual(at({ OIP_LIVE_PORT: '6000' }, true, undefined), { serve: true, port: 6000 })
-  assert.deepEqual(at({ OIP_LIVE_PORT: 'x' }, false, undefined), { serve: false, port: 5190 })
+  assert.deepEqual(at({ OIP_LIVE_PORT: 'x' }, false, false), { serve: false, port: 5190 })
   assert.deepEqual(at({ OIP_LIVE: '0', OIP_LIVE_PORT: '6000' }, false, true), { serve: false, port: 5190 })
 })
 

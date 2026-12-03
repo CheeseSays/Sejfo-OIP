@@ -56,6 +56,8 @@ export interface LiveLinkApi {
   setLink(on: boolean): Promise<LiveLinkState & { error?: string }>
   newToken(): Promise<LiveLinkState>
   removeClient(id: string): Promise<LiveLinkState>
+  /** absent from a shell from before refused pages were kept */
+  forgetRefused?(origin: string): Promise<LiveLinkState>
   setAllowed(what: LiveChange, on: boolean): Promise<LiveLinkState>
   onLinkChange(cb: (s: LiveLinkState) => void): () => void
 }
@@ -97,6 +99,10 @@ export interface LiveLinkState {
   clients?: LiveClient[]
   /** the programs with a stream open now: a paired one by its name; name null for one with the token in Settings */
   connected?: { name: string | null; origin: string | null }[]
+  /** the pages the person refused to let connect, which are not asked about again */
+  refused?: string[]
+  /** why the link, on by default, could not start this launch (another copy of the app has the port), or '' */
+  failed?: string
 }
 
 let revealSection = false

@@ -360,6 +360,7 @@ contextBridge.exposeInMainWorld('oipLiveLink', {
   newToken: () => ipcRenderer.invoke('livelink:newToken'),
   /** Forget a paired program: its token stops working. @param {string} id as linkState's clients give it */
   removeClient: (id) => ipcRenderer.invoke('livelink:removeClient', String(id)),
+  forgetRefused: (origin) => ipcRenderer.invoke('livelink:forgetRefused', String(origin)),
   /** Let clients do one thing (main asks the person first), or stop letting them. @param {'write' | 'force' | 'control' | 'load'} what @param {boolean} on */
   setAllowed: (what, on) => ipcRenderer.invoke('livelink:setAllowed', what, on === true),
   onLinkChange: (cb) => {

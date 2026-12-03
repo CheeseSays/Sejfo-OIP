@@ -154,7 +154,7 @@ eslint enforces both.
   "Agent: ..." undo step each; a new tool is one entry in `AGENT_TOOLS`. Read [docs/agent-tools.md](docs/agent-tools.md)
   first. Gated by `verify-agent-mcp-electron.mjs`.
 - **The live link: [apps/desktop/liveLink.cjs](apps/desktop/liveLink.cjs)** and [links/liveLink.ts](src/editor/links/liveLink.ts),
-  the running program's values for another program on this computer, off until Settings > Live link allows it;
+  the running program's values for another program on this computer, on unless Settings > Live link turns it off, and a program connects only once the person allows it;
   writing, forcing and run/stop are a permission each. [docs/live-link.md](docs/live-link.md) is the app's own interface: a client conforms to it, and nothing of any
   client's is in the tree. Gated by `verify-live-link-electron.mjs` and `node --test apps/desktop/liveLink.test.cjs`.
 - **The PLC panel is [PlcPanel.tsx](src/editor/components/plc/PlcPanel.tsx)**: it owns the program file and the window

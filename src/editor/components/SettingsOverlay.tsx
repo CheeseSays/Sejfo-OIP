@@ -145,6 +145,9 @@ const M = defineMessages('settings', {
   liveLinkConnectionHint: 'for a program that cannot ask to connect: the address and the token in one, to paste into it',
   liveClientLocal: 'a program on this computer',
   liveClientRemove: 'Remove',
+  liveRefused: 'Refused page',
+  liveRefusedHint: '{origin} asked to connect and you said no, so it is not asked about again',
+  liveRefusedAskAgain: 'Ask again',
   liveTagWrite: 'changes values',
   liveTagForce: 'forces values',
   liveTagControl: 'runs and stops',
@@ -163,6 +166,7 @@ const M = defineMessages('settings', {
   liveLoad: 'Let them load a program',
   liveLoadHint: 'put a compiled program in the project, as File > Load Compiled Program does',
   liveLinkCouldNotStart: 'The live link could not start: {error}',
+  liveLinkNotStarted: 'off this time: {error}. Turn it on to try again.',
   agentConnections: 'Agent connections',
   allowAgents: 'Allow AI agents to connect',
   allowAgentsHint: 'lets an AI agent on this computer edit and run the open project. Any program on this computer can connect while it is on.',
@@ -826,7 +830,7 @@ function LiveLinkGroup(): ReactElement | null {
   return (
     <section className="settings-group" data-testid="settings-live-link" ref={section}>
       <h3>{t(M.liveLink)}</h3>
-      <Row label={t(M.liveLinkAllow)} hint={error || t(M.liveLinkHint)}>
+      <Row label={t(M.liveLinkAllow)} hint={error || (!link.enabled && link.failed ? t(M.liveLinkNotStarted, { error: link.failed }) : t(M.liveLinkHint))}>
         <label className="setting-switch">
           <input type="checkbox" data-testid="setting-live-link" checked={link.enabled} disabled={busy} onChange={(e) => run(api.setLink(e.target.checked))} />
           <span>{t(link.enabled ? M.on : M.off)}</span>
@@ -849,6 +853,14 @@ function LiveLinkGroup(): ReactElement | null {
               </span>
             </Row>
           ))}
+          {api.forgetRefused &&
+            (link.refused ?? []).map((origin) => (
+              <Row key={origin} label={t(M.liveRefused)} hint={t(M.liveRefusedHint, { origin })}>
+                <button type="button" className="setting-button" data-testid="setting-live-ask-again" disabled={busy} onClick={() => api.forgetRefused && run(api.forgetRefused(origin))}>
+                  {t(M.liveRefusedAskAgain)}
+                </button>
+              </Row>
+            ))}
           <Row label={t(M.liveLinkConnection)} hint={t(M.liveLinkConnectionHint)}>
             {/* the token after a #, which a client splits off (docs/live-link.md, The token in Settings) */}
             <CopyButton text={`${link.url}#${link.token}`} testId="setting-live-copy-connection" />

@@ -1,4 +1,4 @@
-// The live link, in the real desktop shell (docs/live-link.md): off until the person turns it on, what a client is told
+// The live link, in the real desktop shell (docs/live-link.md): turned off and on by the person, what a client is told
 // of the program that runs, and that the simulation goes on under a minimized window while one watches. What it needs
 // that a stand-in page cannot show. The rules of the transport are in apps/desktop/liveLink.test.cjs.
 //
@@ -181,7 +181,14 @@ try {
   await script([1])
   const declined = await pair('A Page')
   check('a program that asks to connect is asked about, by its name and address, and Cancel gives no token', declined.status === 403 && (await asked()).length === 1 && (await asked())[0].includes(`“A Page” at ${ORIGIN} asks to connect`), JSON.stringify(await asked()))
-  check('...and that address is not asked again', (await pair('A Page')).status === 403 && (await asked()).length === 1)
+  check('...says it is a web page, and that a Cancel is kept', /This is a web page open in a browser/.test((await asked())[0]) && /not asked about again/.test((await asked())[0]))
+  check('...and that address is not asked again, across launches', (await pair('A Page')).status === 403 && (await asked()).length === 1 && JSON.stringify(remembered().refused) === JSON.stringify([ORIGIN]))
+  await page.waitForSelector('[data-testid="setting-live-ask-again"]', { timeout: 10000 })
+  check('Settings lists the refused page', (await page.evaluate(() => document.querySelector('[data-testid="settings-live-link"]').innerText)).includes(ORIGIN))
+  await click('setting-live-ask-again')
+  await until(async () => (await page.$('[data-testid="setting-live-ask-again"]')) === null, 10000)
+  await script([1])
+  check('...and Ask again lets it ask once more', (await pair('A Page')).status === 403 && (await asked()).length === 1)
   await script([0])
   const paired = await pair('IronPLC Playground', 'http://localhost:9999', ['load', 'control'])
   check('one question asks to connect and for all it wants', (await asked()).length === 1 && (await asked())[0].includes('asks to connect to the live link, and to run and stop the simulation and load a compiled program into your project.'), JSON.stringify(await asked()))

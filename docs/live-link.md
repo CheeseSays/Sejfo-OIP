@@ -12,7 +12,10 @@ whole client in one file.
 
 ## Connecting
 
-It is off until it is turned on in Settings > Live link, which asks first. The address is `http://127.0.0.1:5190`, and
+It is on unless the person turned it off in Settings > Live link. Being on lets no program in by itself: a program
+connects with a token, which it gets by asking the person (Pairing, below). It is off in a profile of its own
+(`--user-data-dir`, as every gate launches), and with `OIP_LIVE=0`. When the port is taken, by another copy of the app,
+the link is off for that launch without a word, and Settings says why. The address is `http://127.0.0.1:5190`, and
 every request but one carries a token:
 
 ```
@@ -37,8 +40,11 @@ Remove, which ends its streams and stops its token working. While a program has 
 names it beside Play and Stop, and a click there opens that list. The app keeps only a hash of each token. Turning the link
 off forgets them all.
 
-While the question is open, other requests from the same place wait for the same answer. After a no, that place is not
-asked again until the link is turned off and on, so a page cannot keep putting the question on the screen.
+The question says so when the program is a web page, and to allow it only when the person opened that page to use with
+the app. While the question is open, other requests from the same place wait for the same answer. After a no, that place
+is not asked again, so a page cannot keep putting the question on the screen. A page's address is remembered across
+launches, and Settings lists it with Ask again. A program that is not a page is asked again after the app restarts,
+since all of those come from the same place. Turning the link off forgets the refused pages too.
 
 ### The token in Settings
 

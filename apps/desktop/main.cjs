@@ -1008,6 +1008,7 @@ function registerIpc() {
   ipcMain.handle('livelink:setLink', (event, on) => setLiveLink(appWindow(BrowserWindow.fromWebContents(event.sender)), on === true))
   ipcMain.handle('livelink:newToken', () => newLiveToken())
   ipcMain.handle('livelink:removeClient', (_event, id) => removeLiveClient(String(id)))
+  ipcMain.handle('livelink:forgetRefused', (_event, origin) => forgetLiveRefused(String(origin)))
   ipcMain.handle('livelink:setAllowed', (event, what, on) => setLiveAllowed(appWindow(BrowserWindow.fromWebContents(event.sender)), what, on === true))
   // The Inspector's USD import: a root layer the person picked, read with the layers and images beside it. USD layers
   // only, the one kind whose model is spread over its folder (editor/usdImport.ts)
@@ -1558,8 +1559,9 @@ async function setAgentDoor(win, on) {
 }
 
 // ── The live link (liveLink.cjs, docs/live-link.md) ──────────────────────────────────────────────
-// Off until Settings > Live link allows it, and every request carries a token: unlike the agent door it is
-// meant for other programs' pages too, so the token and not the origin is what lets one in.
+// On until Settings > Live link turns it off, and every request carries a token: unlike the agent door it is
+// meant for other programs' pages too, so the token and not the origin is what lets one in. A program gets a token by
+// asking the person (pairing), so serving the address lets nothing in by itself.
 // It shows values. Changing anything is a permission of its own for each kind, and each is asked for.
 const LIVE_SETTING_FILE = join(app.getPath('userData'), 'live-link.json')
 const liveSetting = readLiveLinkSetting(LIVE_SETTING_FILE)
@@ -1569,7 +1571,9 @@ let liveAllowed = liveSetting.enabled
 let liveMay = liveSetting.allowed
 // the programs the person let connect, each with a token of its own: { name, origin, hash, added }
 let liveClients = liveSetting.clients
-const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken, allowed: liveMay, clients: liveClients })
+// the pages the person refused to let connect: not asked about again, across launches, until Settings asks again
+let liveRefused = liveSetting.refused
+const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken, allowed: liveMay, clients: liveClients, refused: liveRefused })
 const liveStart = liveLinkAtStartup({ env: process.env, isolated: app.commandLine.hasSwitch('user-data-dir'), saved: liveSetting.enabled, defaultPort: LIVE_DEFAULT_PORT })
 // (who is connected shows in the app's toolbar, so a stream opening or ending is told to the windows)
 const liveHost = new LiveLinkHost({ version: app.getVersion(), allowed: (who) => liveAllowedFor(who), onStreams: () => broadcastLiveLink() })
@@ -1583,7 +1587,7 @@ function liveLinkState() {
     const c = liveClients.find((x) => x.hash === who)
     return c ? { name: c.name, origin: c.origin } : { name: null, origin: null }
   })
-  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '', allowed: liveMay, clients, connected }
+  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '', allowed: liveMay, clients, connected, refused: liveRefused, failed: liveFailed }
 }
 
 function broadcastLiveLink() {
@@ -1599,12 +1603,20 @@ async function openLiveLink() {
   return {}
 }
 
+/** Why the link that is on by default is not served this launch (another copy of the app has the port), or ''. */
+let liveFailed = ''
+
 async function startLiveLinkAtLaunch() {
   if (!liveStart.serve) return
   const opened = await openLiveLink()
   console.log(opened.error ? `[live] the live link is not served: ${opened.error}` : `[live] the live link is at ${liveLink.url}`)
+  // Quietly: nothing asked for it this launch. Settings says why it is off, and the choice stays as it was.
+  if (opened.error) {
+    liveFailed = opened.error
+    broadcastLiveLink()
+    return
+  }
   // a token made this launch is the one a client is given, so it is kept
-  if (opened.error) return
   rememberLiveLink()
   broadcastLiveLink()
 }
@@ -1622,6 +1634,7 @@ async function setLiveLink(win, on) {
     // and knows no program: each pairs again
     liveClients = []
     livePairDeclined.clear()
+    liveRefused = []
     rememberLiveLink()
     broadcastLiveLink()
     return liveLinkState()
@@ -1644,6 +1657,7 @@ async function setLiveLink(win, on) {
   if (response !== 0) return liveLinkState()
   const opened = await openLiveLink()
   if (opened.error) return { ...liveLinkState(), error: opened.error }
+  liveFailed = ''
   liveAllowed = true
   rememberLiveLink()
   broadcastLiveLink()
@@ -1780,14 +1794,15 @@ function acceptsLiveToken(given) {
 }
 
 // A program asks to connect, and the person is asked, once for requests that come together from one place. After a
-// Cancel that place is not asked again until the link is turned off and on, so a page cannot keep putting the question
-// on the screen.
+// Cancel that place is not asked again, so a page cannot keep putting the question on the screen: a web page until
+// Settings > Live link asks it again (liveRefused, kept across launches), a program that is not a page until the app
+// restarts, since all of those share one name.
 const livePairDeclined = new Set()
 const livePairing = new Map()
 /** A token of its own for a program the person lets connect, or null. */
 function pairLiveClient({ name, origin, wants = [] }) {
   const from = origin ?? 'a program on this computer'
-  if (!liveLink || livePairDeclined.has(from)) return Promise.resolve(null)
+  if (!liveLink || livePairDeclined.has(from) || (origin && liveRefused.includes(origin))) return Promise.resolve(null)
   if (!livePairing.has(from)) {
     const link = liveLink
     // one question for all of it: connecting, and each change it will make
@@ -1797,7 +1812,10 @@ function pairLiveClient({ name, origin, wants = [] }) {
       title: 'Live Link',
       // the page's address is the browser's word for it; the name is the program's own, so it is quoted
       message: `${liveClientWords({ name, origin })} asks to connect to the live link${doing.length ? `, and to ${liveList(doing.map((w) => LIVE_ASKED[w]))}` : ''}.`,
-      detail: `It can then watch the program you run${doing.length ? ', and do what it asks here' : ''}, and nothing more without asking you. Settings > Live link lists it, with Remove.`,
+      detail:
+        (origin ? `This is a web page open in a browser. Allow it only if you opened that page to use with this app.\n\n` : '') +
+        `It can then watch the program you run${doing.length ? ', and do what it asks here' : ''}, and nothing more without asking you. Settings > Live link lists it, with Remove.` +
+        (origin ? ' Cancel and this page is not asked about again.' : ''),
       buttons: ['Allow', 'Cancel'],
       defaultId: 1,
       cancelId: 1,
@@ -1807,7 +1825,11 @@ function pairLiveClient({ name, origin, wants = [] }) {
       livePairing.delete(from)
       // (the link was turned off while the question was open)
       if (response !== 0 || liveLink !== link) {
-        if (response !== 0) livePairDeclined.add(from)
+        if (response !== 0 && origin) {
+          liveRefused = [...liveRefused.filter((o) => o !== origin), origin]
+          rememberLiveLink()
+          broadcastLiveLink()
+        } else if (response !== 0) livePairDeclined.add(from)
         return null
       }
       const token = newToken()
@@ -1820,6 +1842,15 @@ function pairLiveClient({ name, origin, wants = [] }) {
     livePairing.set(from, asked)
   }
   return livePairing.get(from)
+}
+
+/** Settings > Live link's Ask again: a refused page may ask to connect once more. */
+function forgetLiveRefused(origin) {
+  if (!liveRefused.includes(origin)) return liveLinkState()
+  liveRefused = liveRefused.filter((o) => o !== origin)
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
 }
 
 /** Settings > Live link's Remove: that program's token no longer works, and its streams end. */

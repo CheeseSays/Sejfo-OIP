@@ -382,7 +382,7 @@ try {
   await script([])
   await page.evaluate(() => window.oipLiveLink.setLink(false))
   check('turning it off ends every stream, and asks nothing', !!(await until(() => last.ended)) && (await asked()).length === 0)
-  check('...and takes every permission back', Object.values(remembered().allowed).every((v) => v === false))
+  check('...and keeps what was allowed, for when it is on again', Object.values(remembered().allowed).every((v) => v === true) && remembered().refused?.length === 1 && remembered().enabled === false, JSON.stringify(remembered().allowed))
   check('no page errors', errors.length === 0, errors.join(' | '))
 
   {

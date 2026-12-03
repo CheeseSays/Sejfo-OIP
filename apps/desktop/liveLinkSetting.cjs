@@ -24,20 +24,18 @@ const isOrigin = (o) => typeof o === 'string' && o !== '' && o.length <= 300
 function readLiveLinkSetting(file) {
   try {
     const v = JSON.parse(readFileSync(file, 'utf8'))
-    // what the link was allowed is kept while it was not turned off: on by the person, or on as it is by default
-    const kept = v?.enabled !== false
+    // kept while the link is off as well: turning it off pauses it, and Settings removes a program
     return {
       enabled: typeof v?.enabled === 'boolean' ? v.enabled : undefined,
       token: typeof v?.token === 'string' && TOKEN.test(v.token) ? v.token : undefined,
-      // (a link that was off allows nothing when it is on again, and knows no program)
-      allowed: Object.fromEntries(Object.keys(NO_CHANGES).map((k) => [k, kept && v?.allowed?.[k] === true])),
+      allowed: Object.fromEntries(Object.keys(NO_CHANGES).map((k) => [k, v?.allowed?.[k] === true])),
       // each with what it may change, which it asked for and was allowed, and nothing that does not read
       clients:
-        kept && Array.isArray(v?.clients)
+        Array.isArray(v?.clients)
           ? v.clients.filter(isClient).map(({ name, origin, hash, added, allowed }) => ({ name, origin, hash, added, allowed: Object.fromEntries(Object.keys(NO_CHANGES).map((k) => [k, allowed?.[k] === true])) }))
           : [],
       // the pages the person refused to let connect, which are not asked about again
-      refused: kept && Array.isArray(v?.refused) ? [...new Set(v.refused.filter(isOrigin))].slice(-MAX_REFUSED) : [],
+      refused: Array.isArray(v?.refused) ? [...new Set(v.refused.filter(isOrigin))].slice(-MAX_REFUSED) : [],
     }
   } catch {
     return { enabled: undefined, token: undefined, allowed: { ...NO_CHANGES }, clients: [], refused: [] }

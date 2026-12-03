@@ -1628,13 +1628,10 @@ async function setLiveLink(win, on) {
     liveLink = null
     if (link) await link.close()
     liveAllowed = false
-    // turned on again, it only shows: what it may change is asked for again
-    liveMay = { ...NO_LIVE_CHANGES }
+    // A pause: turned on again, the paired programs, what each may do, the token's switches and the refused pages are
+    // as they were. Settings removes a program or makes a new token. Only the Cancels of this launch are forgotten.
     liveDeclined.clear()
-    // and knows no program: each pairs again
-    liveClients = []
     livePairDeclined.clear()
-    liveRefused = []
     rememberLiveLink()
     broadcastLiveLink()
     return liveLinkState()

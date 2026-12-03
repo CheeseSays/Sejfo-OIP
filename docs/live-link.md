@@ -38,13 +38,13 @@ The client keeps its token and uses it from then on. What it may change is its o
 and nothing another program was allowed. Settings lists every program that was let in, with what it may do, each with
 Remove, which ends its streams and stops its token working. While a program has a stream open, the app's toolbar
 names it beside Play and Stop, and a click there opens that list. The app keeps only a hash of each token. Turning the link
-off forgets them all.
+off pauses it: every stream ends, and turned on again it knows the same programs, each with what it may do.
 
 The question says so when the program is a web page, and to allow it only when the person opened that page to use with
 the app. While the question is open, other requests from the same place wait for the same answer. After a no, that place
 is not asked again, so a page cannot keep putting the question on the screen. A page's address is remembered across
 launches, and Settings lists it with Ask again. A program that is not a page is asked again after the app restarts,
-since all of those come from the same place. Turning the link off forgets the refused pages too.
+since all of those come from the same place.
 
 ### The token in Settings
 
@@ -126,7 +126,7 @@ With several windows open, the link is to the one the person used last, and a st
 ## Changing things
 
 Each of four permissions is off until the person turns it on. A paired program has its own, which it asked for when it
-paired (Pairing, above). The token in Settings has the switches there. Turning the link off takes them all back.
+paired (Pairing, above). The token in Settings has the switches there. Turning the link off keeps them all.
 `hello` says which are on, for the client asking, as `allowed`.
 
 A request for a permission that is off asks the person then, and waits for the answer. Allow turns it on for that

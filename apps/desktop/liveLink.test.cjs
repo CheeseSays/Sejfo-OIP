@@ -430,9 +430,10 @@ test('what is remembered, and when it is served', () => {
     assert.deepEqual(readLiveLinkSetting(file).clients, [{ ...client, allowed: NONE }])
     writeLiveLinkSetting(file, { enabled: true, token, clients: [{ ...client, allowed: { load: true, control: 'yes', other: true } }] })
     assert.deepEqual(readLiveLinkSetting(file).clients[0].allowed, { ...NONE, load: true })
+    // turned off, it keeps them: off is a pause
     writeLiveLinkSetting(file, { enabled: false, token, clients: [client], refused: ['http://a.test'] })
-    assert.deepEqual(readLiveLinkSetting(file).clients, [])
-    assert.deepEqual(readLiveLinkSetting(file).refused, [])
+    assert.equal(readLiveLinkSetting(file).clients.length, 1)
+    assert.deepEqual(readLiveLinkSetting(file).refused, ['http://a.test'])
     // on by default (no choice made) keeps its programs and what it was allowed, as on by the person does
     writeLiveLinkSetting(file, { enabled: undefined, token, allowed: { ...NONE, write: true }, clients: [client] })
     assert.equal(readLiveLinkSetting(file).enabled, undefined)
@@ -591,14 +592,14 @@ test('what the editor refuses is told, and no answer is an error', () =>
     assert.deepEqual([(await post()).status, (await post()).body.error], [409, 'the simulation is running already'])
   }))
 
-test('what may be changed is remembered while the link is on, and only what was allowed', () => {
+test('what may be changed is remembered, off too, and only what was allowed', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oip-live-'))
   const file = join(dir, 'x.json')
   const token = newToken()
   writeLiveLinkSetting(file, { enabled: true, token, allowed: { ...NONE, force: true } })
   assert.deepEqual(readLiveLinkSetting(file).allowed, { ...NONE, force: true })
   writeLiveLinkSetting(file, { enabled: false, token, allowed: { ...NONE, force: true } })
-  assert.deepEqual(readLiveLinkSetting(file).allowed, NONE)
+  assert.deepEqual(readLiveLinkSetting(file).allowed, { ...NONE, force: true })
   writeFileSync(file, JSON.stringify({ enabled: true, allowed: { write: 'yes', force: 1, other: true } }))
   assert.deepEqual(readLiveLinkSetting(file).allowed, NONE)
   rmSync(dir, { recursive: true, force: true })

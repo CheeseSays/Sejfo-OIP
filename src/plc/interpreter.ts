@@ -972,9 +972,13 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
         const step = s.by ? num(evalScalar(s.by)) : 1
         if (step === 0) throw new StFault(FAULT.WATCHDOG, 'FOR loop step is zero: it would never end', s.pos)
         let count = 0
-        for (let i = num(evalScalar(s.from)); step > 0 ? i <= to : i >= to; i += step) {
+        for (let i = num(evalScalar(s.from)); ; i += step) {
           store(s.varName)[s.varName] = coerceScalar(vt, i)
           holding?.apply()
+          // The variable is stored before the test, so a loop that ends at its bound leaves it one step past the
+          // last pass, and a loop that makes no pass leaves the start value: what a program testing `i > to` after
+          // the loop expects, and what other IEC compilers leave.
+          if (!(step > 0 ? i <= to : i >= to)) break
           try {
             for (const st of s.body) execStmt(st, now)
           } catch (e) {
@@ -1045,9 +1049,12 @@ function buildPou(declared: Decl[], body: Stmt[], fbDefs: FbDefMap, funcs: FuncD
     const max = vt === 'LINT' ? 2n ** 63n - 1n : 2n ** 64n - 1n
     let count = 0
     let i = wrap64(vt, big(evalScalar(s.from)))
-    while (step > 0n ? i <= to : i >= to) {
+    for (;;) {
+      // stored before the test, as the narrower loop does; a loop that ends at the edge of the type's range has no
+      // next value to store, and leaves the last pass's
       store(s.varName)[s.varName] = i
       holding?.apply()
+      if (!(step > 0n ? i <= to : i >= to)) break
       try {
         for (const st of s.body) execStmt(st, now)
       } catch (e) {

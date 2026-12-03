@@ -508,6 +508,17 @@ FOR j := 1 TO 3 DO k := k + 1; j := 100; END_FOR;`,
         rejects: /cannot assign to FOR control variable 'j'/,
       },
       {
+        // The variable is stored before each test of the bound, so a loop that ends at its bound leaves it one
+        // step past the last pass, and a loop that makes no pass leaves the start value. MATIEC and STruC++ agree.
+        name: 'a FOR variable is one step past its last pass after the loop',
+        src: `VAR i : INT; j : INT := 7; k : INT; n : INT; END_VAR
+n := 0;
+FOR i := 1 TO 3 DO n := n + 1; END_FOR;
+FOR j := 5 TO 4 DO n := n + 100; END_FOR;
+FOR k := 1 TO 5 DO IF k = 2 THEN EXIT; END_IF; END_FOR;`,
+        steps: [{ expect: { i: 4, j: 5, k: 2, n: 3 } }],
+      },
+      {
         name: 'FOR sums with a descending BY step',
         src: `VAR i : INT; hits : INT; sum : INT; END_VAR
 hits := 0; sum := 0;

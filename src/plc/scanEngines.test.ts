@@ -254,6 +254,37 @@ END_PROGRAM`
     expect(r.compared).toBeGreaterThan(40 * 10)
   })
 
+  it('a FOR variable is one step past its last pass after the loop, on both engines', () => {
+    both(`PROGRAM Main
+VAR a : INT; b : INT := 9; c : INT; d : INT; e : INT; f : USINT; g : LINT; h : LINT; k : INT; m : DINT := 3; n : INT; END_VAR
+n := 0;
+FOR a := 1 TO 3 DO n := n + 1; END_FOR;
+FOR b := 5 TO 4 DO n := n + 100; END_FOR;
+FOR c := 10 TO 0 BY -3 DO n := n + 1; END_FOR;
+FOR d := 1 TO 5 DO IF d = 2 THEN EXIT; END_IF; END_FOR;
+FOR e := 32000 TO 32767 BY 500 DO n := n + 1; END_FOR;
+FOR f := 250 TO 255 DO n := n + 1; END_FOR;
+FOR g := 1 TO 3 DO n := n + 1; END_FOR;
+FOR h := 9223372036854775805 TO 9223372036854775807 DO n := n + 1; END_FOR;
+FOR k := 1 TO m DO n := n + 1; END_FOR;
+END_PROGRAM`, 2, {
+      a: 4,
+      // no pass: the start value
+      b: 5,
+      c: -2,
+      // left by EXIT: the pass it left
+      d: 2,
+      // the step past the last pass is out of the type's range, and wraps
+      e: -32536,
+      f: 0,
+      g: 4,
+      // a 64-bit counter at the edge of its range has no next value
+      h: '9223372036854775807',
+      k: 4,
+      n: 24,
+    })
+  })
+
   it('REAL ADD and MUL with three inputs round after each step, as the operators do', () => {
     // 2^24 + 1 rounds back to 2^24 in a REAL, twice; summed in binary64 and rounded once it would be 2^24 + 2
     both(`PROGRAM Main VAR a : REAL := 16777216.0; b : REAL := 1.0; s : REAL; s2 : REAL; same : BOOL; END_VAR

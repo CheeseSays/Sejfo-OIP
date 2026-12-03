@@ -1207,9 +1207,9 @@ export class Emitter {
     this.open({ exit: n })
     w.u8(0x03).u8(VOID)
     this.open()
-    // step > 0 ? i <= end : i >= end
-    w.u8(0x20).uleb(i).u8(0x20).uleb(end).u8(0x57).u8(0x20).uleb(i).u8(0x20).uleb(end).u8(0x59).u8(0x20).uleb(step).u8(0x42).sleb(0).u8(0x55).u8(0x1b)
-    w.u8(0x45).u8(0x0d).uleb(1)
+    // The variable is stored before the test, as the walker does: a loop that ends at its bound leaves it one step
+    // past the last pass, and a loop that makes no pass leaves the start value. That last value can be one step out
+    // of the type's range even where every pass is in it, and the store keeps its low bits.
     const held = this.local(I32)
     w.u8(0x20).uleb(i)
     if (bounded) w.u8(0xa7)
@@ -1217,6 +1217,9 @@ export class Emitter {
     w.u8(0x21).uleb(held)
     this.place(counter, held, kindOf(vt))
     this.hold()
+    // step > 0 ? i <= end : i >= end
+    w.u8(0x20).uleb(i).u8(0x20).uleb(end).u8(0x57).u8(0x20).uleb(i).u8(0x20).uleb(end).u8(0x59).u8(0x20).uleb(step).u8(0x42).sleb(0).u8(0x55).u8(0x1b)
+    w.u8(0x45).u8(0x0d).uleb(1)
     w.u8(0x02).u8(VOID)
     this.open({ cont: n })
     this.list(s.body)
@@ -1258,11 +1261,12 @@ export class Emitter {
     this.open({ exit: n })
     w.u8(0x03).u8(VOID)
     this.open()
+    // stored before the test, as forLoop does
+    this.place(counter, i, kindOf(vt))
+    this.hold()
     // step > 0 ? i <= end : i >= end, in the counter's own order
     w.u8(0x20).uleb(i).u8(0x20).uleb(end).u8(unsigned ? 0x58 : 0x57).u8(0x20).uleb(i).u8(0x20).uleb(end).u8(unsigned ? 0x5a : 0x59).u8(0x20).uleb(step).u8(0x42).sleb(0).u8(0x55).u8(0x1b)
     w.u8(0x45).u8(0x0d).uleb(1)
-    this.place(counter, i, kindOf(vt))
-    this.hold()
     w.u8(0x02).u8(VOID)
     this.open({ cont: n })
     this.list(s.body)

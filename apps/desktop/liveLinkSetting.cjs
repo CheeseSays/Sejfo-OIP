@@ -10,6 +10,10 @@ const TOKEN = /^[A-Za-z0-9_-]{32,200}$/
 /** What a client may change: nothing, until the person allows it. */
 const NO_CHANGES = { write: false, force: false, control: false, load: false }
 
+/** A paired program as it is kept: its name, the page it is (null for a program that is not one), and its token's hash. */
+const isClient = (c) =>
+  typeof c?.name === 'string' && c.name !== '' && c.name.length <= 60 && (c.origin === null || (typeof c.origin === 'string' && c.origin.length <= 300)) && typeof c.hash === 'string' && /^[0-9a-f]{64}$/.test(c.hash) && Number.isFinite(c.added)
+
 /** The remembered choice and token, each undefined when there is none or it does not read. */
 function readLiveLinkSetting(file) {
   try {
@@ -17,18 +21,23 @@ function readLiveLinkSetting(file) {
     return {
       enabled: typeof v?.enabled === 'boolean' ? v.enabled : undefined,
       token: typeof v?.token === 'string' && TOKEN.test(v.token) ? v.token : undefined,
-      // (a link that was off allows nothing when it is on again)
+      // (a link that was off allows nothing when it is on again, and knows no program)
       allowed: Object.fromEntries(Object.keys(NO_CHANGES).map((k) => [k, v?.enabled === true && v?.allowed?.[k] === true])),
+      // each with what it may change, which it asked for and was allowed, and nothing that does not read
+      clients:
+        v?.enabled === true && Array.isArray(v?.clients)
+          ? v.clients.filter(isClient).map(({ name, origin, hash, added, allowed }) => ({ name, origin, hash, added, allowed: Object.fromEntries(Object.keys(NO_CHANGES).map((k) => [k, allowed?.[k] === true])) }))
+          : [],
     }
   } catch {
-    return { enabled: undefined, token: undefined, allowed: { ...NO_CHANGES } }
+    return { enabled: undefined, token: undefined, allowed: { ...NO_CHANGES }, clients: [] }
   }
 }
 
 /** Remember them, readable by this user alone. Best-effort: a failed write only loses the choice on the next launch. */
-function writeLiveLinkSetting(file, { enabled, token, allowed = NO_CHANGES }) {
+function writeLiveLinkSetting(file, { enabled, token, allowed = NO_CHANGES, clients = [] }) {
   try {
-    writeFileSync(file, JSON.stringify({ enabled, token, allowed }), { mode: 0o600 })
+    writeFileSync(file, JSON.stringify({ enabled, token, allowed, clients }), { mode: 0o600 })
   } catch {
     /* best-effort */
   }

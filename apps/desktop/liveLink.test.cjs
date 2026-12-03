@@ -8,7 +8,7 @@ const http = require('node:http')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { test } = require('node:test')
-const { LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, startLiveLink } = require('./liveLink.cjs')
+const { LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, startLiveLink, tokenHash } = require('./liveLink.cjs')
 const { liveLinkAtStartup, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
 
 const PROGRAM = { kind: 'text', id: 'a'.repeat(64), source: 'a'.repeat(64), variables: 2 }
@@ -308,18 +308,130 @@ test('a new token ends what the old one opened; turning it off ends all', async 
   assert.equal(after, 'nothing')
 })
 
+test('a program asks to connect, and is given a token of its own only when the person allows it', async () => {
+  let manual = newToken()
+  const paired = new Map()
+  const asked = []
+  let answer = true
+  const host = new LiveLinkHost({ askTimeoutMs: 100 })
+  const link = await startLiveLink(host, {
+    port: 0,
+    token: () => manual,
+    accepts: (t) => t === manual || paired.has(tokenHash(t)),
+    pair: async (who) => {
+      asked.push(who)
+      if (!answer) return null
+      const t = newToken()
+      paired.set(tokenHash(t), who)
+      return t
+    },
+  })
+  const req = (path, { method = 'GET', body, headers = {} } = {}) =>
+    new Promise((resolve, reject) => {
+      const r = http.request(`${link.url}${path}`, { method, agent: false, headers }, (res) => {
+        let text = ''
+        res.on('data', (c) => (text += c))
+        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }))
+      })
+      r.on('error', reject)
+      r.end(body)
+    })
+  try {
+    const pair = (body, headers = {}) => req('/v1/pair', { method: 'POST', body: JSON.stringify(body), headers })
+    const allowed = await pair({ name: 'IronPLC Playground' }, { Origin: 'http://127.0.0.1:58445' })
+    assert.equal(allowed.status, 200)
+    assert.deepEqual(asked, [{ name: 'IronPLC Playground', origin: 'http://127.0.0.1:58445', wants: [] }])
+    // the token it was given lets it in, as the one Settings shows does
+    assert.equal((await req('/v1/hello', { headers: { Authorization: `Bearer ${allowed.body.token}` } })).status, 200)
+    assert.equal((await req('/v1/hello', { headers: { Authorization: `Bearer ${manual}` } })).status, 200)
+    // a program that is not a page sends no Origin, and an Origin that is not one is not passed on
+    await pair({ name: 'a script' })
+    await pair({ name: 'odd' }, { Origin: 'not an origin' })
+    assert.deepEqual(asked.slice(1).map((a) => a.origin), [null, null])
+    answer = false
+    assert.equal((await pair({ name: 'a page' }, { Origin: 'https://example.com' })).status, 403)
+    for (const body of [{}, { name: '' }, { name: 'x'.repeat(61) }, { name: 'a\nb' }, { name: 5 }, { name: 'p', wants: 'load' }, { name: 'p', wants: ['nope'] }, { name: 'p', wants: ['load', 'load'] }]) assert.equal((await pair(body)).status, 400, JSON.stringify(body))
+    // what it wants is passed on in the order the permissions are asked about
+    await pair({ name: 'wants', wants: ['load', 'write'] })
+    assert.deepEqual(asked.at(-1).wants, ['write', 'load'])
+    assert.equal((await req('/v1/pair', { method: 'POST', body: '{' })).status, 400)
+    assert.equal((await req('/v1/pair')).status, 405)
+    // the address check still holds for it
+    assert.equal((await pair({ name: 'x' }, { Host: 'evil.example:80' })).status, 403)
+    assert.equal(asked.length, 5)
+    // one program's streams end when it is removed, and no other's
+    const open = []
+    const watch = (token) =>
+      new Promise((resolve) => {
+        const r = http.request(`${link.url}/v1/stream`, { method: 'POST', agent: false, headers: { Authorization: `Bearer ${token}` } }, (res) => resolve(res))
+        open.push(r)
+        r.end('{"all":true}')
+      })
+    await watch(allowed.body.token)
+    await watch(manual)
+    assert.equal(host.streams.size, 2)
+    host.endWho(tokenHash(allowed.body.token), 'removed')
+    await settle()
+    assert.deepEqual([...host.streams].map((s) => s.who), [tokenHash(manual)])
+    for (const r of open) r.on('error', () => {}).destroy()
+    // a replaced manual token does not let in, and a paired one still does
+    manual = newToken()
+    assert.equal((await req('/v1/hello', { headers: { Authorization: `Bearer ${allowed.body.token}` } })).status, 200)
+  } finally {
+    await link.close()
+  }
+})
+
+test('what a client may change is its own: another token is not let do it, nor told it may', async () => {
+  const one = newToken()
+  const two = newToken()
+  const host = new LiveLinkHost({ askTimeoutMs: 100, allowed: (who) => (who === tokenHash(one) ? { ...NONE, control: true } : NONE) })
+  const asked = []
+  const link = await startLiveLink(host, { port: 0, token: () => one, accepts: (t) => t === one || t === two, ask: async (what, who) => (asked.push([what, who]), false) })
+  const p = page(host, 1)
+  p.answer = () => ({ done: true })
+  const call = (token, path, body) =>
+    new Promise((resolve, reject) => {
+      const r = http.request(`${link.url}${path}`, { method: body ? 'POST' : 'GET', agent: false, headers: { Authorization: `Bearer ${token}` } }, (res) => {
+        let text = ''
+        res.on('data', (c) => (text += c))
+        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }))
+      })
+      r.on('error', reject)
+      r.end(body)
+    })
+  try {
+    assert.equal((await call(one, '/v1/hello')).body.allowed.control, true)
+    assert.equal((await call(two, '/v1/hello')).body.allowed.control, false)
+    assert.equal((await call(one, '/v1/control', '{"action":"stop"}')).status, 200)
+    assert.equal((await call(two, '/v1/control', '{"action":"stop"}')).status, 403)
+    // and the question is asked about the one that asked
+    assert.deepEqual(asked, [['control', tokenHash(two)]])
+  } finally {
+    await link.close()
+  }
+})
+
 test('what is remembered, and when it is served', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oip-live-'))
   try {
     const file = join(dir, 'live-link.json')
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [] })
     const token = newToken()
     writeLiveLinkSetting(file, { enabled: true, token })
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token, allowed: NONE })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: true, token, allowed: NONE, clients: [] })
+    // a paired program is remembered by its token's hash while the link is on, and one that does not read is dropped
+    const client = { name: 'IronPLC Playground', origin: 'http://127.0.0.1:58445', hash: tokenHash(newToken()), added: 1 }
+    writeLiveLinkSetting(file, { enabled: true, token, clients: [client, { ...client, hash: 'not a hash' }, { ...client, origin: 5 }] })
+    assert.deepEqual(readLiveLinkSetting(file).clients, [{ ...client, allowed: NONE }])
+    writeLiveLinkSetting(file, { enabled: true, token, clients: [{ ...client, allowed: { load: true, control: 'yes', other: true } }] })
+    assert.deepEqual(readLiveLinkSetting(file).clients[0].allowed, { ...NONE, load: true })
+    writeLiveLinkSetting(file, { enabled: false, token, clients: [client] })
+    assert.deepEqual(readLiveLinkSetting(file).clients, [])
     writeFileSync(file, JSON.stringify({ enabled: 'yes', token: 'short' }))
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [] })
     writeFileSync(file, '{')
-    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE })
+    assert.deepEqual(readLiveLinkSetting(file), { enabled: undefined, token: undefined, allowed: NONE, clients: [] })
     assert.equal(readFileSync(file, 'utf8'), '{')
   } finally {
     rmSync(dir, { recursive: true, force: true })

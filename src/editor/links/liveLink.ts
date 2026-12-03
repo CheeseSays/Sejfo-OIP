@@ -55,6 +55,7 @@ export interface LiveLinkApi {
   linkState(): Promise<LiveLinkState>
   setLink(on: boolean): Promise<LiveLinkState & { error?: string }>
   newToken(): Promise<LiveLinkState>
+  removeClient(id: string): Promise<LiveLinkState>
   setAllowed(what: LiveChange, on: boolean): Promise<LiveLinkState>
   onLinkChange(cb: (s: LiveLinkState) => void): () => void
 }
@@ -74,12 +75,26 @@ export interface LiveChanges {
   load(name: string, wasm: Uint8Array<ArrayBuffer>, manifest: unknown): Promise<string | null>
 }
 
+/** A program the person let connect (docs/live-link.md, Pairing): what it calls itself, and the page it is. */
+export interface LiveClient {
+  id: string
+  name: string
+  /** the page's address as the browser gave it; null for a program that is not a page */
+  origin: string | null
+  /** when it was let in, ms since 1970 */
+  added: number
+  /** what it may change: what it asked for, and was allowed */
+  allowed?: Record<LiveChange, boolean>
+}
+
 /** The link as Settings shows it. The token is '' while it is off. */
 export interface LiveLinkState {
   enabled: boolean
   url: string
   token: string
   allowed: Record<LiveChange, boolean>
+  /** absent from a shell from before pairing */
+  clients?: LiveClient[]
 }
 
 export function liveLinkApi(): LiveLinkApi | null {

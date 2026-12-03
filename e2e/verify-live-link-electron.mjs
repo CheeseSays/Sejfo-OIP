@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { createServer } from 'node:net'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -163,6 +164,35 @@ try {
   await app.evaluate(({ clipboard: c }, text) => c.writeText(text), clipboardBefore)
   check('Copy puts the token on the clipboard, and the page never shows it', !!token && !(await page.evaluate((t) => document.body.innerText.includes(t), token)))
   check('...and Copy connection the address and the token in one', connection === `${base}#${token}`, connection ?? '')
+
+  // --- pairing: a program asks, and the person answers in the app ---
+  const ORIGIN = 'http://127.0.0.1:58445'
+  const pair = (name, origin = ORIGIN, wants) =>
+    new Promise((resolve, reject) => {
+      // (http, not fetch: a page's browser sets Origin, and fetch here would not send one)
+      const r = http.request(`${base}/v1/pair`, { method: 'POST', agent: false, headers: { Origin: origin } }, (res) => {
+        let text = ''
+        res.on('data', (c) => (text += c))
+        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }))
+      })
+      r.on('error', reject)
+      r.end(JSON.stringify(wants ? { name, wants } : { name }))
+    })
+  await script([1])
+  const declined = await pair('A Page')
+  check('a program that asks to connect is asked about, by its name and address, and Cancel gives no token', declined.status === 403 && (await asked()).length === 1 && (await asked())[0].includes(`“A Page” at ${ORIGIN} asks to connect`), JSON.stringify(await asked()))
+  check('...and that address is not asked again', (await pair('A Page')).status === 403 && (await asked()).length === 1)
+  await script([0])
+  const paired = await pair('IronPLC Playground', 'http://localhost:9999', ['load', 'control'])
+  check('one question asks to connect and for all it wants', (await asked()).length === 1 && (await asked())[0].includes('asks to connect to the live link, and to run and stop the simulation and load a compiled program into your project.'), JSON.stringify(await asked()))
+  const its = (await get('/v1/hello', paired.body.token))?.body
+  check('Allow gives it a token of its own, which lets it in', paired.status === 200 && !!its)
+  check('...with what it asked for, and the token in Settings none of it', its?.allowed?.load === true && its?.allowed?.control === true && its?.allowed?.write === false && (await get('/v1/hello', token))?.body?.allowed?.load === false, JSON.stringify(its?.allowed))
+  check('...kept as a hash, not the token', JSON.stringify(remembered().clients?.map((c) => c.name)) === '["IronPLC Playground"]' && !JSON.stringify(remembered()).includes(paired.body.token))
+  const removeId = await until(() => page.evaluate(() => document.querySelector('[data-testid^="setting-live-remove-"]')?.dataset.testid ?? null))
+  check('Settings lists it, with what it may do and Remove', !!removeId && /http:\/\/localhost:9999[\s\S]*runs and stops[\s\S]*loads programs/.test(await page.evaluate(() => document.querySelector('[data-testid="settings-live-link"]').innerText)))
+  await click(removeId)
+  check('...and Remove stops its token working, and no other', !!(await until(async () => (await get('/v1/hello', paired.body.token))?.status === 401)) && (await get('/v1/hello', token))?.status === 200 && remembered().clients?.length === 0)
   await page.evaluate(() => window.__oip.store.setSettingsOpen?.(false))
   await page.keyboard.press('Escape')
 

@@ -31,6 +31,34 @@ const STOPPED = { running: false, paused: false, speed: 1, time: 0, fault: null 
 
 const newToken = () => randomBytes(32).toString('base64url')
 const digest = (s) => createHash('sha256').update(s).digest()
+/** what is kept of a paired client's token: its hash, so the setting file cannot be used to connect */
+const tokenHash = (s) => digest(s).toString('hex')
+/** a pairing request's body, and the longest name a program may give itself */
+const PAIR_BODY = 4096
+const MAX_CLIENT_NAME = 60
+/** the permissions, in the order they are asked about */
+const KINDS = ['write', 'force', 'control', 'load']
+
+/** A small JSON body, or null when it is not one or is too large. */
+function readJson(req, limit) {
+  return new Promise((resolve) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (c) => {
+      size += c.length
+      if (size <= limit) chunks.push(c)
+    })
+    req.on('end', () => {
+      if (size > limit) return resolve(null)
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch {
+        resolve(null)
+      }
+    })
+    req.on('error', () => resolve(null))
+  })
+}
 /** compared by hash, so neither the length nor the first difference shows in the time it takes */
 const sameToken = (a, b) => timingSafeEqual(digest(a), digest(b))
 
@@ -39,10 +67,12 @@ const json = (v) => (typeof v === 'number' && !Number.isFinite(v) ? String(v) : 
 
 /** One open stream: what it watches, what its client was last sent, and what waits for it to keep up. */
 class Stream {
-  constructor(res, want) {
+  constructor(res, want, who = '') {
     this.res = res
     /** a set of names, or null for all */
     this.want = want
+    /** the hash of the token it was opened with, so one client's streams can be ended */
+    this.who = who
     this.sent = new Map()
     this.waiting = new Map()
     this.time = 0
@@ -109,7 +139,7 @@ class Stream {
 class LiveLinkHost {
   constructor(opts = {}) {
     this.info = { app: 'Open Industry Project', version: opts.version ?? '' }
-    /** what a client may change: { write, force, control, load } */
+    /** what the client with a token may change: { write, force, control, load }, by the token's hash (tokenHash) */
     this.allowed = opts.allowed ?? (() => ({ write: false, force: false, control: false, load: false }))
     this.askTimeoutMs = opts.askTimeoutMs ?? ASK_TIMEOUT_MS
     /** id -> { send, keepAwake, program, state } */
@@ -150,7 +180,7 @@ class LiveLinkHost {
     if (this.serving === id) {
       this.serving = null
       this.use()
-      if (this.serving === null) for (const s of this.streams) s.hello(this.hello())
+      if (this.serving === null) for (const s of this.streams) s.hello(this.hello(s.who))
     }
   }
 
@@ -166,7 +196,7 @@ class LiveLinkHost {
 
   /** What is watched is another program now: every stream starts over. */
   changed() {
-    for (const s of this.streams) s.hello(this.hello())
+    for (const s of this.streams) s.hello(this.hello(s.who))
     this.outgrown()
     this.want()
   }
@@ -175,8 +205,9 @@ class LiveLinkHost {
     return this.windows.get(this.serving) ?? null
   }
 
-  hello() {
-    return { oip: VERSION, ...this.info, allowed: { ...this.allowed() }, program: this.window?.program ?? null, state: this.window?.state ?? { ...STOPPED } }
+  /** What is running, and what the client who may change. */
+  hello(who = '') {
+    return { oip: VERSION, ...this.info, allowed: { ...this.allowed(who) }, program: this.window?.program ?? null, state: this.window?.state ?? { ...STOPPED } }
   }
 
   /** `all` was for a small program, and this one is not. */
@@ -261,20 +292,30 @@ class LiveLinkHost {
 
   // --- what a client asks ---
 
-  open(res, want) {
-    const s = new Stream(res, want)
+  open(res, want, who = '') {
+    const s = new Stream(res, want, who)
     this.streams.add(s)
     res.on('close', () => {
       clearInterval(s.timer)
       if (this.streams.delete(s)) this.want()
     })
-    s.hello(this.hello())
+    s.hello(this.hello(who))
     // the editor sends every wanted value when it hears what is wanted, and a stream passes on what it has not sent
     this.want()
   }
 
   endAll(error) {
     for (const s of [...this.streams]) {
+      this.streams.delete(s)
+      s.end(error)
+    }
+    this.want()
+  }
+
+  /** End the streams opened with one token (its hash, tokenHash): a client removed, or a token replaced. */
+  endWho(who, error) {
+    for (const s of [...this.streams]) {
+      if (s.who !== who) continue
       this.streams.delete(s)
       s.end(error)
     }
@@ -341,17 +382,34 @@ function badValues(b) {
  * Serve `host` on loopback. `token`: a function, so a new one counts at once. `ask(what)`: a change that is not
  * allowed asks the person, and the request waits for the answer; it resolves true when they allow it.
  */
-function startLiveLink(host, { port = DEFAULT_PORT, token, ask = () => Promise.resolve(false) }) {
+function startLiveLink(host, { port = DEFAULT_PORT, token, accepts = (t) => sameToken(t, token()), ask = () => Promise.resolve(false), pair = null }) {
   const server = http.createServer(async (req, res) => {
     const at = server.address()?.port ?? port
     if (req.headers.host !== `127.0.0.1:${at}` && req.headers.host !== `localhost:${at}`) return send(res, 403, { error: 'this server is at 127.0.0.1' })
     // a browser's question before the request, which carries no token
     if (req.method === 'OPTIONS') return send(res, 204)
-    const given = /^Bearer ([\x21-\x7e]{1,200})$/.exec(req.headers.authorization ?? '')
-    if (!given || !sameToken(given[1], token())) return send(res, 401, { error: 'the token is missing or is not this one: Settings > Live link has it' }, { 'WWW-Authenticate': 'Bearer' })
     const path = (req.url ?? '').split('?')[0]
     const only = (method) => (req.method === method ? true : (send(res, 405, { error: `${path} is asked with ${method}` }, { Allow: method }), false))
-    if (path === '/v1/hello') return void (only('GET') && send(res, 200, host.hello()))
+    // the one request without a token: it asks the person for one
+    if (path === '/v1/pair' && pair) {
+      if (!only('POST')) return
+      const body = await readJson(req, PAIR_BODY)
+      if (res.destroyed) return
+      const name = typeof body?.name === 'string' ? body.name.trim() : ''
+      if (name === '' || name.length > MAX_CLIENT_NAME || /[\p{Cc}]/u.test(name)) return send(res, 400, { error: `the body is {"name": what the program is called, 1 to ${MAX_CLIENT_NAME} characters}` })
+      // what it will change, asked for in the same question (each a permission: write, force, control, load)
+      const wants = body.wants ?? []
+      if (!Array.isArray(wants) || wants.some((w) => !KINDS.includes(w)) || new Set(wants).size !== wants.length) return send(res, 400, { error: `"wants" is a list of ${KINDS.join(', ')}` })
+      // what a browser says the page is, which the page cannot set; a program that is not a page sends none
+      const origin = typeof req.headers.origin === 'string' && /^[a-z][a-z0-9+.-]*:\/\/[^\s/]{1,253}$/i.test(req.headers.origin) ? req.headers.origin : null
+      const given = await pair({ name, origin, wants: KINDS.filter((k) => wants.includes(k)) })
+      if (res.destroyed) return
+      return given ? send(res, 200, { token: given }) : send(res, 403, { error: 'the person did not allow it' })
+    }
+    const given = /^Bearer ([\x21-\x7e]{1,200})$/.exec(req.headers.authorization ?? '')
+    if (!given || !accepts(given[1])) return send(res, 401, { error: 'the token is missing or is not this one: Settings > Live link has it' }, { 'WWW-Authenticate': 'Bearer' })
+    const who = tokenHash(given[1])
+    if (path === '/v1/hello') return void (only('GET') && send(res, 200, host.hello(who)))
     if (path === '/v1/variables') {
       if (!only('GET')) return
       const program = host.window?.program
@@ -363,7 +421,7 @@ function startLiveLink(host, { port = DEFAULT_PORT, token, ask = () => Promise.r
     if (path !== '/v1/stream' && !change) return send(res, 404, { error: `not found: /v1/hello, /v1/variables, /v1/stream and ${Object.keys(CHANGES).join(', ')} are` })
     if (!only('POST')) return
     // (the body waits, unread, while the person is asked)
-    if (change && !host.allowed()[change.needs] && !(await ask(change.needs))) return void (!res.destroyed && send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` }))
+    if (change && !host.allowed(who)[change.needs] && !(await ask(change.needs, who))) return void (!res.destroyed && send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` }))
     if (res.destroyed) return
     const chunks = []
     const limit = change?.limit ?? MAX_BODY
@@ -388,8 +446,8 @@ function startLiveLink(host, { port = DEFAULT_PORT, token, ask = () => Promise.r
         const why = typeof body !== 'object' || body === null || Array.isArray(body) ? 'the body is an object' : change.bad(body)
         if (why) return send(res, 400, { error: why })
         // (asked again: the body took time to come)
-        if (!host.allowed()[change.needs]) return send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` })
-        if (!sameToken(given[1], token())) return send(res, 401, { error: 'the token was replaced' })
+        if (!host.allowed(who)[change.needs]) return send(res, 403, { error: `${path} needs a permission it does not have: Settings > Live link has it` })
+        if (!accepts(given[1])) return send(res, 401, { error: 'the token was replaced' })
         if (!change.any && host.window?.program?.id !== body.program) return send(res, 409, { error: 'another program is running, or none' })
         return void host.ask(change.ask, body).then((a) => {
           if (res.destroyed) return
@@ -404,7 +462,7 @@ function startLiveLink(host, { port = DEFAULT_PORT, token, ask = () => Promise.r
       if (host.streams.size >= MAX_STREAMS) return send(res, 503, { error: `at most ${MAX_STREAMS} streams are open at once` })
       res.writeHead(200, { ...CORS, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
       req.socket.setNoDelay(true)
-      host.open(res, w.want)
+      host.open(res, w.want, who)
     })
   })
   return new Promise((resolve) => {
@@ -460,4 +518,4 @@ function registerLiveLink(ipcMain, host) {
   ipcMain.on('livelink:answer', (event, m) => host.answer(event.sender.id, m?.n, m?.answer))
 }
 
-module.exports = { DEFAULT_PORT, LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, registerLiveLink, startLiveLink }
+module.exports = { DEFAULT_PORT, LiveLinkHost, MAX_NAMES, MAX_STREAMS, newToken, registerLiveLink, startLiveLink, tokenHash }

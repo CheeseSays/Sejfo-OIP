@@ -140,13 +140,19 @@ const M = defineMessages('settings', {
   changeFolder: 'Change folder…',
   liveLink: 'Live link',
   liveLinkAllow: 'Let other programs watch the running program',
-  liveLinkHint: 'a program or web page you give the token to can see its values. It can change only what you allow below.',
+  liveLinkHint: 'a program or web page you let connect can see its values. It asks here first, with what it will change, and is listed below with what it may do.',
   liveLinkConnection: 'Connection',
-  liveLinkConnectionHint: 'the address and the token in one, to paste into the program that is to watch',
+  liveLinkConnectionHint: 'for a program that cannot ask to connect: the address and the token in one, to paste into it',
+  liveClientLocal: 'a program on this computer',
+  liveClientRemove: 'Remove',
+  liveTagWrite: 'changes values',
+  liveTagForce: 'forces values',
+  liveTagControl: 'runs and stops',
+  liveTagLoad: 'loads programs',
   liveLinkUrl: 'Address',
   liveLinkUrlHint: 'give this and the token to the program that is to watch',
   liveLinkToken: 'Token',
-  liveLinkTokenHint: 'whoever has it can watch. A new one disconnects them.',
+  liveLinkTokenHint: 'whoever has it can watch, and change what the switches below allow. A new one disconnects them.',
   liveLinkNewToken: 'New token',
   liveWrite: 'Let them change values',
   liveWriteHint: 'one write, as in the Watch panel',
@@ -811,8 +817,23 @@ function LiveLinkGroup(): ReactElement | null {
       </Row>
       {link.enabled && (
         <>
+          {(link.clients ?? []).map((c) => (
+            <Row key={c.id} label={c.name} hint={c.origin ?? t(M.liveClientLocal)}>
+              <span className="setting-control-pair" data-testid={`setting-live-client-${c.id}`}>
+                {/* what this program may do, which it asked for and was allowed; the switches below are the token's */}
+                {LIVE_KINDS.filter((k) => c.allowed?.[k]).map((k) => (
+                  <span key={k} className="setting-path">
+                    {t(LIVE_KIND_TAG[k])}
+                  </span>
+                ))}
+                <button type="button" className="setting-button" data-testid={`setting-live-remove-${c.id}`} disabled={busy} onClick={() => run(api.removeClient(c.id))}>
+                  {t(M.liveClientRemove)}
+                </button>
+              </span>
+            </Row>
+          ))}
           <Row label={t(M.liveLinkConnection)} hint={t(M.liveLinkConnectionHint)}>
-            {/* the token after a #, which a client splits off (docs/live-link.md, Connecting) */}
+            {/* the token after a #, which a client splits off (docs/live-link.md, The token in Settings) */}
             <CopyButton text={`${link.url}#${link.token}`} testId="setting-live-copy-connection" />
           </Row>
           <Row label={t(M.liveLinkUrl)} hint={t(M.liveLinkUrlHint)}>
@@ -852,6 +873,10 @@ function LiveLinkGroup(): ReactElement | null {
     </section>
   )
 }
+
+/** The permissions in the order they are asked about, and a paired program's short word for each in Settings. */
+const LIVE_KINDS = ['write', 'force', 'control', 'load'] as const
+const LIVE_KIND_TAG = { write: M.liveTagWrite, force: M.liveTagForce, control: M.liveTagControl, load: M.liveTagLoad }
 
 function CopyButton({ text, testId }: { text: string; testId: string }): ReactElement {
   const [copied, setCopied] = useState(false)

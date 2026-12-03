@@ -12,19 +12,39 @@ whole client in one file.
 
 ## Connecting
 
-It is off until it is turned on in Settings > Live link, which asks first, then shows the address and a token. A client
-is given both by the person. The address is `http://127.0.0.1:5190`, and every request carries the token:
+It is off until it is turned on in Settings > Live link, which asks first. The address is `http://127.0.0.1:5190`, and
+every request but one carries a token:
 
 ```
 Authorization: Bearer <token>
 ```
 
-Settings also copies both as one connection, the address with the token after a `#`:
-`http://127.0.0.1:5190#<token>`. A client that asks for one thing to paste takes that, and splits it at the `#`. The
-token is never sent in a URL: it goes in the header.
+A request without a token the link takes is answered 401, and one that does not name this server in its `Host` header
+403.
 
-A request without it is answered 401, and one that does not name this server in its `Host` header 403. A page of any
-site may connect once its user has given it the token. A new token, made in Settings, disconnects whoever has the old one.
+### Pairing
+
+A client gets a token of its own by asking for one: `POST /v1/pair` with
+`{ "name": "IronPLC Playground", "wants": ["load", "control"] }`, and no token. `wants` lists the permissions it will
+use (below), and may be left out. The person is asked once, in the app, about all of it: the question names the
+program, the address a page's browser gives for it (the `Origin` header, which a page cannot set), and each thing it
+wants to do. The answer comes once they have answered: `{ "token": "..." }`, or 403 when they say no. A name is 1 to 60
+characters, and is the program's own word for itself.
+
+The client keeps its token and uses it from then on. What it may change is its own: what it asked for and was allowed,
+and nothing another program was allowed. Settings lists every program that was let in, with what it may do, each with
+Remove, which ends its streams and stops its token working. The app keeps only a hash of each token. Turning the link
+off forgets them all.
+
+While the question is open, other requests from the same place wait for the same answer. After a no, that place is not
+asked again until the link is turned off and on, so a page cannot keep putting the question on the screen.
+
+### The token in Settings
+
+For a client that cannot ask, Settings shows a token and the address, and copies both as one connection, the address
+with the token after a `#`: `http://127.0.0.1:5190#<token>`. A client that asks for one thing to paste takes that, and
+splits it at the `#`. A token is never sent in a URL: it goes in the header. A new token, made in Settings, disconnects
+whoever has the old one, and no paired program.
 
 Answers are JSON. An error is `{ "error": "..." }`, in words for a person.
 
@@ -98,13 +118,15 @@ With several windows open, the link is to the one the person used last, and a st
 
 ## Changing things
 
-Each of four permissions is off until the person turns it on. They are for every client that has the token, and
-turning the link off takes them all back. `hello` says which are on as `allowed`.
+Each of four permissions is off until the person turns it on. A paired program has its own, which it asked for when it
+paired (Pairing, above). The token in Settings has the switches there. Turning the link off takes them all back.
+`hello` says which are on, for the client asking, as `allowed`.
 
-A request for a permission that is off asks the person then, and waits for the answer. Allow turns it on, as Settings
-> Live link would, and the request goes on. Cancel answers it 403. After a Cancel that permission is not asked for
-again, and its requests are answered 403 at once, until the person decides in Settings, turns the link off, or makes
-a new token. Requests that come while the question is open wait for the same answer.
+A request for a permission that is off asks the person then, and waits for the answer. Allow turns it on for that
+client: for a paired program, for it alone; for the token in Settings, as its switch would. Then the request goes on.
+Cancel answers it 403. After a Cancel that permission is not asked for again for that client, and its requests are
+answered 403 at once, until the person decides in Settings, turns the link off, or makes a new token. Requests that
+come while the question is open wait for the same answer.
 
 | Request | Permission | Body |
 |---|---|---|

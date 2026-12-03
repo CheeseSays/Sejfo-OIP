@@ -228,7 +228,7 @@ describe('what a client of the live link changes', () => {
     const now: LiveSource = { program: text('one'), watch: keyed({ A: 1 }, {}), state: { ...STATE } }
     const put = (kind: string) => (name: string, v: string): string | null => (name === 'Nope' ? 'no such value' : (did.push([kind, name, v]), null))
     const load = (name: string, wasm: Uint8Array, manifest: unknown): Promise<string | null> => (did.push(['load', name, [...wasm], manifest]), Promise.resolve(name === 'bad' ? 'not a module' : null))
-    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), holds: (n) => n !== 'Loose', release: (n) => void did.push(['release', n]), control: (a) => (a === 'run' ? 'running already' : (did.push([a]), null)), load })
+    new LiveLinkSession(api, () => now, { write: put('write'), force: put('force'), holds: (n) => n !== 'Loose', release: (n) => void did.push(['release', n]), control: (a, sp) => (a === 'run' ? 'running already' : (did.push(sp === undefined ? [a] : [a, sp]), null)), load })
     return { now, did, answers, send: (what: string, data: unknown) => (ask({ n: 1, what, data }), answers.at(-1)) }
   }
   const program = sha256Hex('one')
@@ -265,8 +265,9 @@ describe('what a client of the live link changes', () => {
     const r = changing()
     expect(r.send('control', { action: 'stop' })).toEqual({ done: true })
     expect(r.send('control', { action: 'run' })).toEqual({ error: 'running already' })
+    expect(r.send('control', { action: 'speed', speed: 4 })).toEqual({ done: true })
     expect(r.send('load', { program })).toBeNull()
-    expect(r.did).toEqual([['stop']])
+    expect(r.did).toEqual([['stop'], ['speed', 4]])
   })
 
   it('loads a program it was sent, of whatever runs or none, and answers once it is in', async () => {
@@ -290,10 +291,13 @@ describe('what a client of the live link changes', () => {
     const s = { running: false, paused: false }
     let outOfDate = false
     let blocker: string | null = null
-    const ec = { forceHolds: (n: string) => n === 'A', store: { getState: () => s }, run: () => void (s.running = true), stop: () => void (s.running = false), togglePause: () => void (s.paused = !s.paused), reloadProgram: () => void did.push('reload'), get programOutOfDate() { return outOfDate }, get programReloadBlocker() { return blocker } } as unknown as Parameters<typeof liveChanges>[0]
+    const speeds: number[] = []
+    const ec = { forceHolds: (n: string) => n === 'A', setTimeScale: (v: number) => void speeds.push(v), store: { getState: () => s }, run: () => void (s.running = true), stop: () => void (s.running = false), togglePause: () => void (s.paused = !s.paused), reloadProgram: () => void did.push('reload'), get programOutOfDate() { return outOfDate }, get programReloadBlocker() { return blocker } } as unknown as Parameters<typeof liveChanges>[0]
     const c = liveChanges(ec)
     expect([c.holds('A'), c.holds('B')]).toEqual([true, false])
     for (const a of ['stop', 'pause', 'resume', 'reload']) expect(c.control(a), a).toBe('the simulation is stopped')
+    // the speed is set stopped too, as the toolbar's button sets it, and only to one of its own
+    expect([c.control('speed', 4), c.control('speed', 3), c.control('speed'), speeds]).toEqual([null, 'a speed is one of 0.5, 1, 2, 4, 8', 'a speed is one of 0.5, 1, 2, 4, 8', [4]])
     expect([c.control('run'), s.running]).toEqual([null, true])
     expect(c.control('run')).toMatch(/already/)
     for (const [a, paused] of [['resume', false], ['pause', true], ['pause', true], ['resume', false]] as const) expect([c.control(a), s.paused], a).toEqual([null, paused])

@@ -316,6 +316,8 @@ try {
   await allow('control', 0)
   check('all three are remembered', JSON.stringify(remembered().allowed) === '{"write":true,"force":true,"control":true,"load":false}', JSON.stringify(remembered()))
   check('pause and resume', (await post('/v1/control', { action: 'pause' })).status === 200 && !!(await until(() => mod.last('state')?.paused === true)) && (await post('/v1/control', { action: 'resume' })).status === 200 && !!(await until(() => mod.last('state')?.paused === false)))
+  check('speed, as the toolbar sets it, told to every stream', (await post('/v1/control', { action: 'speed', speed: 4 })).status === 200 && !!(await until(() => mod.last('state')?.speed === 4)) && (await page.evaluate(() => window.__oip.store.getState().timeScale)) === 4)
+  check('...and only one of its own speeds', /0\.5, 1, 2, 4, 8/.test((await post('/v1/control', { action: 'speed', speed: 3 })).body.error ?? '') && (await post('/v1/control', { action: 'speed', speed: 1 })).status === 200)
   check('stop and run', (await post('/v1/control', { action: 'stop' })).status === 200 && !!(await until(() => mod.last('state')?.running === false)) && (await post('/v1/control', { action: 'run' })).status === 200 && !!(await until(() => mod.last('hello')?.program?.kind === 'module', 60000)))
   check('...and not what is done already', (await post('/v1/control', { action: 'run' })).status === 409)
 

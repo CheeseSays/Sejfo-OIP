@@ -140,7 +140,7 @@ come while the question is open wait for the same answer.
 | `POST /v1/write` | `write` | `{ "program": "<id>", "values": { "Line.Start": true } }` |
 | `POST /v1/force` | `force` | the same. Each value is held until it is released |
 | `POST /v1/release` | `force` | `{ "program": "<id>", "names": ["Line.Start"] }`, or `"all": true` for every force, whoever set it |
-| `POST /v1/control` | `control` | `{ "action": "run" }`: or `pause`, `resume`, `stop`, `reload` |
+| `POST /v1/control` | `control` | `{ "action": "run" }`: or `pause`, `resume`, `stop`, `reload`; or `{ "action": "speed", "speed": 4 }` |
 | `POST /v1/program` | `load` | `{ "wasm": "<base64>", "manifest": { ... }, "name": "line" }` |
 
 `program` is the `id` the client was told. With another program running, or none, nothing is done and the answer is 409.
@@ -148,7 +148,7 @@ A value is `true`, `false` or a number, and is set as a person sets it in the Wa
 is the answer, where `refused` gives the reason for each name that was not set; the others were. A force's answer also lists as `around` the names the
 program does not hold through a scan, whose value may be another within one ([controller-module.md](controller-module.md),
 Forces). An action that cannot be
-done is answered 409. `run` needs no program: it starts the one the project holds.
+done is answered 409. `run` needs no program: it starts the one the project holds. `speed` sets how many times real time the simulation runs, as the speed button in the toolbar does, running or stopped: one of 0.5, 1, 2, 4 and 8. A program that runs on a connected PLC goes in real time, so the app sets 1 again when such a run starts.
 
 `/v1/program` puts a [controller module](controller-module.md) in the project, as File > Load Compiled Program does:
 the module's bytes as base64, and its manifest. `name` is what the project calls it, and is `program` when it is left

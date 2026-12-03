@@ -361,7 +361,14 @@ function wanted(body) {
   return { want: new Set(body.names) }
 }
 
-const ACTIONS = new Set(['run', 'pause', 'resume', 'stop', 'reload'])
+const ACTIONS = new Set(['run', 'pause', 'resume', 'stop', 'reload', 'speed'])
+/** what is wrong with a control's body, or null: `speed` says how fast, which the editor holds to its own speeds */
+const badControl = (b) =>
+  !ACTIONS.has(b.action)
+    ? `the body is {"action": one of ${[...ACTIONS].join(', ')}}`
+    : b.action === 'speed' && !(typeof b.speed === 'number' && Number.isFinite(b.speed))
+      ? 'the body is {"action": "speed", "speed": how many times real time}'
+      : null
 const isName = (n) => typeof n === 'string' && n !== '' && n.length > 0 && n.length <= MAX_NAME
 const isProgram = (b) => typeof b.program === 'string' && b.program !== ''
 /**
@@ -372,7 +379,7 @@ const CHANGES = {
   '/v1/write': { needs: 'write', ask: 'write', bad: (b) => badValues(b) },
   '/v1/force': { needs: 'force', ask: 'force', bad: (b) => badValues(b) },
   '/v1/release': { needs: 'force', ask: 'release', bad: (b) => (isProgram(b) && (b.all === true ? b.names === undefined : b.all === undefined && Array.isArray(b.names) && b.names.length > 0 && b.names.length <= MAX_NAMES && b.names.every(isName)) ? null : 'the body is {"program": id, "names": [...]} or {"program": id, "all": true}') },
-  '/v1/control': { needs: 'control', ask: 'control', any: true, bad: (b) => (ACTIONS.has(b.action) ? null : `the body is {"action": one of ${[...ACTIONS].join(', ')}}`) },
+  '/v1/control': { needs: 'control', ask: 'control', any: true, bad: badControl },
   '/v1/program': { needs: 'load', ask: 'program', any: true, limit: MAX_MODULE_BODY, bad: (b) => badModule(b) },
 }
 function badModule(b) {

@@ -511,7 +511,7 @@ test('a change of another program, or a body it cannot read, does nothing', () =
     for (const b of ['{', [], null, {}, { values: { A: 1 } }, { program: id }, { program: id, values: {} }, { program: id, values: [1] }, bad, { program: id, values: { A: null } }, { program: id, values: { '': 1 } }, { program: 5, values: { A: 1 } }]) assert.equal(await post('/v1/write', b), 400, JSON.stringify(b))
     assert.equal(await post('/v1/write', `{"program":"${id}","values":{"A":1e999}}`), 400)
     for (const b of [{}, { program: id }, { program: id, names: [] }, { program: id, names: ['A'], all: true }, { program: id, all: false }, { program: id, names: [1] }]) assert.equal(await post('/v1/release', b), 400, JSON.stringify(b))
-    for (const b of [{}, { action: 'load' }, { action: 5 }]) assert.equal(await post('/v1/control', b), 400)
+    for (const b of [{}, { action: 'load' }, { action: 5 }, { action: 'speed' }, { action: 'speed', speed: '2' }, { action: 'speed', speed: null }]) assert.equal(await post('/v1/control', b), 400, JSON.stringify(b))
     const m = { oip: 1 }
     for (const b of [{}, { wasm: 'AGFzbQ==' }, { manifest: m }, { wasm: '', manifest: m }, { wasm: 5, manifest: m }, { wasm: 'AGFzbQ==', manifest: [] }, { wasm: 'AGFzbQ==', manifest: null }, { wasm: 'not base64!', manifest: m }, { wasm: 'AGFzbQ==', manifest: m, name: '' }, { wasm: 'AGFzbQ==', manifest: m, name: 'x'.repeat(201) }]) assert.equal(await post('/v1/program', b), 400, JSON.stringify(b))
     assert.equal(p.sent.filter(([c]) => c === 'livelink:ask').length, 0)

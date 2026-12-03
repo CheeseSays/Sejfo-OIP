@@ -2,8 +2,9 @@
 
 import type { EditorController } from '../controller'
 import type { LiveChanges } from '../links/liveLink'
+import { SIM_SPEEDS, type SimSpeed } from '../simSpeeds'
 
-type Deps = Pick<EditorController, 'store' | 'run' | 'stop' | 'togglePause' | 'programReloadBlocker' | 'programOutOfDate' | 'reloadProgram' | 'writePlcValue' | 'forcePlcValue' | 'forceHolds' | 'releasePlcForces'>
+type Deps = Pick<EditorController, 'store' | 'run' | 'stop' | 'togglePause' | 'setTimeScale' | 'programReloadBlocker' | 'programOutOfDate' | 'reloadProgram' | 'writePlcValue' | 'forcePlcValue' | 'forceHolds' | 'releasePlcForces'>
 
 export function liveChanges(ec: Deps): LiveChanges {
   return {
@@ -13,7 +14,13 @@ export function liveChanges(ec: Deps): LiveChanges {
     release: (name) => ec.releasePlcForces(name),
     // (a chunk of its own, as for the File menu's command: commands.ts)
     load: (name, wasm, manifest) => import('../program/moduleFile').then((m) => m.loadModuleBytes(ec.store, name, wasm, manifest)),
-    control(action) {
+    control(action, speed) {
+      // as the toolbar's speed button, which works stopped too
+      if (action === 'speed') {
+        if (!SIM_SPEEDS.includes(speed as SimSpeed)) return `a speed is one of ${SIM_SPEEDS.join(', ')}`
+        ec.setTimeScale(speed!)
+        return null
+      }
       const { running, paused } = ec.store.getState()
       if (action === 'run') {
         if (running) return 'the simulation is running already'

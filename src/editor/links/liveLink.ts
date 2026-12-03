@@ -72,7 +72,8 @@ export interface LiveChanges {
   release(name?: string): void
   /** whether a force on it is held through the scans */
   holds(name: string): boolean
-  control(action: string): string | null
+  /** `speed`: for the action `speed`, how many times real time */
+  control(action: string, speed?: number): string | null
   /** put a compiled program in the project, as File > Load Compiled Program does */
   load(name: string, wasm: Uint8Array<ArrayBuffer>, manifest: unknown): Promise<string | null>
 }
@@ -190,9 +191,9 @@ export class LiveLinkSession {
   private change(what: string, data: unknown): unknown {
     const c = this.changes
     if (!c) return null
-    const d = data as { program?: string; values?: Record<string, number | boolean>; names?: string[]; all?: boolean; action?: string; name?: string; wasm?: string; manifest?: unknown }
+    const d = data as { program?: string; values?: Record<string, number | boolean>; names?: string[]; all?: boolean; action?: string; speed?: number; name?: string; wasm?: string; manifest?: unknown }
     if (what === 'control') {
-      const error = c.control(d.action ?? '')
+      const error = c.control(d.action ?? '', d.speed)
       return error === null ? { done: true } : { error }
     }
     if (what === 'program') {

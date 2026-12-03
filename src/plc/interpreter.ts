@@ -16,7 +16,7 @@ import { comparisonArgs, comparisonMode, evalBuiltin, isBuiltinFunc } from './bu
 import { parseAndCheck } from './checker'
 import { FAULT, StFault } from './faults'
 import { containsFb, controllerTags, type EnumDefMap, type Env, fbDecls, type FbDefMap, funcDecls, type FuncDefMap, identKey, implementationOf, isFb, isScalarType, literal64, methodDecls, type StructDefMap } from './program'
-import { checkRange, coerceScalar, coercerFor, configuredProgram, fits, implicitProgram, isValue, placeInfo, placeMaxLen, type Pou, type PouBuilder, tagOf, WATCH_ARRAY_MAX } from './pou'
+import { checkRange, coerceScalar, coercerFor, configuredProgram, fits, FITS_REPORTS, implicitProgram, isValue, placeInfo, placeMaxLen, type Pou, type PouBuilder, tagOf, WATCH_ARRAY_MAX } from './pou'
 import type { GenInternals } from './scanCodegen'
 import { type HeldPlace, heldValue, BITS, WalkerHolding } from './held'
 import { BLOCKS } from './typed/layout'
@@ -403,7 +403,7 @@ export function setScanEngine(engine: ScanEngine): ScanEngine {
 /** What a WebAssembly body is handed of this module: the walker's own store rules, so the engines agree. */
 let genInternals: GenInternals | null = null
 function internals(): GenInternals {
-  return (genInternals ??= { fits, checkRange, coercerFor, placeMaxLen })
+  return (genInternals ??= { fits, fitsReports: FITS_REPORTS, checkRange, coercerFor, placeMaxLen })
 }
 
 /** Why each program the typed engine refused runs on the walker instead (TypedUnsupported): said once per realm, kept

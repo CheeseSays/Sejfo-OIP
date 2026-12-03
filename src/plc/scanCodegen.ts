@@ -77,6 +77,8 @@ export interface TypedScope {
 /** The interpreter's own pieces a body needs: the store rules the walker uses, so the engines agree. */
 export interface GenInternals {
   fits(t: ScalarType, exact: number, kept: number, pos: SourcePos | undefined): number
+  /** whether `fits` is to be told of an integer that did not fit (pou.ts FITS_REPORTS) */
+  readonly fitsReports: boolean
   checkRange(target: Expr, v: Value, pos: SourcePos): Value
   coercerFor(type: ScalarType, maxLen: number | undefined, pos: SourcePos | undefined): (v: Value) => Value
   placeMaxLen(target: Expr): number | undefined

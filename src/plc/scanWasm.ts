@@ -3,8 +3,9 @@
 // bodies"). A statement this cannot write refuses the whole program (`no`), which then runs on the walker.
 //
 // Values on the WebAssembly stack: a BOOL and the integers up to 32 bits are an i32 ('b', 'i'; UDINT and DWORD the
-// same bits read unsigned, 'u'), REAL, LREAL and the time types an f64 ('f'). Integer arithmetic is done in i64, where
-// a sum or a product of two 32-bit numbers is exact, and held to its own width after.
+// same bits read unsigned, 'u'), REAL, LREAL and the time types an f64 ('f'). A sum, a difference or a product of
+// integers is worked out in 32 bits and held to its own width after. (In i64, where it is exact, when a result that
+// did not fit is to be reported: pou.ts FITS_REPORTS.)
 // A 64-bit integer is an i64 ('l' a LINT; 'L' a ULINT or an LWORD, the same bits read unsigned), and its arithmetic
 // is the i64's own, which wraps as the walker's bigints are wrapped (runtime.ts, "the 64-bit integers").
 
@@ -223,6 +224,10 @@ export class Emitter {
         return kindOf(t)
       }
       // (a 64-bit integer keeps its low bits)
+      if (!this.x.fitsReports && !isLong(k)) {
+        this.wrapI(t)
+        return kindOf(t)
+      }
       this.toL(k)
       this.fit(t, tk, p)
       return kindOf(t)
@@ -242,9 +247,15 @@ export class Emitter {
     // (LREAL and the time types: a number is stored as it is, runtime.ts wrap)
     return 'f'
   }
-  /** the i64 on the stack as a `t`: held to its width, and reported (interpreter.ts fits) when that changed it */
+  /** the i64 on the stack as a `t`: held to its width, and reported (pou.ts fits) when that changed it and fits is
+   *  told of such things */
   fit(t: ScalarType, tk: number, p: number): void {
     const w = this.w
+    if (!this.x.fitsReports) {
+      this.wrapL(t)
+      w.u8(0xa7)
+      return
+    }
     const x = this.local(I64)
     const kept = this.local(I64)
     w.u8(0x22).uleb(x)
@@ -467,6 +478,19 @@ export class Emitter {
       this.toFAfter(e.right)
       w.u8(op === '+' ? 0xa0 : op === '-' ? 0xa1 : 0xa2)
       return 'f'
+    }
+    if ((op === '+' || op === '-' || op === '*') && !this.x.fitsReports) {
+      // With nothing to tell of a result that did not fit, it is worked out in 32 bits: the low bits of a sum, a
+      // difference or a product are the same at any width, and the type's width is taken after.
+      const a = this.num(e.left)
+      const mark = w.len
+      this.toBits(this.num(e.right))
+      // (the left operand's conversion goes in before the right operand's code)
+      if (a === 'f') this.splice(mark, 0xfc, 0x06, 0xa7)
+      else if (isLong(a)) this.splice(mark, 0xa7)
+      w.u8(op === '+' ? 0x6a : op === '-' ? 0x6b : 0x6c)
+      this.wrapI(t)
+      return kindOf(t)
     }
     const tk = this.wk(t)
     const p = this.wk(e.pos)

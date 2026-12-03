@@ -69,8 +69,12 @@ instruction at an address worked out when the body is written.
   instructions over the block's record (`timerBlock`, and [scanWasmBlocks.ts](../src/plc/scanWasmBlocks.ts)), with no
   call to the host. As a call a counter measured about 50 ns and an edge about 17, against 3 for a timer in the body.
   The motion kernel is an import.
-- **Numbers.** A BOOL and an integer up to 32 bits is an i32, a REAL, an LREAL and the time types an f64. Integer
-  arithmetic is done in i64 and held to the type's width after, which gives what the walker's wrap gives.
+- **Numbers.** A BOOL and an integer up to 32 bits is an i32, a REAL, an LREAL and the time types an f64. A sum, a
+  difference or a product of integers is one i32 instruction, held to the type's width after, which gives what the
+  walker's wrap gives. The walker passes every integer result through `fits` (pou.ts), a hook for reporting one
+  that did not fit, which reports nothing. A body writes the test and the call for it only when `FITS_REPORTS` says
+  it does: written after every operation they made a body of 20,000 statements twelve times slower, with the cost
+  of a statement rising with the size of the body past about 4,000 statements.
 - **64-bit integers.** A LINT, a ULINT and an LWORD are an i64, and their arithmetic is the i64's own, which wraps
   as the walker wraps its bigints. The emitter tracks whether the bits are read signed (LINT) or unsigned (ULINT,
   LWORD), which decides a division, a comparison, a conversion to a real and an array bound check. Two cases need

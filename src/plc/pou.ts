@@ -160,6 +160,10 @@ export interface Pou {
 export function fits(_t: ScalarType, _exact: number, kept: number, _pos: SourcePos | undefined): number {
   return kept
 }
+/** Whether {@link fits} does anything with what it is told. While it does not, a WebAssembly body writes neither the
+ *  test for an integer that did not fit nor the call: after every integer operation they made a body of 20,000
+ *  statements twelve times slower (scanWasm.ts `fit`). Set it when `fits` reports. */
+export const FITS_REPORTS: boolean = false
 
 export function coerceScalar(type: ScalarType, v: Value, maxLen?: number, pos?: SourcePos): Value {
   if (type === 'BOOL') return bool(v)

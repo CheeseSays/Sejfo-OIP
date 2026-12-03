@@ -819,6 +819,13 @@ export interface WatchPlan {
   refresh?: () => void
 }
 
+/** One standard block instance's hidden fields ({@link CompiledProgram.blockState}). */
+export interface BlockState {
+  block: string
+  kept: Record<string, TagValue>
+  state: Record<string, TagValue>
+}
+
 export interface CompiledProgram {
   /**
    * The controller's tasks, in declaration order, the step task last. Empty for a program with no
@@ -869,6 +876,13 @@ export interface CompiledProgram {
   /** every scalar the controller holds, inside function block instances too (Pou.deepInto): what the engines' oracle
    *  compares, so state no surface lists - a block's own variables - is held to the walker as well. Test support. */
   readonly deepMemory: Readonly<Record<string, TagValue>>
+  /**
+   * What every standard block instance holds and no surface lists, by the instance's name (`Zone.Delay`): the block's
+   * type, the inputs it keeps for a call that leaves them out, by input name, and its private state, by field name.
+   * For the external oracles, which compare the kept inputs with a compiler's (scripts/lib/engine-image.mjs). Test
+   * support, and from the typed engine only.
+   */
+  readonly blockState?: Readonly<Record<string, BlockState>>
   /** write an input before the next scan */
   setInput(name: string, value: TagValue): void
   /** read any variable (input / output / internal) */

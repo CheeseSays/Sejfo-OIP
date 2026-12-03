@@ -12,7 +12,7 @@
 // assumptions are checked in the ordinary unit run with no toolchain present. If MATIEC's
 // shape changes, this fails here rather than in a job that only runs on src/plc changes.
 import { describe, expect, it } from 'vitest'
-import { SHIM_DECLARATIONS, declaredTypes, locatedNames, parseInstance, parseInstances, renderHarness, translationUnits } from './oracleShape'
+import { SHIM_DECLARATIONS, arrayBounds, declaredTypes, locatedNames, matiecPlace, parseInstance, parseInstances, parseMatiecTypes, pathSteps, renderHarness, translationUnits } from './oracleShape'
 
 /** iec2c's resource file: the instance declaration, and the `#include "POUS.c"` that makes
  *  POUS.c part of this translation unit rather than one of its own. */
@@ -238,5 +238,107 @@ typedef struct {
     expect(values).toBeGreaterThan(-1)
     expect(pointers).toBeGreaterThan(values)
     expect(harness.split('#include "LOCATED_VARIABLES.h"')).toHaveLength(3)
+  })
+})
+
+// A generated POUS.h for a program holding an array of structures, a located variable and block instances, with the
+// library's own struct for a timer (lib/C/iec_std_FB.h), as MATIEC wrote them.
+const NESTED_POUS = `__DECLARE_STRUCT_TYPE(PKG,
+  DINT ID;
+    INT DEST;
+  )
+__DECLARE_ARRAY_TYPE(__ARRAY_OF_PKG_4,PKG,[4])
+__DECLARE_ARRAY_TYPE(__ARRAY_OF_INT_2_3,INT,[2][3])
+__DECLARE_ENUMERATED_TYPE(MODE,
+  MODE__IDLE,
+  MODE__RUN
+)
+__DECLARE_DERIVED_TYPE(LEVEL,INT)
+// FUNCTION_BLOCK CYL
+// Data part
+typedef struct {
+  // FB Interface - IN, OUT, IN_OUT variables
+  __DECLARE_VAR(BOOL,EN)
+  __DECLARE_VAR(BOOL,Q)
+  TON_data__ DELAY;
+
+} CYL_data__;
+
+// PROGRAM MAIN
+// Data part
+typedef struct {
+  __DECLARE_VAR(__ARRAY_OF_PKG_4,TRACK)
+  __DECLARE_VAR(__ARRAY_OF_INT_2_3,GRID)
+  __DECLARE_VAR(PKG,ONE)
+  __DECLARE_VAR(MODE,M)
+  __DECLARE_VAR(LEVEL,L)
+  CYL_data__ C;
+  __DECLARE_LOCATED(BOOL,EYE)
+  __DECLARE_VAR(INT,I)
+
+} MAIN_data__;
+`
+const STD_BLOCKS = `// FUNCTION_BLOCK TON
+// Data part
+typedef struct {
+  __DECLARE_VAR(BOOL,IN)
+  __DECLARE_VAR(TIME,PT)
+  __DECLARE_VAR(BOOL,Q)
+  __DECLARE_VAR(TIME,ET)
+
+} TON_data__;
+`
+
+describe('reaching inside a variable of the generated program', () => {
+  const types = parseMatiecTypes(NESTED_POUS, STD_BLOCKS)
+  const root = { symbol: 'RES0__INST0', structType: 'MAIN_data__' }
+  const keys = ['track[0].id', 'track[3].id', 'grid[1,5]', 'grid[2,7]', 'one.dest', 'c.q', 'c.delay.ET', 'eye', 'i']
+  const bounds = arrayBounds(keys)
+  const at = (key: string): unknown => matiecPlace(key, root, types, bounds)
+
+  it('reads a name in steps, and refuses a spelling that is not one', () => {
+    expect(pathSteps('Main.track[2].id')).toEqual([{ name: 'MAIN' }, { name: 'TRACK' }, { index: [2] }, { name: 'ID' }])
+    expect(pathSteps('grid[1,-5]')).toEqual([{ name: 'GRID' }, { index: [1, -5] }])
+    expect(pathSteps('[2]')).toBeNull()
+    expect(pathSteps('a..b')).toBeNull()
+  })
+
+  it('takes the bounds of each array from the subscripts held', () => {
+    expect(bounds.get('TRACK')).toEqual({ low: [0], high: [3] })
+    expect(bounds.get('GRID')).toEqual({ low: [1, 5], high: [2, 7] })
+  })
+
+  it('reads a variable through its record, and a located one through its pointer', () => {
+    expect(at('i')).toEqual({ lvalue: 'RES0__INST0.I.value', iecType: 'INT' })
+    expect(at('eye')).toEqual({ lvalue: '(*RES0__INST0.EYE.value)', iecType: 'BOOL' })
+  })
+
+  it('reads an element from the table, less the lower bound, and a field bare', () => {
+    expect(at('track[3].id')).toEqual({ lvalue: 'RES0__INST0.TRACK.value.table[3].ID', iecType: 'DINT' })
+    expect(at('grid[2,7]')).toEqual({ lvalue: 'RES0__INST0.GRID.value.table[1][2]', iecType: 'INT' })
+    expect(at('one.dest')).toEqual({ lvalue: 'RES0__INST0.ONE.value.DEST', iecType: 'INT' })
+  })
+
+  it('reads an enumeration as a number, and a type named after another as that one', () => {
+    expect(at('m')).toEqual({ lvalue: 'RES0__INST0.M.value', iecType: 'ENUM' })
+    expect(at('l')).toEqual({ lvalue: 'RES0__INST0.L.value', iecType: 'INT' })
+  })
+
+  it("reads a block's member, and a block's inside a block", () => {
+    expect(at('c.q')).toEqual({ lvalue: 'RES0__INST0.C.Q.value', iecType: 'BOOL' })
+    expect(at('c.delay.ET')).toEqual({ lvalue: 'RES0__INST0.C.DELAY.ET.value', iecType: 'TIME' })
+  })
+
+  it('answers nothing for what the program does not hold, a whole aggregate, or an array of another size', () => {
+    expect(at('c.prev')).toBeNull()
+    expect(at('one')).toBeNull()
+    expect(at('track[0]')).toBeNull()
+    // five elements held here, four there
+    expect(matiecPlace('track[4].id', root, types, arrayBounds(['track[0].id', 'track[4].id']))).toBeNull()
+  })
+
+  it('prints a value by the place and type it was given', () => {
+    const c = renderHarness({ name: 'x', steps: [{}] }, { instance: 'RES0__INST0', structType: 'MAIN_data__', watched: [{ name: 'c.delay.ET', kind: 'int', lvalue: 'RES0__INST0.C.DELAY.ET.value', type: 'TIME' }] })
+    expect(c).toContain('\\"C.DELAY.ET\\":%.17g", sep, (double)(RES0__INST0.C.DELAY.ET.value.tv_sec) * 1000.0')
   })
 })

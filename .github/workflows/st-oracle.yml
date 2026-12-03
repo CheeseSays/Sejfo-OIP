@@ -25,6 +25,7 @@ on:
     paths:
       - 'src/plc/**'
       - 'scripts/oracle-matiec.mjs'
+      - 'scripts/lib/engine-image.mjs'
       # the other jobs' scripts: without these, a change to one alone never triggers its gate
       - 'scripts/oracle-strucpp.mjs'
       - 'scripts/oracle-plcopen.mjs'
@@ -51,6 +52,7 @@ on:
     paths:
       - 'src/plc/**'
       - 'scripts/oracle-matiec.mjs'
+      - 'scripts/lib/engine-image.mjs'
       # the other jobs' scripts: without these, a change to one alone never triggers its gate
       - 'scripts/oracle-strucpp.mjs'
       - 'scripts/oracle-plcopen.mjs'

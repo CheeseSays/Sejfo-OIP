@@ -37,6 +37,16 @@ The MATIEC oracle can, in two tiers, both blocking in CI:
 - **Tier 2, semantic diff.** The generated C is built and stepped with the corpus inputs, and the variable image
   is diffed against the goldens: a wrong answer rather than a wrong program. A case with a `divergence` note is
   reported against that note rather than failed.
+- **Every other value.** A golden names only what its author thought to check, so a case whose goldens agree is
+  then compared on every value no golden names, against what this engine holds there after the same scan
+  ([scripts/lib/engine-image.mjs](../scripts/lib/engine-image.mjs)): each variable, array element, structure field
+  and member of a block instance that the compiler's own program also holds under that name, an enumeration as its
+  member's number. A standard block's kept inputs are compared too, with an edge's memory and a timer's last `IN`
+  under the library's names for them (`M`, `PREV_IN`). A timer's running flag and start time are not: the library
+  keeps a state number and its own clock reading there, with no value of one meaning on both sides. A `FOR` variable read one
+  less here than on every compiler asked until this was added (the corpus had 22 loops and no golden that listed
+  one's variable), and a `TP` held `ET` at `PT` one scan longer. A run that compares fewer such values than its
+  floor fails, so the check cannot go quiet. The STruC++ run does the same.
 
 Run it with `npm run st-oracle` (needs `iec2c` on PATH or `IEC2C=`), or `npm run st-oracle:dry` to render the
 programs with no toolchain. On Windows, [scripts/oracle-wsl.sh](../scripts/oracle-wsl.sh) builds CI's pinned

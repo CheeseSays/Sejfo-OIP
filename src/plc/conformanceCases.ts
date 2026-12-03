@@ -519,6 +519,14 @@ FOR k := 1 TO 5 DO IF k = 2 THEN EXIT; END_IF; END_FOR;`,
         steps: [{ expect: { i: 4, j: 5, k: 2, n: 3 } }],
       },
       {
+        // an element of a two-dimensional array is one place: the pair of subscripts names it, each within its own bounds
+        name: 'a two-dimensional array holds each element by its pair of subscripts',
+        src: `VAR g : ARRAY [1..2, 0..2] OF INT; i : INT; j : INT; s : INT; END_VAR
+FOR i := 1 TO 2 DO FOR j := 0 TO 2 DO g[i, j] := i * 10 + j; END_FOR; END_FOR;
+s := g[2, 1] + g[1, 2];`,
+        steps: [{ expect: { s: 33 } }],
+      },
+      {
         name: 'FOR sums with a descending BY step',
         src: `VAR i : INT; hits : INT; sum : INT; END_VAR
 hits := 0; sum := 0;

@@ -9,7 +9,7 @@ import { coerceScalar, coercerFor, type Pou, tagOf, type WatchPlace } from '../p
 import { bool, CALL_DEPTH_MESSAGE, is64, isInt, MAX_CALL_DEPTH, num, wrap, wrap64 } from '../runtime'
 import { publishWasmBody } from '../scanWasmBase'
 import { generateBody, generateValue, type GenBody, type GenInternals, type GenScope, type TypedScope } from '../scanCodegen'
-import type { DataType, Decl, Expr, FbDef, FuncDef, Initializer, MethodDef, ScalarType, Stmt, StructInit, TagPort, TagValue, Value, VarInfo } from '../types'
+import type { BlockState, DataType, Decl, Expr, FbDef, FuncDef, Initializer, MethodDef, ScalarType, Stmt, StructInit, TagPort, TagValue, Value, VarInfo } from '../types'
 import { isArray, isEnum, isInterface, isRef, isStruct, isUserFb, StError, isStringType } from '../types'
 import type { WatchRange, WatchShape } from '../../core/watchTable'
 import { Arena, watchKindOf } from './arena'
@@ -955,6 +955,10 @@ export class TypedPou implements Pou {
     for (const f of this.layout.fields) if (!f.hidden && !f.ref && f.iface === undefined) deepLayout(this.tp, this.#arena, out, `${prefix}${f.name}`, f.layout, this.base + f.off)
   }
 
+  blockStateInto(out: Record<string, BlockState>, prefix: string): void {
+    for (const f of this.layout.fields) if (!f.hidden && !f.ref && f.iface === undefined) blockStates(this.#arena, out, `${prefix}${f.name}`, f.layout, this.base + f.off)
+  }
+
   *#blocks(prefix: string): Generator<Leaf> {
     for (const f of this.layout.fields) {
       if (f.layout.kind !== 'struct') continue
@@ -988,6 +992,32 @@ function deepLayout(tp: TypedProgram, a: Arena, out: Record<string, TagValue>, k
     }
     walk(0, [], addr)
   }
+}
+
+/** The hidden fields of every standard block instance under `key` (blockState): deepLayout's walk, keeping what that
+ *  one skips. */
+function blockStates(a: Arena, out: Record<string, BlockState>, key: string, layout: TypeLayout, addr: number): void {
+  if (layout.kind === 'scalar') return
+  if (layout.kind === 'struct') {
+    if (layout.block) {
+      const s: BlockState = { block: layout.block, kept: {}, state: {} }
+      for (const f of layout.fields) {
+        if (!f.hidden || f.layout.kind !== 'scalar') continue
+        if (f.input !== undefined) s.kept[f.input] = a.load(f.layout, addr + f.off)
+        else s.state[f.name] = a.load(f.layout, addr + f.off)
+      }
+      out[key] = s
+      return
+    }
+    for (const f of layout.fields) if (!f.hidden && !f.ref && f.iface === undefined) blockStates(a, out, `${key}.${f.name}`, f.layout, addr + f.off)
+    return
+  }
+  const walk = (k: number, at: number[], x: number): void => {
+    if (k === layout.dims.length) return blockStates(a, out, `${key}[${at.join(',')}]`, layout.elem, x)
+    const d = layout.dims[k]!
+    for (let i = d.lo; i <= d.hi; i++) walk(k + 1, [...at, i], x + (i - d.lo) * layout.strides[k]!)
+  }
+  walk(0, [], addr)
 }
 
 function planLeaves(out: Leaf[], key: string, layout: TypeLayout, addr: number, max: number): void {

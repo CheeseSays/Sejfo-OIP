@@ -9,7 +9,7 @@ import { canonicalAddress } from '../core/io/iecAddress'
 import type { WatchRange } from '../core/watchTable'
 import { controllerTags, identKey, isScalarType, passOrder, taskTable } from './program'
 import { bigOf, bool, is64, isInt, isString, low32, nsOf, num, roundEven, str, stringToBig, strLimit, tagOfBig, wrap, wrap64 } from './runtime'
-import type { Ast, CompiledProgram, DataType, Decl, Expr, ScalarType, SourcePos, Stmt, TagPort, TagValue, Value, VarInfo, WatchPlan } from './types'
+import type { Ast, BlockState, CompiledProgram, DataType, Decl, Expr, ScalarType, SourcePos, Stmt, TagPort, TagValue, Value, VarInfo, WatchPlan } from './types'
 import { isArray, isEnum, isStruct, StError, isStringType } from './types'
 
 /** A stored value as a surface answers it (get, the watch table, outputs): a scalar, a 64-bit integer in the form a
@@ -151,6 +151,8 @@ export interface Pou {
    *  too - a user block's own variables, nested and in arrays (`T[2].Run.n`), a standard block's outputs. A whole-array
    *  or struct VAR_IN_OUT is the caller's storage, listed where the caller holds it, so not here. */
   deepInto(out: Record<string, TagValue>, prefix: string): void
+  /** every standard block instance's hidden fields (CompiledProgram.blockState). The typed engine's only. */
+  blockStateInto?(out: Record<string, BlockState>, prefix: string): void
 }
 
 // ---- the scalar store rules both scan engines share (they read nothing of a POU's own) ----
@@ -369,6 +371,12 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
       pou.deepInto(out, '')
       return out
     },
+    get blockState() {
+      const out: Record<string, BlockState> = {}
+      globalPou?.blockStateInto?.(out, '')
+      pou.blockStateInto?.(out, '')
+      return out
+    },
     setInput(name: string, value: TagValue): void {
       const at = locatedFor(located, name)
       if (at) at.pou.setInput(at.name, value)
@@ -514,6 +522,12 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
       const out: Record<string, TagValue> = {}
       globalPou?.deepInto(out, '')
       for (const i of instances) i.pou.deepInto(out, `${i.name}.`)
+      return out
+    },
+    get blockState() {
+      const out: Record<string, BlockState> = {}
+      globalPou?.blockStateInto?.(out, '')
+      for (const i of instances) i.pou.blockStateInto?.(out, `${i.name}.`)
       return out
     },
     setInput(name: string, value: TagValue): void {

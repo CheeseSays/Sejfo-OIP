@@ -95,6 +95,31 @@ export interface LiveLinkState {
   allowed: Record<LiveChange, boolean>
   /** absent from a shell from before pairing */
   clients?: LiveClient[]
+  /** the programs with a stream open now: a paired one by its name; name null for one with the token in Settings */
+  connected?: { name: string | null; origin: string | null }[]
+}
+
+let revealSection = false
+const revealListeners = new Set<() => void>()
+
+/** The toolbar's live link indicator opens Settings: this asks its Live link section to scroll into view. A Settings
+ *  dialog already open hears it through `onLiveLinkReveal`, since it does not mount again. */
+export function requestLiveLinkReveal(): void {
+  revealSection = true
+  for (const l of revealListeners) l()
+}
+
+/** call `l` on each later request; returns the unsubscribe */
+export function onLiveLinkReveal(l: () => void): () => void {
+  revealListeners.add(l)
+  return () => revealListeners.delete(l)
+}
+
+/** Settings' section reads this as it mounts, and on each request while mounted: true when asked to show it. */
+export function takeLiveLinkReveal(): boolean {
+  const r = revealSection
+  revealSection = false
+  return r
 }
 
 export function liveLinkApi(): LiveLinkApi | null {

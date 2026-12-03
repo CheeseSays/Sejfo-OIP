@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { liveLinkApi, type LiveLinkState } from '../links/liveLink'
+import { liveLinkApi, onLiveLinkReveal, takeLiveLinkReveal, type LiveLinkState } from '../links/liveLink'
 import { agentDoorApi, onAgentDoorReveal, takeAgentDoorReveal, type AgentDoorState } from '../agent/desktopAgent'
 import { collabServerPref, defaultCollabUrl, isCollabServerUrl, setCollabServerPref } from '../../collab/collabServer'
 import type { ReactElement } from 'react'
@@ -794,20 +794,37 @@ function LiveLinkGroup(): ReactElement | null {
       off()
     }
   }, [api])
+  // the toolbar's indicator opens Settings here (links/liveLink.ts requestLiveLinkReveal)
+  const section = useRef<HTMLElement>(null)
+  const [reveal, setReveal] = useState(() => (takeLiveLinkReveal() ? 1 : 0))
+  const revealed = useRef(0)
+  useEffect(
+    () =>
+      onLiveLinkReveal(() => {
+        if (takeLiveLinkReveal()) setReveal((n) => n + 1)
+      }),
+    [],
+  )
+  useEffect(() => {
+    if (link && reveal > revealed.current) {
+      revealed.current = reveal
+      section.current?.scrollIntoView({ block: 'start' })
+    }
+  }, [link, reveal])
   if (!api || !link) return null
   const run = (what: Promise<LiveLinkState & { error?: string }>): void => {
     setBusy(true)
     setError('')
     what
-      .then((s) => {
-        setLink({ enabled: s.enabled, url: s.url, token: s.token, allowed: s.allowed })
-        if (s.error) setError(t(M.liveLinkCouldNotStart, { error: s.error }))
+      .then(({ error: failed, ...s }) => {
+        setLink(s)
+        if (failed) setError(t(M.liveLinkCouldNotStart, { error: failed }))
       })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setBusy(false))
   }
   return (
-    <section className="settings-group" data-testid="settings-live-link">
+    <section className="settings-group" data-testid="settings-live-link" ref={section}>
       <h3>{t(M.liveLink)}</h3>
       <Row label={t(M.liveLinkAllow)} hint={error || t(M.liveLinkHint)}>
         <label className="setting-switch">

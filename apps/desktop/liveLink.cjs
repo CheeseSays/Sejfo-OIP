@@ -142,6 +142,8 @@ class LiveLinkHost {
     /** what the client with a token may change: { write, force, control, load }, by the token's hash (tokenHash) */
     this.allowed = opts.allowed ?? (() => ({ write: false, force: false, control: false, load: false }))
     this.askTimeoutMs = opts.askTimeoutMs ?? ASK_TIMEOUT_MS
+    /** told when a stream opens or ends, so the app can show who is connected */
+    this.onStreams = opts.onStreams ?? (() => {})
     /** id -> { send, keepAwake, program, state } */
     this.windows = new Map()
     this.serving = null
@@ -222,7 +224,18 @@ class LiveLinkHost {
   }
 
   /** Tell the window what its streams watch, and keep it awake while there are any. */
+  /** The clients with a stream open, each once: the hashes of their tokens. */
+  connected() {
+    return [...new Set([...this.streams].map((s) => s.who))]
+  }
+
   want() {
+    // (every stream that opens or ends comes through here)
+    const who = this.connected().sort().join()
+    if (who !== this.whoSaid) {
+      this.whoSaid = who
+      this.onStreams()
+    }
     const w = this.window
     const on = this.streams.size > 0
     if (this.awake !== null && (!on || this.awake !== this.serving)) {

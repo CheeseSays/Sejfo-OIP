@@ -1571,13 +1571,19 @@ let liveMay = liveSetting.allowed
 let liveClients = liveSetting.clients
 const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken, allowed: liveMay, clients: liveClients })
 const liveStart = liveLinkAtStartup({ env: process.env, isolated: app.commandLine.hasSwitch('user-data-dir'), saved: liveSetting.enabled, defaultPort: LIVE_DEFAULT_PORT })
-const liveHost = new LiveLinkHost({ version: app.getVersion(), allowed: (who) => liveAllowedFor(who) })
+// (who is connected shows in the app's toolbar, so a stream opening or ending is told to the windows)
+const liveHost = new LiveLinkHost({ version: app.getVersion(), allowed: (who) => liveAllowedFor(who), onStreams: () => broadcastLiveLink() })
 /** the open link, { url, close }, or null while it is off */
 let liveLink = null
 
 function liveLinkState() {
   const clients = liveClients.map(({ name, origin, hash, added, allowed }) => ({ id: hash.slice(0, 16), name, origin, added, allowed }))
-  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '', allowed: liveMay, clients }
+  // the programs watching now: a paired one by its name, and one with the token in Settings as such (name null)
+  const connected = liveHost.connected().map((who) => {
+    const c = liveClients.find((x) => x.hash === who)
+    return c ? { name: c.name, origin: c.origin } : { name: null, origin: null }
+  })
+  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '', allowed: liveMay, clients, connected }
 }
 
 function broadcastLiveLink() {

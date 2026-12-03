@@ -18,6 +18,7 @@ import { CAMERA_PARAM, formatLinkCamera } from '../controller/linkCamera'
 import type { EditorState, EditorStore } from '../store/store'
 import { ForcesStatus } from './plc/ForcesStatus'
 import { PlcLinkStatus } from './plc/PlcLinkStatus'
+import { LiveLinkStatus } from './LiveLinkStatus'
 import { ProjectMenu } from './ProjectMenu'
 import { focusFirstMenuItem, fromKeyboard, menuKeys, useDismiss } from './popover'
 import {
@@ -470,6 +471,8 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
         )}
         {/* while Play hands the scene to an external PLC: the link's state, where a vendor tool shows it is online */}
         {controller && <PlcLinkStatus state={state} controller={controller} />}
+        {/* the programs connected over the live link, which may load code and stop the line when allowed */}
+        <LiveLinkStatus />
         {/* while the running program has forced variables: how many, and the way to release them */}
         {controller && <ForcesStatus controller={controller} state={state} />}
       </div>

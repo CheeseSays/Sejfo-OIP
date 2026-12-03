@@ -191,8 +191,13 @@ try {
   check('...kept as a hash, not the token', JSON.stringify(remembered().clients?.map((c) => c.name)) === '["IronPLC Playground"]' && !JSON.stringify(remembered()).includes(paired.body.token))
   const removeId = await until(() => page.evaluate(() => document.querySelector('[data-testid^="setting-live-remove-"]')?.dataset.testid ?? null))
   check('Settings lists it, with what it may do and Remove', !!removeId && /http:\/\/localhost:9999[\s\S]*runs and stops[\s\S]*loads programs/.test(await page.evaluate(() => document.querySelector('[data-testid="settings-live-link"]').innerText)))
+  const pill = () => page.evaluate(() => document.querySelector('[data-testid="live-link-status"]')?.textContent ?? null)
+  check('nothing connected, nothing in the toolbar', (await pill()) === null)
+  const pairedStream = await watch(paired.body.token, { all: true })
+  check('a program watching shows in the toolbar, by its name', !!(await until(async () => (await pill()) === 'IronPLC Playground', 10000)), String(await pill()))
   await click(removeId)
   check('...and Remove stops its token working, and no other', !!(await until(async () => (await get('/v1/hello', paired.body.token))?.status === 401)) && (await get('/v1/hello', token))?.status === 200 && remembered().clients?.length === 0)
+  check('...and leaves the toolbar', !!(await until(async () => (await pill()) === null, 10000)) && pairedStream.ended, String(await pill()))
   await page.evaluate(() => window.__oip.store.setSettingsOpen?.(false))
   await page.keyboard.press('Escape')
 

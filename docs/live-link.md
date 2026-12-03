@@ -33,7 +33,8 @@ characters, and is the program's own word for itself.
 
 The client keeps its token and uses it from then on. What it may change is its own: what it asked for and was allowed,
 and nothing another program was allowed. Settings lists every program that was let in, with what it may do, each with
-Remove, which ends its streams and stops its token working. The app keeps only a hash of each token. Turning the link
+Remove, which ends its streams and stops its token working. While a program has a stream open, the app's toolbar
+names it beside Play and Stop, and a click there opens that list. The app keeps only a hash of each token. Turning the link
 off forgets them all.
 
 While the question is open, other requests from the same place wait for the same answer. After a no, that place is not

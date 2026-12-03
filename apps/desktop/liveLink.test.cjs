@@ -313,7 +313,8 @@ test('a program asks to connect, and is given a token of its own only when the p
   const paired = new Map()
   const asked = []
   let answer = true
-  const host = new LiveLinkHost({ askTimeoutMs: 100 })
+  let told = 0
+  const host = new LiveLinkHost({ askTimeoutMs: 100, onStreams: () => told++ })
   const link = await startLiveLink(host, {
     port: 0,
     token: () => manual,
@@ -370,9 +371,12 @@ test('a program asks to connect, and is given a token of its own only when the p
     await watch(allowed.body.token)
     await watch(manual)
     assert.equal(host.streams.size, 2)
+    // the app is told who is connected as each comes and goes
+    assert.deepEqual([host.connected().sort(), told], [[tokenHash(allowed.body.token), tokenHash(manual)].sort(), 2])
     host.endWho(tokenHash(allowed.body.token), 'removed')
     await settle()
     assert.deepEqual([...host.streams].map((s) => s.who), [tokenHash(manual)])
+    assert.deepEqual([host.connected(), told], [[tokenHash(manual)], 3])
     for (const r of open) r.on('error', () => {}).destroy()
     // a replaced manual token does not let in, and a paired one still does
     manual = newToken()

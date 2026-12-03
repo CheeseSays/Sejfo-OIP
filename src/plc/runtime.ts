@@ -759,7 +759,12 @@ class Tp implements Fb {
       // together, not the scan after. Start and end must move together: a pulse one scan
       // late at both ends has the right width and passes the oracle for the wrong reason.
       this.Q = this.ET < pt
-      if (this.ET >= pt) this.#timing = false
+      if (this.ET >= pt) {
+        this.#timing = false
+        // a pulse that ends with IN already released clears ET on this call, not the next: IEC's body tests IN
+        // after it ends the pulse
+        if (!inn) this.ET = 0
+      }
       return
     }
     this.Q = false

@@ -595,12 +595,29 @@ t(IN := go, PT := T#0.2s); q := t.Q;`,
       {
         // TP: a rising edge starts a fixed PT pulse; IN changes during it are ignored
         name: 'TP fixed-width pulse',
-        src: `VAR_INPUT go : BOOL; END_VAR VAR_OUTPUT q : BOOL; END_VAR VAR t : TP; END_VAR
-t(IN := go, PT := T#0.2s); q := t.Q;`,
+        src: `VAR_INPUT go : BOOL; END_VAR VAR_OUTPUT q : BOOL; et : TIME; END_VAR VAR t : TP; END_VAR
+t(IN := go, PT := T#0.2s); q := t.Q; et := t.ET;`,
         steps: [
           { in: { go: true }, expect: { q: true } },
-          { in: { go: false }, expect: { q: true } }, // pulse holds through the IN drop
-          { expect: { q: false } }, // PT elapsed
+          { in: { go: false }, expect: { q: true }, close: { et: 100 } }, // pulse holds through the IN drop
+          // PT elapsed. IN is already released, so ET is cleared on this same call and never reads PT
+          { expect: { q: false, et: 0 } },
+        ],
+      },
+      {
+        // IEC's diagram: one pulse per rising edge. While IN stays TRUE after the pulse, Q stays FALSE and ET holds
+        // at PT; ET clears when IN falls, and the next rising edge starts a new pulse.
+        name: 'a TP does not start again while IN stays TRUE',
+        src: `VAR_INPUT go : BOOL; END_VAR VAR_OUTPUT q : BOOL; et : TIME; END_VAR VAR t : TP; END_VAR
+t(IN := go, PT := T#0.2s); q := t.Q; et := t.ET;`,
+        steps: [
+          { in: { go: true }, expect: { q: true }, close: { et: 0 } },
+          { expect: { q: true }, close: { et: 100 } },
+          { expect: { q: false }, close: { et: 200 } }, // PT elapsed
+          { expect: { q: false }, close: { et: 200 } }, // IN still TRUE: no new pulse
+          { expect: { q: false }, close: { et: 200 } },
+          { in: { go: false }, expect: { q: false }, close: { et: 0 } },
+          { in: { go: true }, expect: { q: true }, close: { et: 0 } }, // a new edge, a new pulse
         ],
       },
       {

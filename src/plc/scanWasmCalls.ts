@@ -718,7 +718,13 @@ function timerBlock(em: Emitter, blk: 'TON' | 'TOF' | 'TP', f: number, given: Re
           elapse()
           store8('Q', etBelowPt)
           etAtPt()
-          when(() => store8('running', i32(0)))
+          when(() => {
+            store8('running', i32(0))
+            // with IN already released, ET is cleared on this call (runtime.ts Tp)
+            get(inn)()
+            w.u8(0x45)
+            when(() => storeF('ET', f64(0)))
+          })
         },
         () => {
           store8('Q', i32(0))

@@ -236,6 +236,24 @@ END_PROGRAM`
     expect(r.compared).toBeGreaterThan(60 * 20)
   })
 
+  it('a block given both spellings of one input takes the one the walker takes', () => {
+    // each pair is given opposite values, so taking the other spelling changes what the block does
+    const src = `PROGRAM Main
+VAR n : INT; a : BOOL; b : BOOL; c1 : CTU; c2 : CTUD; c3 : CTU_DINT; s1 : SR; s2 : RS; END_VAR
+n := n + 1; a := (n MOD 2) = 0; b := (n MOD 6) < 3;
+c1(CU := a, R := b, RESET := NOT b, PV := 100);
+c2(CU := a, CD := FALSE, RESET := b, R := NOT b, LD := FALSE, PV := 100);
+c3(CU := a, R := b, RESET := NOT b, PV := 100);
+s1(S1 := a, SET1 := NOT a, R := b, RESET := NOT b);
+s2(S := a, SET := NOT a, R1 := b, RESET1 := NOT b);
+END_PROGRAM`
+    const r = compareEngines(src, Array.from({ length: 40 }, () => ({ dt: 0.05 })))
+    expect(r.refused).toBeUndefined()
+    expect(r.fault).toBeNull()
+    expect(r.diffs).toEqual([])
+    expect(r.compared).toBeGreaterThan(40 * 10)
+  })
+
   it('REAL ADD and MUL with three inputs round after each step, as the operators do', () => {
     // 2^24 + 1 rounds back to 2^24 in a REAL, twice; summed in binary64 and rounded once it would be 2^24 + 2
     both(`PROGRAM Main VAR a : REAL := 16777216.0; b : REAL := 1.0; s : REAL; s2 : REAL; same : BOOL; END_VAR

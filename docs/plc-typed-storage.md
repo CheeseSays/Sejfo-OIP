@@ -53,7 +53,7 @@ instruction at an address worked out when the body is written.
   in the first second, in three browser engines.
 - **One module per body.** A user block's body is called through a table the bodies of one program share
   (`publishWasmBody`), with no JavaScript between caller and callee. Everything else a body needs from the host is
-  an import: the standard blocks, the builtin functions, faults, methods, texts. Real arithmetic and the conversions
+  an import: the motion kernel, the builtin functions, faults, methods, texts. Real arithmetic and the conversions
   between numbers are written as instructions instead, and the math set is imported with nothing between
   ([scanWasmMath.ts](../src/plc/scanWasmMath.ts)), since a call of a helper costs ten times the arithmetic around it.
   A long statement list is split into
@@ -65,8 +65,10 @@ instruction at an address worked out when the body is written.
   began to receive another number: a one-second timer fired at once and later ones never finished. The walker,
   handed the same clock by the same code, kept time. No test here can reproduce that, so the clock does not cross
   as an argument.
-- **The timers are written in the body.** TON, TOF and TP are instructions over the block's record (`timerBlock`),
-  with no call to the host. The other standard blocks and the motion kernel are imports.
+- **The standard blocks are written in the body.** The timers, the edges, the counters and the bistables are
+  instructions over the block's record (`timerBlock`, and [scanWasmBlocks.ts](../src/plc/scanWasmBlocks.ts)), with no
+  call to the host. As a call a counter measured about 50 ns and an edge about 17, against 3 for a timer in the body.
+  The motion kernel is an import.
 - **Numbers.** A BOOL and an integer up to 32 bits is an i32, a REAL, an LREAL and the time types an f64. Integer
   arithmetic is done in i64 and held to the type's width after, which gives what the walker's wrap gives.
 - **64-bit integers.** A LINT, a ULINT and an LWORD are an i64, and their arithmetic is the i64's own, which wraps
@@ -141,8 +143,9 @@ Computed once per definition ([typed/layout.ts](../src/plc/typed/layout.ts)), fr
   started), then the inputs it keeps for a call that leaves them out, hidden too (a TON's `IN` and `PT`). A hidden
   field that keeps an input names it (`FieldLayout.input`), which is what the watch shows it by. An input
   the block already keeps as an edge's previous value (a trigger's `CLK`, a counter's `CU`) has no field of its own.
-  They are re-implemented over the arena ([typed/blocks.ts](../src/plc/typed/blocks.ts)); runtime.ts's
-  objects remain the walker's, so the oracle compares two implementations of each.
+  A body writes each one as instructions over that record; runtime.ts's objects remain the walker's, so the oracle
+  compares two implementations of each. The motion kernel alone is the host's
+  ([typed/blocks.ts](../src/plc/typed/blocks.ts)).
 - **A FUNCTION**: one region per definition, reused by every call (never live twice: recursion is refused when
   compiled). When every initial value is a literal, the region's starting bytes are kept after the first call and
   copied back on each (one `U8.set`, because resetting through the initialisers makes function-heavy code slower than

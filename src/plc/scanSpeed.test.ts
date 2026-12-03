@@ -118,6 +118,19 @@ FOR i := 1 TO 200 DO
 END_FOR;
 END_PROGRAM`
 
+/** The edges, the counters and the bistables: fast only while scanWasmBlocks.ts writes them as instructions. */
+const BLOCKS = (() => {
+  const each = (f: (i: number) => string): string => Array.from({ length: 60 }, (_, i) => f(i)).join('\n')
+  return `PROGRAM Main
+VAR
+${each((i) => `  u${i} : CTU; d${i} : CTD; ud${i} : CTUD; r${i} : R_TRIG; f${i} : F_TRIG; s${i} : SR; k${i} : RS; w${i} : CTU_DINT;`)}
+  tick : DINT; a : BOOL; b : BOOL; total : DINT;
+END_VAR
+tick := tick + 1; a := (tick MOD 2) = 0; b := (tick MOD 50) = 0; total := 0;
+${each((i) => `u${i}(CU := a, R := b, PV := 20); d${i}(CD := a, LD := b, PV := 20); ud${i}(CU := a, CD := b, R := FALSE, LD := FALSE, PV := 5); r${i}(CLK := a); f${i}(CLK := a); s${i}(S1 := r${i}.Q, R := b); k${i}(S := f${i}.Q, R1 := b); w${i}(CU := a, R := b, PV := 20); total := total + u${i}.CV + d${i}.CV + w${i}.CV;`)}
+END_PROGRAM`
+})()
+
 function build(engine: ScanEngine, src: string): CompiledProgram {
   const was = setScanEngine(engine)
   try {
@@ -169,6 +182,7 @@ function gatedRatio(name: string, src: string, floor: number, batch: number): nu
 //   long    32 - 59x (slow CI runners 23.9 - 25x) | every store coerced again 12 - 20x, sub-function splitting off 5.2 - 7.6x
 //   wide   102 - 172x | every store coerced again 29 - 55x, sub-function splitting off 7.5 - 64x
 //   math   650 - 832x | every standard function called in the host 9.9 - 13.6x (four runs)
+//   blocks  86 - 105x | every edge, counter and bistable called in the host 2.5 - 4.3x
 // Raise a floor with a measurement, as the build budgets are; lowering one means something got slower, which is the
 // question this file exists to ask - unless the floor was set from too few readings. The ratio moves with the CPU (a
 // slow CI runner overlaps the regressed band a fast laptop reads), so wide's floor of 45 is provisional until the
@@ -183,6 +197,9 @@ describe('the typed engine keeps its speed over the walker (a silent regression 
   })
   it('real arithmetic: the standard functions written as instructions, not called', { timeout: 60_000 }, () => {
     expect(gatedRatio('math', MATH, 60, 150)).toBeGreaterThanOrEqual(60)
+  })
+  it('edges, counters and bistables: written as instructions, not called', { timeout: 60_000 }, () => {
+    expect(gatedRatio('blocks', BLOCKS, 20, 150)).toBeGreaterThanOrEqual(20)
   })
   it('a long body: split into sub-functions V8 optimises, no needless coercion', { timeout: 120_000 }, () => {
     expect(gatedRatio('long', LONG, 21, 40)).toBeGreaterThanOrEqual(21)

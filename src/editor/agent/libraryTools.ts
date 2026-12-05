@@ -21,7 +21,7 @@ export const listLibraryParts: AgentTool = {
   run: async (ctx) => {
     const s = ctx.store.getState()
     const urls = libraryUrls()
-    if (urls.length === 0) return { libraries: [], note: 'no part library is configured: the user adds one in Settings > Preferences > Part libraries' }
+    if (urls.length === 0) return { libraries: [], note: 'no part library is configured: the user adds one in Settings > Parts > Part libraries' }
     const libraries = []
     for (const listing of await Promise.all(urls.map((u) => readLibrary(u)))) {
       if (!listing.index) {

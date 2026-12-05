@@ -318,7 +318,7 @@ export function ViewportToolbar({ store, state, controller }: ViewportToolbarPro
         {/* Orientation: Local Space. No Perspective/Orthogonal toggle: the orthographic view anyone wants
             is an axis view, which clicking an orbit-gizmo axis ball switches to (and reverts once you orbit
             off). The explicit toggle keeps O / Numpad 5 and is in the command palette (commands.ts
-            view.projection). "Use Trackball" is in Settings > Preferences > Editing and keeps U: it is a
+            view.projection). "Use Trackball" is in Settings > Navigation > Editing and keeps U: it is a
             persisted, default-off preference for how one gizmo region answers a drag (the rotate rings'
             interior sphere, gizmo.ts `rotTrackball`), set once, and it does nothing on conveyors, which set
             `rotateYawOnly` and lock the tilt rings. */}
@@ -388,7 +388,7 @@ export function ViewportToolbar({ store, state, controller }: ViewportToolbarPro
         >
           <FlowArrowIcon />
         </button>
-        {/* Shadow-map resolution and the performance read-out are in Settings > Preferences (Graphics), not
+        {/* Shadow-map resolution and the performance read-out are in Settings > Graphics, not
             here. Every button in this cluster changes the viewport on click, but shadow resolution applies
             only on the next load (a live shadow-map resize blacks out the WebGPU bundled pass; see
             src/render/quality.ts). The read-out is an instrument, not something drawn on the scene, and sits

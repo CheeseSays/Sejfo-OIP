@@ -18,7 +18,7 @@ part and signs the index.
   url>` alone for a session. Otherwise the official libraries left on, then the viewer's own. The official ones are
   `OFFICIAL_PART_LIBRARIES`, compiled into the build, so the app fetches no list and starts with no request to the
   bucket. Page loads, test runs and offline starts do not depend on reaching it. The list holds Containers and
-  Community. Structure is left out because it repeats parts the app ships. Settings > Preferences > Part libraries
+  Community. Structure is left out because it repeats parts the app ships. Settings > Parts > Part libraries
   switches an official library off and adds or removes the viewer's own. A library is read before it is added, so a
   wrong address or a host without CORS is reported there.
 - **Updates in the Parts dock:** [libraryUpdates.ts](../src/editor/parts/libraryUpdates.ts). A project that holds a part

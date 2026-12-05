@@ -173,7 +173,7 @@ from those files and lists them too.
 
 Monaco carries its own copy of DOMPurify (3.4.15 in monaco-editor 0.57). The build
 redirects Monaco's import of it to the npm `dompurify` package, which `package.json`
-pins to a patched version (3.4.16, GHSA-p98j-92pf-mc4p), so the sanitizer that ships
+pins to a patched version (its `//overrides-dompurify` note lists the advisories), so the sanitizer that ships
 is the pinned one and its license texts come with the npm package
 (`scripts/lib/monaco-dompurify.mjs`).
 `gltfpack` and `@gltf-transform/*`, which compress the models during

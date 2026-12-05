@@ -158,9 +158,9 @@ export function SettingsWindow({ store, state, initialTab = 'shortcuts', onClose
     if (!pending) return
     pending.scrollIntoView({ block: 'start' })
     pending.classList.add('settings-revealed')
-    const id = setTimeout(() => pending.classList.remove('settings-revealed'), 1600)
+    // No cleanup cancels this timer: clearing `pending` re-runs the effect, and a cancelled timer leaves the mark on.
+    setTimeout(() => pending.classList.remove('settings-revealed'), 1600)
     setPending(null)
-    return () => clearTimeout(id)
   }, [pending])
 
   // a new category starts at its top

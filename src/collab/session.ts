@@ -99,8 +99,16 @@ export interface CollabContext {
 interface AwarenessLike {
   clientID: number
   getStates(): Map<number, Record<string, unknown>>
+  getLocalState(): Record<string, unknown> | null
+  setLocalState(state: Record<string, unknown> | null): void
+  /** when each client's presence last arrived, or for this client was last sent */
+  meta: Map<number, { lastUpdated: number }>
   on(event: 'change', cb: () => void): void
+  on(event: 'update', cb: (changes: unknown, origin: unknown) => void): void
 }
+
+/** this client's presence is sent again when a message from the room finds it this old */
+const PRESENCE_RENEW_MS = 5000
 
 const OFFLINE: CollabSnapshot = { room: null, status: 'offline', peers: 0, selfId: null, runners: [], watchers: 0, owner: null, spotlight: false, offlineSince: null }
 let snapshot: CollabSnapshot = OFFLINE
@@ -489,5 +497,15 @@ export function initCollabSession(room: string, prov: HocuspocusProvider): void 
     }
     awareness.on('change', update)
     update()
+    // The others drop a presence they have not heard from for 30 s, and y-protocols renews this one from a timer.
+    // A tab hidden for five minutes has its timers run once a minute, so it left everyone's list for half of
+    // each minute. A message from the room is not a timer. Renewing on one keeps a hidden tab listed for as
+    // long as someone else is here to see it: a visible peer sends at least every 18 s.
+    awareness.on('update', (_changes, origin) => {
+      if (origin === 'local') return
+      const local = awareness.getLocalState()
+      const last = awareness.meta.get(awareness.clientID)?.lastUpdated
+      if (local !== null && last !== undefined && Date.now() - last >= PRESENCE_RENEW_MS) awareness.setLocalState(local)
+    })
   }
 }

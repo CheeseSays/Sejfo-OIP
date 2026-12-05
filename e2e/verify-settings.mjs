@@ -1,4 +1,4 @@
-// The Settings dialog (src/editor/components/SettingsOverlay.tsx).
+// The Settings window (src/editor/components/settings/SettingsWindow.tsx).
 //
 // The app carries ~24 stored preferences and twenty-odd URL flags, and without this dialog several
 // features are reachable only by typing a flag. So the assertion that matters here is not "a checkbox
@@ -16,7 +16,6 @@
 /* global process, console, window, document, localStorage */
 import { startServer } from './_server.mjs'
 import { chromium } from 'playwright'
-import fs from 'node:fs'
 
 const { url, vite } = await startServer()
 
@@ -108,8 +107,6 @@ try {
     return { row: row.getBoundingClientRect().width, body: body.clientWidth }
   })
   expect(!!wide && wide.row > wide.body * 0.8, `a shortcut match spans the pane (${wide && Math.round(wide.row)} of ${wide && wide.body} px)`)
-  fs.mkdirSync('e2e/out', { recursive: true })
-  await page.locator('.settings-window').screenshot({ path: 'e2e/out/settings-search-zoom-light.png' })
   await search.fill('zzqqxx')
   await page.waitForTimeout(150)
   expect((await page.locator('.settings-empty').count()) === 1, 'a query that matches nothing says so')

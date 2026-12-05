@@ -165,7 +165,6 @@ export function AnnotationOverlay({ store, view, controller, show }: AnnotationO
           className={`note-chip${chip.selected ? ' selected' : ''}`}
           style={{ left: chip.x, top: chip.y, opacity: chip.opacity }}
           data-note-id={chip.id}
-          title={chip.text}
           onPointerDown={(e) => {
             // don't let the viewport treat this as a scene click
             e.stopPropagation()

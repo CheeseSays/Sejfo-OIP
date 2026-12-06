@@ -229,12 +229,18 @@ async function main() {
     //      that a parent drag carries the note at all is subtreeIds' job, pinned in the unit test) ──
     const beforeMove = await chipRect(page, 'note_2')
     await page.evaluate(() => {
-      const { store } = window.__oip
+      const { store, view } = window.__oip
       const s = store.getState()
       const note = s.scene.parts.find((p) => p.id === 'note_2')
+      // 3 m along the camera's own left, flattened to the floor: a move across the screen however the middle drag
+      // above left the camera (a shift along the view axis would barely move the chip)
+      const right = view.camera.matrixWorld.elements
+      const len = Math.hypot(right[0], right[2]) || 1
+      const dx = (-3 * right[0]) / len
+      const dz = (-3 * right[2]) / len
       store.loadScene({
         ...s.scene,
-        parts: s.scene.parts.map((p) => (p.id === 'note_2' ? { ...note, position: [note.position[0] - 3, note.position[1], note.position[2]] } : p)),
+        parts: s.scene.parts.map((p) => (p.id === 'note_2' ? { ...note, position: [note.position[0] + dx, note.position[1], note.position[2] + dz] } : p)),
       })
     })
     await page.waitForTimeout(400)

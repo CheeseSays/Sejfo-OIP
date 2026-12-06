@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { parseStrucppHeader, renderStrucppHarness } from './oracleStrucpp'
+import { pathSteps } from './oracleShape'
+import { parseStrucppHeader, renderStrucppHarness, strucppPlace } from './oracleStrucpp'
 
 // Excerpts of what STruC++ 0.6.2 generated for corpus cases, trimmed to what the driver reads.
 // The run tier only executes where STruC++ and g++ do, so its assumptions are pinned here instead.
@@ -131,5 +132,79 @@ describe('the driver for one case', () => {
     expect(() => renderStrucppHarness({ name: 'x', steps: [{}] }, [{ name: 'nope', kind: 'int' }], facts)).toThrow(/Program_MAIN has no member NOPE/)
     expect(() => renderStrucppHarness({ name: 'x', steps: [{}] }, [{ name: 't', kind: 'int' }], facts)).toThrow(/its type is TON/)
     expect(() => renderStrucppHarness({ name: 'x', steps: [{ in: { s: 'text' } }] }, [], facts)).toThrow(/only BOOL and numbers/)
+  })
+})
+
+// A generated header for a program holding an array of structures and a block instance, as STruC++ 0.6.2 wrote it.
+const NESTED_HPP = `namespace strucpp {
+struct PKG {
+    IEC_DINT ID{};
+    IEC_INT DEST{};
+};
+using IEC_PKG = PKG;
+enum class MODE { IDLE, RUN };
+using IEC_MODE = IEC_ENUM<MODE>;
+class TON {
+public:
+    IEC_BOOL IN;
+    IEC_TIME PT;
+    IEC_BOOL Q;
+    IEC_TIME ET;
+    TON();
+    void operator()();
+    virtual ~TON() = default;
+};
+class Program_MAIN : public ProgramBase {
+public:
+    Array1D<PKG, 0, 3> TRACK;
+    Array2D<IEC_INT, 1, 2, 0, 2> GRID;
+    IEC_MODE MODE;
+    PKG ONE;
+    TON T;
+    IEC_INT I;
+    Program_MAIN();
+    void run() override;
+};
+class Configuration_CONFIG0 : public ConfigurationInstance {
+public:
+    Program_MAIN INST0;
+    TaskInstance tasks_storage[1];
+    Configuration_CONFIG0();
+};
+}
+`
+
+describe('reaching inside a variable of the generated program', () => {
+  const facts = parseStrucppHeader(NESTED_HPP)
+  const at = (key: string): unknown => strucppPlace(pathSteps(key)!, facts)
+
+  it("reads a structure type's fields as a class's members", () => {
+    expect([...facts.classes.get('PKG')!.members]).toEqual([['ID', 'IEC_DINT'], ['DEST', 'IEC_INT']])
+  })
+
+  it('reads an element by its own subscript, a field and a block member', () => {
+    expect(at('i')).toEqual({ lvalue: 'cfg.INST0.I', type: 'IEC_INT' })
+    expect(at('track[3].id')).toEqual({ lvalue: 'cfg.INST0.TRACK.at(3).ID', type: 'IEC_DINT' })
+    expect(at('one.dest')).toEqual({ lvalue: 'cfg.INST0.ONE.DEST', type: 'IEC_INT' })
+    expect(at('t.ET')).toEqual({ lvalue: 'cfg.INST0.T.ET', type: 'IEC_TIME' })
+    expect(at('INST0.t.Q')).toEqual({ lvalue: 'cfg.INST0.T.Q', type: 'IEC_BOOL' })
+  })
+
+  it('reads an element of two dimensions by both subscripts, and an enumeration as a number', () => {
+    expect(at('grid[2,1]')).toEqual({ lvalue: 'cfg.INST0.GRID.at(2, 1)', type: 'IEC_INT' })
+    expect(at('grid[2]')).toBeNull()
+    expect(at('grid[3,1]')).toBeNull()
+    expect(at('mode')).toEqual({ lvalue: 'cfg.INST0.MODE', type: 'IEC_ENUM' })
+  })
+
+  it('answers nothing for what the program does not hold, a whole aggregate, or a subscript outside the array', () => {
+    expect(at('t.prev')).toBeNull()
+    expect(at('one')).toBeNull()
+    expect(at('track[4].id')).toBeNull()
+  })
+
+  it('prints a value by the place and type it was given', () => {
+    const cpp = renderStrucppHarness({ name: 'x', steps: [{}] }, [{ name: 't.ET', kind: 'int', lvalue: 'cfg.INST0.T.ET', type: 'IEC_TIME' }], facts)
+    expect(cpp).toContain('iec_unwrap(cfg.INST0.T.ET) / 1e6')
   })
 })

@@ -30,6 +30,31 @@ const FOOTPRINT_SLACK = 0.05
 const REST_GAP = 0.03
 /** how far the film stands off the load it wraps, so it never z-fights the cases */
 const FILM_STANDOFF = 0.006
+/** a load that comes this close to the pallet's edge on every side is wrapped together with the pallet (m) */
+const SKIRT_REACH = 0.1
+
+/**
+ * The film box over a load's extents. A load that reaches the pallet's edges is wrapped with the pallet: the film
+ * starts at the pallet's mid-height, outside it. A smaller load is wrapped alone, so its film stands on the deck.
+ * The box has straight sides, and film that fitted the cargo below the deck would be drawn inside the pallet.
+ */
+function filmBox(half: Vec3, min: Vec3, max: Vec3, anchorIsPallet: boolean): FilmBox {
+  let bottom = min[1]
+  if (anchorIsPallet) {
+    const bare = !(min[0] <= max[0])
+    const reaches = [0, 2].every((k) => half[k]! - max[k]! <= SKIRT_REACH && min[k]! + half[k]! <= SKIRT_REACH)
+    if (bare || reaches) {
+      for (const k of [0, 2] as const) {
+        min[k] = Math.min(min[k], -half[k])
+        max[k] = Math.max(max[k], half[k])
+      }
+    } else bottom = half[1]
+  }
+  return {
+    min: [min[0] - FILM_STANDOFF, bottom, min[2] - FILM_STANDOFF],
+    max: [max[0] + FILM_STANDOFF, max[1] + FILM_STANDOFF, max[2] + FILM_STANDOFF],
+  }
+}
 
 /**
  * The load standing on `bodies[anchor]` and the film box around it, or null when nothing stands on it (film on a
@@ -37,8 +62,7 @@ const FILM_STANDOFF = 0.006
  * anchor's footprint and its underside rests on the anchor's top or on a body already in the load, so a load on
  * the next rack level up, with daylight between, stays out.
  *
- * A pallet anchor's film starts at the pallet's mid-height, the way film is run down over the top deck boards;
- * any other anchor's starts at its underside.
+ * On a pallet the film follows {@link filmBox}. Any other anchor's film starts at its underside and includes the anchor.
  */
 export function wrapLoad(anchor: number, bodies: readonly WrapBody[], anchorIsPallet: boolean): { members: number[]; box: FilmBox } | null {
   const a = bodies[anchor]
@@ -64,8 +88,8 @@ export function wrapLoad(anchor: number, bodies: readonly WrapBody[], anchorIsPa
     cands.push({ i, min: [c[0] - h[0], c[1] - h[1], c[2] - h[2]], max: [c[0] + h[0], c[1] + h[1], c[2] + h[2]] })
   }
   cands.sort((p, q) => p.min[1] - q.min[1] || p.i - q.i)
-  const min: Vec3 = [-a.half[0], anchorIsPallet ? 0 : -a.half[1], -a.half[2]]
-  const max: Vec3 = [a.half[0], a.half[1], a.half[2]]
+  const min: Vec3 = [anchorIsPallet ? Infinity : -a.half[0], anchorIsPallet ? 0 : -a.half[1], anchorIsPallet ? Infinity : -a.half[2]]
+  const max: Vec3 = [anchorIsPallet ? -Infinity : a.half[0], a.half[1], anchorIsPallet ? -Infinity : a.half[2]]
   let top = a.half[1]
   const members: number[] = []
   for (const c of cands) {
@@ -79,13 +103,7 @@ export function wrapLoad(anchor: number, bodies: readonly WrapBody[], anchorIsPa
   }
   if (members.length === 0) return null
   max[1] = top
-  return {
-    members,
-    box: {
-      min: [min[0] - FILM_STANDOFF, min[1], min[2] - FILM_STANDOFF],
-      max: [max[0] + FILM_STANDOFF, max[1] + FILM_STANDOFF, max[2] + FILM_STANDOFF],
-    },
-  }
+  return { members, box: filmBox(a.half, min, max, anchorIsPallet) }
 }
 
 /**
@@ -96,8 +114,8 @@ export function wrapLoad(anchor: number, bodies: readonly WrapBody[], anchorIsPa
 export function fitLoad(anchor: number, members: readonly number[], bodies: readonly WrapBody[], anchorIsPallet: boolean): FilmBox {
   const a = bodies[anchor]!
   const inv = qConjugate(a.quat)
-  const min: Vec3 = [-a.half[0], anchorIsPallet ? 0 : -a.half[1], -a.half[2]]
-  const max: Vec3 = [a.half[0], a.half[1], a.half[2]]
+  const min: Vec3 = [anchorIsPallet ? Infinity : -a.half[0], anchorIsPallet ? 0 : -a.half[1], anchorIsPallet ? Infinity : -a.half[2]]
+  const max: Vec3 = [anchorIsPallet ? -Infinity : a.half[0], a.half[1], anchorIsPallet ? -Infinity : a.half[2]]
   for (const i of members) {
     if (i === anchor) continue
     const b = bodies[i]
@@ -113,10 +131,7 @@ export function fitLoad(anchor: number, members: readonly number[], bodies: read
       max[k] = Math.max(max[k]!, c[k]! + h)
     }
   }
-  return {
-    min: [min[0] - FILM_STANDOFF, min[1], min[2] - FILM_STANDOFF],
-    max: [max[0] + FILM_STANDOFF, max[1] + FILM_STANDOFF, max[2] + FILM_STANDOFF],
-  }
+  return filmBox(a.half, min, max, anchorIsPallet)
 }
 
 /**

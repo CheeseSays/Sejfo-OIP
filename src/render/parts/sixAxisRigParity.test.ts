@@ -18,7 +18,7 @@ const { geometry: SIX_AXIS_RIG, materials: SIX_AXIS_MATERIALS, assets: SIX_AXIS_
 const geo = SIX_AXIS_RIG
 
 // the geometry() the robot draws itself: the flange's vacuum status lamp, and nothing else
-const drawn = (): MeshPart[] => evalPartGeometry(SIX_AXIS_BEHAVIOR, {}) ?? []
+const drawn = (): MeshPart[] => evalPartGeometry(SIX_AXIS_BEHAVIOR, { tool: 'none' }) ?? []
 const D2R = Math.PI / 180
 const valuesOf = (deg: number[]): Record<string, number> => ({
   j1: deg[0]! * D2R, j2: deg[1]! * D2R, j3: deg[2]! * D2R, j4: deg[3]! * D2R, j5: deg[4]! * D2R, j6: deg[5]! * D2R,
@@ -67,13 +67,14 @@ describe('Six-Axis custom-part rig - kinematic parity with the built-in robot', 
     expect(lit[1]).toBeGreaterThan(lit[0]) // green-dominant
     expect(lamp.link).toBe('tool')
     expect(geo.links.some((l) => l.name === 'vacuumLamp')).toBe(false)
-    expect(SIX_AXIS_BEHAVIOR).toContain('ctx.lamps.vacuumLamp = gripClosed')
+    // the host's robot controller lights the lamp while its gripper holds (core/robot/robotController.ts)
+    expect(SIX_AXIS_BEHAVIOR).toContain("robot: { gripper: 'gripper', lamp: 'vacuumLamp', tool: 'eoat' }")
   })
 
   it('places every linkage mesh under a driven pivot (no orphaned links)', () => {
     const names = new Set(geo.links.map((l) => l.name))
     for (const l of geo.links) if (l.parent) expect(names.has(l.parent)).toBe(true)
-    // base + 5 linkages + 2 hydraulics + tool plate; the EOAT is drawn by geometry(), not carried as model links
+    // base + 5 linkages + 2 hydraulics + tool plate; the tool is a part seated on the flange, not model links
     expect(geo.links.filter((l) => l.shape.kind === 'mesh')).toHaveLength(9)
     expect(geo.joints).toHaveLength(6)
   })

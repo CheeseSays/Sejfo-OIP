@@ -29,13 +29,14 @@ import {
   advanceBaseline,
   agreedBaseline,
   diskAfter,
+  hashFiles,
   layoutBaseline,
   planFolderSync,
   resolveConflicts,
   sceneUntouched,
   writeOpsFor,
 } from '../../core/project/folderSync'
-import type { FolderBaseline, FolderWriteOp, FolderWriteResult } from '../../core/project/folderSync'
+import type { FolderBaseline, FolderSyncPlan, FolderWriteOp, FolderWriteResult } from '../../core/project/folderSync'
 import { bakePart } from '../parts/bakePart'
 import { currentDocumentId } from './documentStore'
 import { folderDisplayName, getOipProjectApi } from '../desktop/desktopProjectApi'
@@ -43,7 +44,7 @@ import type { FolderRead, FolderRecordPatch } from '../desktop/desktopProjectApi
 import type { SceneSwapGuard } from './projectFolderLink'
 import type { EditorStore } from '../store/store'
 import { onShippedAssetsWarmed } from '../parts/shippedAssetCache'
-import { onSharedWriteBack, ownSharedProject, sharedProjectNow } from './sharedProject'
+import { onSharedWriteBack, ownSharedProject, sharedProjectNow, sharedProjectWaits } from './sharedProject'
 import { FOLDER_OPTIONS } from './folderOptions'
 
 /**
@@ -100,6 +101,8 @@ interface Link {
   dirty: boolean
   /** what was last handed to the registry, so an unchanged baseline is not re-sent every second */
   remembered: string
+  /** what the registry was last told about edits the folder does not have (null: nothing yet) */
+  unwritten: boolean | null
 }
 
 let link: Link | null = null
@@ -145,6 +148,12 @@ function mineFiles(s: EditorStore, _theirs: readonly ProjectFolderFile[] | null)
   // lose them), under the record's name (sharedProject.ts)
   const shared = s.getState().collab ? ownSharedProject() : null
   return projectToFolderFiles(shared ? sharedProjectNow(s, shared) : s.snapshotProject(), FOLDER_OPTIONS)
+}
+
+/** the project's room has a part this client cannot read yet, so the folder waits for it, as the project does */
+function waitsForRoom(s: EditorStore): boolean {
+  const shared = s.getState().collab ? ownSharedProject() : null
+  return shared !== null && sharedProjectWaits(s, shared)
 }
 
 /** Everything but the generated agent guide, which is written after any real write. */
@@ -200,17 +209,18 @@ async function round(reason: 'poll' | 'write'): Promise<void> {
     // moved, deleted, unmounted: stop looking rather than fail once a second. The next edit looks again
     // (the folder may be back - a drive remounted), and Unlink is the way out.
     stopPolling()
-    s.setFolderLink(l.name, `Lost access to the project folder: ${sig.error}`)
+    s.setFolderLink(l.name, `Lost access to the project folder: ${sig.error}`, null, 'retry')
     return
   }
   ensurePolling()
   const moved = sig.signature !== l.signature || l.theirs === null
   if (!moved && !(reason === 'write' && l.dirty)) return
+  if (waitsForRoom(s)) return
   if (moved) {
     const read = await l.api.readAt(l.root)
     if (gen !== generation) return
     if (!read || read.error !== undefined) {
-      s.setFolderLink(l.name, `Couldn't read the project folder: ${read?.error ?? 'no answer from the app shell'}`)
+      s.setFolderLink(l.name, `Couldn't read the project folder: ${read?.error ?? 'no answer from the app shell'}`, null, 'retry')
       return
     }
     l.theirs = read.files
@@ -244,13 +254,19 @@ async function round(reason: 'poll' | 'write'): Promise<void> {
 
   const plan = planFolderSync(l.baseline, mine, theirs)
   // Shared, the folder follows the room, one way. A change made to the folder meanwhile is not loaded, because a load
-  // replaces the project under the room rather than editing it: the sync waits, moving nothing, and when the project
-  // stops being shared it takes the change, or asks about it, as it always does.
+  // replaces the project under the room rather than editing it: the sync waits, moving nothing, until the banner's
+  // choice. Stopping sharing takes the change, or asks about it, as it always does; overwriting writes the room's
+  // version over it (overwriteHeldFolderChanges).
   if (s.getState().collab && (plan.take.length > 0 || plan.conflicts.length > 0)) {
-    s.setFolderLink(l.name, 'The project folder changed while the project is shared. Those changes are not loaded while it is shared; the folder sync waits, and picks them up when you stop sharing.', null)
+    s.setFolderLink(l.name, null, null) // an earlier error is over, and would hide the banner's choice
+    s.setFolderHeldWhileShared([...plan.take, ...plan.conflicts].sort())
     return
   }
+  s.setFolderHeldWhileShared(null)
   if (plan.conflicts.length > 0) {
+    // An earlier error would hide the conflict and offer to settle it unseen. The multi-scene folder is the exception:
+    // picking sides file by file cannot settle it, and reopening it asks about the edits itself.
+    if (s.getState().folderErrorKind !== 'splitOff' || l.heldAt !== l.signature) s.setFolderLink(l.name, null, null)
     s.setFolderConflict(plan.conflicts)
     return
   }
@@ -262,22 +278,24 @@ async function round(reason: 'poll' | 'write'): Promise<void> {
   const after = diskAfter(theirs, plan)
   let loaded: ProjectJSON | null = null
   if (plan.take.length > 0) {
-    if (l.heldAt === l.signature) return
+    // already tried, and the banner still says so (a conflict shown meanwhile clears it)
+    if (l.heldAt === l.signature && s.getState().folderError !== null) return
     const result = folderFilesToProject(after, { bakePart })
     if (!result.ok) {
       l.heldAt = l.signature
-      s.setFolderLink(l.name, result.errors.join('\n'), null)
+      s.setFolderLink(l.name, result.errors.join('\n'), null, 'broken')
       return
     }
     // The folder became an older multi-scene project under the app (a `git checkout` of an old commit, say). Taking
     // only the scene that was active would make the next write delete the others' files, so it is held instead, like
-    // a folder halfway through being written: reopening it is what splits it (editor/folderSplit.ts).
+    // a folder halfway through being written: reopening it is what splits it (projectSplit.ts).
     if (result.splitOff) {
       l.heldAt = l.signature
       s.setFolderLink(
         l.name,
-        `The folder now holds ${result.splitOff.length + 1} scenes, in the format from before a project held one. Nothing was loaded or written; open it from Projects to split it into projects of their own.`,
+        `The folder now holds ${result.splitOff.length + 1} scenes, in the format from before a project held one. Nothing was loaded or written. Reopening it in the desktop app splits it into projects of their own.`,
         null,
+        'splitOff',
       )
       return
     }
@@ -319,7 +337,25 @@ async function round(reason: 'poll' | 'write'): Promise<void> {
   }
   remember(l)
   const error = outcome.error !== null ? `Couldn't save to the project folder: ${outcome.error}` : null
-  s.setFolderLink(l.name, error, loaded !== null || plan.take.length > 0 ? noteFor(diskNow) : s.getState().folderNote)
+  s.setFolderLink(l.name, error, loaded !== null || plan.take.length > 0 ? noteFor(diskNow) : s.getState().folderNote, 'retry')
+}
+
+/**
+ * Record whether the project holds edits a stuck sync has not given its folder. Opening the project again later
+ * would otherwise rebuild it from the folder and lose them (desktopProjectBridge.ts). A poll does not render the
+ * project again while stuck: an edit made meanwhile brings a write round of its own.
+ */
+function noteUnwritten(reason: 'poll' | 'write'): void {
+  const l = link
+  const s = store
+  if (!l || !s || !mayWrite(s)) return
+  const { folderError, folderConflict, folderHeldWhileShared } = s.getState()
+  const stuck = folderError !== null || folderConflict !== null || folderHeldWhileShared !== null
+  if (stuck && reason === 'poll' && l.unwritten !== null) return
+  const unwritten = stuck && !l.trustDisk && hasUnwrittenEdits()
+  if (unwritten === l.unwritten) return
+  l.unwritten = unwritten
+  void l.api.remember(l.docId, { unwritten })
 }
 
 function kick(reason: 'poll' | 'write'): Promise<void> {
@@ -328,9 +364,10 @@ function kick(reason: 'poll' | 'write'): Promise<void> {
     return running
   }
   const current = round(reason)
+    .then(() => noteUnwritten(reason))
     .catch((e: unknown) => {
       // never an unhandled rejection from a timer: the banner is where a sync failure is read
-      if (link && store) store.setFolderLink(link.name, `The project folder sync failed: ${e instanceof Error ? e.message : String(e)}`)
+      if (link && store) store.setFolderLink(link.name, `The project folder sync failed: ${e instanceof Error ? e.message : String(e)}`, null, 'retry')
     })
     .finally(() => {
       running = null
@@ -363,9 +400,18 @@ function onPersist(): void {
  * pointless. A path the folder changed is left for the next launch to reconcile, not taken as seen.
  */
 export function flushFolderSyncNow(): void {
+  flushWrites()
+  // an edit from the last moment, which no round has seen: noteUnwritten, synchronously
+  const l = link
+  if (!l?.dirty || !l.api.rememberSync || !store || !mayWrite(store) || l.trustDisk) return
+  l.unwritten = hasUnwrittenEdits()
+  l.api.rememberSync(l.docId, { unwritten: l.unwritten })
+}
+
+function flushWrites(): void {
   const l = link
   const s = store
-  if (!l || !s || !l.dirty || l.baseline === null || l.theirs === null || !mayWrite(s) || s.getState().folderConflict) return
+  if (!l || !s || !l.dirty || l.baseline === null || l.theirs === null || !mayWrite(s) || s.getState().folderConflict || waitsForRoom(s)) return
   // a host that cannot write synchronously (a browser folder handle) gets the async round instead, from
   // visibilitychange: a page going to the background is usually still alive long enough to finish it
   if (!l.api.writeSync) return
@@ -373,6 +419,8 @@ export function flushFolderSyncNow(): void {
   writeTimer = null
   const mine = mineFiles(s, l.theirs)
   const plan = planFolderSync(l.baseline, mine, l.theirs)
+  // a held sync writes nothing here either: half of the app's files beside the folder's held ones is neither project
+  if (plan.take.length > 0 && (s.getState().collab || l.heldAt === l.signature)) return
   if (plan.conflicts.length > 0 || (plan.write.length === 0 && plan.remove.length === 0)) return
   const outcome = l.api.writeSync(l.root, withGuide(writeOpsFor(plan, l.baseline), mine))
   const kept = [...outcome.moved, ...outcome.failed, ...plan.take]
@@ -432,11 +480,13 @@ async function begin(api: FolderApi, docId: string, root: string, baseline: Fold
     heldAt: null,
     dirty: true,
     remembered: '',
+    unwritten: null,
   }
   api.attach?.(root)
   s.setFolderPath(root)
   s.setFolderLink(link.name, null, null)
   s.setFolderConflict(null)
+  s.setFolderHeldWhileShared(null)
   const stopPersist = s.onProjectPersisted(onPersist)
   // a round that ran before a built-in's model bytes arrived wrote its url form; when they arrive, write the files
   const stopWarmed = onShippedAssetsWarmed(onPersist)
@@ -484,6 +534,7 @@ export function releaseFolder(s: EditorStore): void {
   s.setFolderPath(null)
   s.setFolderLink(null, null)
   s.setFolderConflict(null)
+  s.setFolderHeldWhileShared(null)
 }
 
 /** Is this the desktop app, where a project lives in a folder? */
@@ -581,12 +632,12 @@ async function giveFolder(s: EditorStore): Promise<boolean> {
   if (api === null) return false
   const made = await api.createFolder(s.getState().projectName)
   if ('error' in made) {
-    s.setFolderLink(null, `Couldn't give this project a folder: ${made.error}`)
+    s.setFolderLink(null, `Couldn't give this project a folder: ${made.error}`, null, 'noFolder')
     return false
   }
   const error = await saveIntoFolder(s, controller, made.root, { replace: false })
   if (error !== null) {
-    s.setFolderLink(null, `Couldn't save this project to ${made.root}: ${error}`)
+    s.setFolderLink(null, `Couldn't save this project to ${made.root}: ${error}`, null, 'noFolder')
     return false
   }
   s.showSaveNotice('Saved as a folder', `This project now lives in ${made.root}. Changes save there as you work.`)
@@ -636,7 +687,8 @@ export async function saveToFolderNow(s: EditorStore): Promise<SaveNowOutcome> {
   }
   await syncFolderNow()
   const state = s.getState()
-  if (state.folderConflict) return 'conflict'
+  // held while shared, nothing was written either; the banner asks, as it does for a conflict
+  if (state.folderConflict || state.folderHeldWhileShared) return 'conflict'
   if (state.folderError) return 'failed'
   return 'saved'
 }
@@ -706,6 +758,88 @@ export async function resolveFolderConflict(side: 'disk' | 'mine'): Promise<void
   await kick('write')
 }
 
+/** A folder file an overwrite loses: replaced by the app's version, or deleted because the app deleted it. */
+export interface FolderLoss {
+  path: string
+  deleted: boolean
+}
+
+/** Asks whether these folder files may be lost. Nothing is written, and the sync keeps waiting, on a no. */
+export type ConfirmLoss = (lost: readonly FolderLoss[]) => boolean
+
+/**
+ * Drop the folder's changes held while shared: the shared project's version is written over them, and the folder
+ * follows the room again. A file the folder added that the project does not have is left in place.
+ */
+export async function overwriteHeldFolderChanges(confirmLoss: ConfirmLoss): Promise<void> {
+  if (!store?.getState().folderHeldWhileShared) return
+  await overwriteWithApp(
+    (plan) => [...plan.take, ...plan.conflicts],
+    confirmLoss,
+    (s) => s.setFolderHeldWhileShared(null),
+  )
+}
+
+/**
+ * Drop folder changes that do not load (FolderErrorKind 'broken'): the app's version of every file only the folder
+ * changed is written over it, and the sync carries on. A file changed on both sides is left for the conflict banner.
+ */
+export async function overwriteBrokenFolderChanges(confirmLoss: ConfirmLoss): Promise<void> {
+  if (store?.getState().folderErrorKind !== 'broken') return
+  await overwriteWithApp(
+    (plan) => plan.take,
+    confirmLoss,
+    (s, l) => {
+      l.heldAt = null
+      s.setFolderLink(l.name, null, s.getState().folderNote)
+    },
+  )
+}
+
+/** Does the project hold edits its folder has not been given? Reopening it from the folder would lose them. */
+export function hasUnwrittenEdits(): boolean {
+  if (!link || !store || link.baseline === null) return false
+  const agreed = link.baseline.mine
+  const now = hashFiles(mineFiles(store, link.theirs))
+  return [...new Set([...Object.keys(agreed), ...Object.keys(now)])].some((path) => agreed[path] !== now[path])
+}
+
+/**
+ * Read the folder again, ask about the files that would be lost, settle them in the app's favour, and run a round,
+ * which writes them. What is asked about is this read, not the banner's, which can be older. The round's writes are
+ * guarded on it too, so a file changed after the question is not overwritten.
+ */
+async function overwriteWithApp(
+  pathsOf: (plan: FolderSyncPlan) => string[],
+  confirmLoss: ConfirmLoss,
+  settled: (s: EditorStore, l: Link) => void,
+): Promise<void> {
+  if (running) await running
+  const l = link
+  const s = store
+  if (!l || !s || l.baseline === null) return
+  const sig = await l.api.signature(l.root)
+  const read = await l.api.readAt(l.root)
+  if ('error' in sig || !read || read.error !== undefined || link !== l) return
+  const theirs = read.files
+  const mine = mineFiles(s, theirs)
+  const plan = planFolderSync(l.baseline, mine, theirs)
+  const paths = pathsOf(plan).sort()
+  const have = new Set(mine.map((f) => f.path))
+  const onDisk = new Set(theirs.map((f) => f.path))
+  // a file the folder deleted loses nothing by coming back, and one only the folder added is left alone
+  const lost = paths
+    .filter((path) => onDisk.has(path) && (have.has(path) || plan.conflicts.includes(path)))
+    .map((path) => ({ path, deleted: !have.has(path) }))
+  if (lost.length > 0 && !confirmLoss(lost)) return
+  l.theirs = theirs
+  l.signature = sig.signature
+  if (paths.length > 0) l.baseline = resolveConflicts(l.baseline, paths, 'mine', mine, theirs)
+  settled(s, l)
+  l.dirty = true
+  await kick('write')
+}
+
 /**
  * Stop keeping the project in its folder, on purpose (Unlink). The project stays open as an app-only
  * document; the folder is left exactly as it is; and the shell remembers the choice, so the next edit
@@ -721,6 +855,7 @@ export function detachProjectFolder(s: EditorStore): void {
   s.setFolderPath(null)
   s.setFolderLink(null, null)
   s.setFolderConflict(null)
+  s.setFolderHeldWhileShared(null)
 }
 
 /** Test seam: forget everything, as a fresh page would. */

@@ -7,10 +7,11 @@ import { controllerTags, identKey, methodDecls } from '../program'
 import type { EnumDefMap, FbDefMap, FuncDefMap, StructDefMap } from '../program'
 import { configuredProgram, implicitProgram } from '../pou'
 import type { GenInternals } from '../scanCodegen'
-import type { Ast, CompiledProgram } from '../types'
+import type { Ast, CompiledProgram, TagValue } from '../types'
 import { aggregateCalls } from './calls'
+import { holdable, type HoldPlace, type Holding, holdValues, pokePlace } from './hold'
 import { Layouts, TypedUnsupported } from './layout'
-import { allocate, finish, stackBytes, TypedFn, TypedPou, type TypedProgram } from './pou'
+import { allocate, finish, rewind, stackBytes, TypedFn, TypedPou, type TypedProgram, useHolding } from './pou'
 
 /** The arena's first bytes, which no place occupies. */
 const GUARD_BYTES = 8
@@ -19,7 +20,7 @@ export function compileTyped(ast: Ast, fbDefs: FbDefMap, funcDefs: FuncDefMap, s
   // `next` starts past a reserved guard word: no place is ever at address 0, so an address that lost its base (a global
   // addressed without the globals' region, an instance without its own) reads and writes the guard, not a variable,
   // and the oracle sees it
-  const tp: TypedProgram = { layouts: new Layouts(structDefs, enumDefs, fbDefs), internals, fbDefs, next: GUARD_BYTES, arena: null, extra: null, globals: null, pous: [], bodies: new WeakMap(), fbs: new Map(), fns: new Map(), temps: new Map(), inits: new WeakMap(), methods: [], stackBase: 0, sp: 0, depth: 0 }
+  const tp: TypedProgram = { layouts: new Layouts(structDefs, enumDefs, fbDefs), internals, fbDefs, next: GUARD_BYTES, arena: null, extra: null, globals: null, pous: [], bodies: new WeakMap(), fbs: new Map(), fns: new Map(), temps: new Map(), inits: new WeakMap(), methods: [], stackBase: 0, sp: 0, depth: 0, motion: new Map(), built: null, holding: false, heldBodies: new WeakMap() }
   // the VAR_GLOBALs and, beside a CONFIGURATION, the controller's tags: one region every POU reads by absolute address
   const shared = [...ast.globals, ...controllerTags(ast)]
   let globalPou: TypedPou | null = null
@@ -29,9 +30,30 @@ export function compileTyped(ast: Ast, fbDefs: FbDefMap, funcDefs: FuncDefMap, s
     globalPou = new TypedPou(shared, [], tp, tp.globals.base)
   }
   const build = (decls: Parameters<typeof implicitProgram>[0]['decls'], body: Parameters<typeof implicitProgram>[0]['body']): TypedPou => new TypedPou(decls, body, tp)
+  let holding: Holding | null = null
+  const hold = (forces: Readonly<Record<string, TagValue>>): ReadonlySet<string> => {
+    const held: { place: HoldPlace; value: TagValue }[] = []
+    const names = new Set<string>()
+    for (const [name, value] of Object.entries(forces)) {
+      const at = program.place!(name)
+      const place = at && (at.pou as TypedPou).holdPlace(at.name)
+      if (!place || !holdable(place, value)) continue
+      held.push({ place, value })
+      names.add(name)
+    }
+    // (the values first: a body that holds them may not run before they are there)
+    if (held.length > 0 || holding) holding = holdValues(tp, held)
+    useHolding(tp, held.length > 0)
+    return names
+  }
+  // a program starts again holding nothing: what holds its values is the link's, and that is a new one
+  const restart = (): void => {
+    hold({})
+    rewind(tp)
+  }
   const program = ast.configuration
-    ? configuredProgram(ast, build, globalPou)
-    : implicitProgram(ast.programDefs[0] ?? { decls: ast.decls, body: ast.body }, build, globalPou, ast.globals)
+    ? configuredProgram(ast, build, globalPou, restart)
+    : implicitProgram(ast.programDefs[0] ?? { decls: ast.decls, body: ast.body }, build, globalPou, ast.globals, restart)
   // every function's region, placed before the arena is made (its call sites are generated after)
   for (const [key, def] of funcDefs) {
     try {
@@ -62,5 +84,10 @@ export function compileTyped(ast: Ast, fbDefs: FbDefMap, funcDefs: FuncDefMap, s
   const stack = stackBytes(tp, fbDefs.values())
   if (stack > 0) tp.stackBase = tp.sp = allocate(tp, stack)
   finish(tp)
-  return program
+  const poke = (name: string, value: TagValue): boolean => {
+    const at = program.place!(name)
+    const place = at && (at.pou as TypedPou).holdPlace(at.name)
+    return !!place && pokePlace(tp, place, value)
+  }
+  return Object.assign(program, { poke, hold, applyHeld: () => holding?.apply() })
 }

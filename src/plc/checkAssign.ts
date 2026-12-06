@@ -1,7 +1,8 @@
 // The type checker's assignment rules: which implicit widenings IEC allows, and how an untyped literal takes
 // the type of the place it is stored into.
 
-import { isCalendar, isInt, isReal, isString, isTime, wrap } from './runtime'
+import { typedByArgs } from './builtins'
+import { is64, isCalendar, isInt, isReal, isString, isTime, wrap, wrap64 } from './runtime'
 import type { Expr, ScalarType, SourcePos } from './types'
 import { StError } from './types'
 
@@ -10,9 +11,9 @@ import { StError } from './types'
 // The three integer families. A value widens freely inside its family and never across one:
 // SINT -> DINT is safe, SINT -> UDINT is not (a negative has no unsigned counterpart), and
 // UINT -> WORD is a reinterpretation rather than a widening.
-const SIGNED_WIDENING: ScalarType[] = ['SINT', 'INT', 'DINT']
-const UNSIGNED_WIDENING: ScalarType[] = ['USINT', 'UINT', 'UDINT']
-const BITSTRING_WIDENING: ScalarType[] = ['BYTE', 'WORD', 'DWORD']
+const SIGNED_WIDENING: ScalarType[] = ['SINT', 'INT', 'DINT', 'LINT']
+const UNSIGNED_WIDENING: ScalarType[] = ['USINT', 'UINT', 'UDINT', 'ULINT']
+const BITSTRING_WIDENING: ScalarType[] = ['BYTE', 'WORD', 'DWORD', 'LWORD']
 const FAMILIES = [SIGNED_WIDENING, UNSIGNED_WIDENING, BITSTRING_WIDENING]
 
 /**
@@ -89,11 +90,52 @@ function foldConst(e: Expr): number {
   }
 }
 
+/** A literal tree of whole numbers folded exactly, or null when it is not foldable that way (a real among its
+ *  leaves, NOT, an operator that depends on the width). What a 64-bit integer type is judged by. */
+function foldBig(e: Expr): bigint | null {
+  switch (e.node) {
+    case 'num': return e.real || !Number.isInteger(e.value) ? null : BigInt(e.big ?? e.value)
+    case 'unary': {
+      const v = foldBig(e.expr)
+      return v === null ? null : e.op === 'NEG' ? -v : e.op === 'POS' ? v : null
+    }
+    case 'binary': {
+      const l = foldBig(e.left)
+      const r = foldBig(e.right)
+      if (l === null || r === null) return null
+      return e.op === '+' ? l + r : e.op === '-' ? l - r : e.op === '*' ? l * r : null
+    }
+    default: return null
+  }
+}
+
+/** Is any literal of the tree a whole number past what a number holds exactly? */
+function hasBig(e: Expr): boolean {
+  if (e.node === 'num') return e.big !== undefined && !Number.isSafeInteger(e.value)
+  if (e.node === 'unary') return hasBig(e.expr)
+  return e.node === 'binary' && (hasBig(e.left) || hasBig(e.right))
+}
+
 /** Does every literal in the tree fit the type its context wants? A foldable tree is judged
  *  by its folded value (so `-32768` fits INT even though `32768` alone does not); otherwise
  *  each leaf is judged on its own. */
 function literalTreeFits(e: Expr, tt: ScalarType): boolean {
   if (isReal(tt)) return true // any numeric literal is representable in a real
+  if (is64(tt)) {
+    const exact = foldBig(e)
+    if (exact !== null) return wrap64(tt, exact) === exact
+    const leafFits64 = (x: Expr): boolean => {
+      if (x.node === 'num') {
+        const v = foldBig(x)
+        return v !== null && wrap64(tt, v) === v
+      }
+      if (x.node === 'unary') return leafFits64(x.expr)
+      return x.node === 'binary' && leafFits64(x.left) && leafFits64(x.right)
+    }
+    return leafFits64(e)
+  }
+  // a narrower integer holds no literal past 2^53, and folding such a tree in numbers would round it
+  if (hasBig(e)) return false
   const folded = foldConst(e)
   if (!Number.isNaN(folded)) return Number.isInteger(folded) && wrap(tt, folded) === folded
   const leafFits = (x: Expr): boolean => {
@@ -105,12 +147,55 @@ function literalTreeFits(e: Expr, tt: ScalarType): boolean {
   return leafFits(e)
 }
 
+// a literal's value before it was rounded to a REAL: what it is when its context turns out to want an LREAL
+const unrounded = new WeakMap<Expr, number>()
+
+/** Is this number made only of untyped literals, operators, and calls whose result's type follows such arguments
+ *  (`SQRT(2.0)`, `ADD(0.1, 0.2) * 3.0`)? */
+function isLiteralNumber(e: Expr): boolean {
+  if (e.t === undefined || !(isInt(e.t) || e.t === 'REAL')) return false
+  switch (e.node) {
+    case 'num': return !e.declared
+    case 'unary': return isLiteralNumber(e.expr)
+    case 'binary': return isLiteralNumber(e.left) && isLiteralNumber(e.right)
+    case 'call': return typedByArgs(e.name, e.args)?.every(isLiteralNumber) ?? false
+    default: return false
+  }
+}
+
+/**
+ * Make a REAL of untyped literals an LREAL, where an LREAL is wanted: like a literal tree, it takes its type from
+ * context, also through a standard function. A whole-number part keeps its type, so `SQRT(2 / 3)` divides integers
+ * whatever its result is stored in.
+ */
+export function widenLiteralReal(e: Expr): boolean {
+  if (e.t !== 'REAL' || !isLiteralNumber(e)) return false
+  const stamp = (x: Expr): void => {
+    if (x.t !== 'REAL') return
+    x.t = 'LREAL'
+    if (x.node === 'num') x.value = unrounded.get(x) ?? x.value
+    else if (x.node === 'unary') stamp(x.expr)
+    else if (x.node === 'binary') { stamp(x.left); stamp(x.right) }
+    else if (x.node === 'call') {
+      // an exponent does not decide the type of a power, so it may be no literal at all and keep its own
+      for (const arg of x.args) if (isLiteralNumber(arg)) stamp(arg)
+    }
+  }
+  stamp(e)
+  return true
+}
+
 /** Retype a literal tree to the type its context wants, if every literal in it fits. */
 export function retypeLiteralTree(e: Expr, tt: ScalarType): boolean {
   if (tt === 'BOOL' || isTime(tt) || isCalendar(tt) || isString(tt) || !isLiteralTree(e) || !literalTreeFits(e, tt)) return false
   const stamp = (x: Expr): void => {
     x.t = tt
-    if (x.node === 'num' && isReal(tt)) x.value = wrap(tt, x.value)
+    if (x.node === 'num' && isReal(tt)) {
+      if (tt === 'REAL' && !unrounded.has(x)) unrounded.set(x, x.value)
+      x.value = wrap(tt, x.value)
+    }
+    // a 64-bit literal is read by its exact value (types.ts): every one that fits is a whole number
+    if (x.node === 'num' && is64(tt) && x.big === undefined) x.big = BigInt(x.value).toString()
     if (x.node === 'unary') stamp(x.expr)
     if (x.node === 'binary') { stamp(x.left); stamp(x.right) }
   }
@@ -148,5 +233,6 @@ export function checkStore(value: Expr, vt: ScalarType, tt: ScalarType, what: st
   // rather than in retypeLiteralTree (`x AND 1` must stay a bit-string question).
   if (retypeBoolLiteral(value, tt)) return
   if (retypeLiteralTree(value, tt)) return
+  if (tt === 'LREAL' && widenLiteralReal(value)) return
   checkAssignable(vt, tt, what, pos)
 }

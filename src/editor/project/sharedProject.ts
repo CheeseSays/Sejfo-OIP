@@ -14,6 +14,8 @@ import type { ProjectJSON } from '../../core/project/project'
 import { currentDocumentId, writeDocument } from './documentStore'
 import { flushWorkingCopy, loadStoredProject, saveStoredProject } from './projectFile'
 import { soloUrl } from './roomCopy'
+import { keepUnreadParts, missingPartsText, partsWithoutDefinition } from './roomUnread'
+import type { EditorController } from '../controller'
 import type { EditorStore } from '../store/store'
 import { documentSceneOf } from '../store/storeDocument'
 
@@ -120,6 +122,12 @@ function projectNow(store: EditorStore, shared: SharedProject): ProjectJSON {
   // writing the room back must never take away what the room does not carry.
   const saved = shared.docId === null || currentDocumentId() === shared.docId ? loadStoredProject()?.project : undefined
   if (saved) for (const [k, v] of Object.entries(saved)) if (!(k in p)) (p as unknown as Record<string, unknown>)[k] = v
+  // a part the room has and this client cannot read yet was not deleted: the project keeps its own definition of it
+  keepUnreadParts(p, saved)
+  // A room does carry the compiled program, so one that is gone from it was taken out. One this browser may not run, or
+  // whose bytes are not here yet, is not gone: the project keeps its own.
+  const s = store.getState()
+  if (s.plcModule === null && s.plcModuleHeld === null) delete p.module
   return p
 }
 
@@ -137,13 +145,22 @@ export function onSharedWriteBack(cb: () => void): () => void {
   return () => writeListeners.delete(cb)
 }
 
-/** Write the room's document into the project now: its library record, and the working copy while it is the open one. */
-function writeBack(store: EditorStore, shared: SharedProject): void {
-  if (!store.getState().collab || shared.demo) return
+/** True while the project cannot be written from its room: it would lack a definition it needs, and not open again. */
+export function sharedProjectWaits(store: EditorStore, shared: SharedProject): boolean {
+  return partsWithoutDefinition(projectNow(store, shared)).length > 0
+}
+
+/** Write the room's document into the project now: its library record, and the working copy while it is the open one.
+ *  Writes nothing, and returns the parts it waits for, while the project would not open again without them. */
+function writeBack(store: EditorStore, shared: SharedProject): string[] {
+  if (!store.getState().collab || shared.demo) return []
   const p = projectNow(store, shared)
+  const waits = partsWithoutDefinition(p)
+  if (waits.length > 0) return waits
   if (shared.docId !== null) void writeDocument(shared.docId, p)
   if (shared.docId === null || currentDocumentId() === shared.docId) saveStoredProject(p)
   for (const cb of writeListeners) cb()
+  return []
 }
 
 /**
@@ -164,7 +181,7 @@ export function startWriteBack(store: EditorStore, shared: SharedProject): () =>
   if (store.projectTests().length === 0) for (const spec of saved?.tests ?? []) store.saveProjectTest(spec)
   const doc = () => {
     const s = store.getState()
-    return [documentSceneOf(s), s.stProgram, s.userPackages, store.projectTests()] as const
+    return [documentSceneOf(s), s.stProgram, s.plcModule, s.userPackages, store.projectTests()] as const
   }
   let last = doc()
   store.subscribe(() => {
@@ -239,9 +256,12 @@ function closeRoom(shared: SharedProject): Promise<boolean> {
  * (one from before owner tokens, or an older server), the user is asked whether to stop anyway, since the links would
  * then still open it. Returns why it could not, having changed nothing, or null when the page is on its way.
  */
-export async function stopSharing(store: EditorStore, shared: SharedProject): Promise<string | null> {
+export async function stopSharing(store: EditorStore, shared: SharedProject, controller?: Pick<EditorController, 'leaveForSceneSwap'> | null): Promise<string | null> {
+  // the tab opens the project solo, which ends the run anyway: it is stopped, not a reason to refuse
+  controller?.leaveForSceneSwap()
   if (store.getState().running) return 'Stop the simulation first.'
-  writeBack(store, shared)
+  const waits = writeBack(store, shared)
+  if (waits.length > 0) return `${missingPartsText(waits)} Wait for it, or delete it from the scene, then stop sharing.`
   stopping = true
   const closed = await closeRoom(shared)
   if (!closed && !confirm("The server could not stop sharing this project, so the links you gave out would still open it as it is now. Stop sharing anyway?")) {

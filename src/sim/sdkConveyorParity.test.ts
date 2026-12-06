@@ -9,16 +9,15 @@ import { PACKAGE_FORMAT } from '../core/parts/partPackage'
 
 // SDK↔built-in sim parity regressions:
 //  - an SDK belt's running surface must get BELT_FRICTION (0.5) everywhere a built-in belt would (lone deck,
-//    curved arc deck, spur flat deck, and inside a merged deck cluster: deckFriction), while roller-family
+//    curved arc deck, spur flat deck, and butted to another belt), while roller-family
 //    SDK parts stay at CONVEYOR_FRICTION (0.8);
-//  - a straight face-handle SDK conveyor must not deck-merge (it builds no cluster facets, so as the lowest-id
-//    cluster owner it would starve the whole cluster of a deck and cargo would fall through);
+//  - a belt butted by a straight face-handle SDK conveyor keeps its deck (cargo rests on it);
 //  - a spawner interlocked on an SDK curved conveyor must see its arc drive as "running" (omega, not sv);
 //  - an SDK curved conveyor's guard colliders must include the straight ARC_END_EXT tangent stubs the visual has.
 
 const Jolt = await initJolt()
 
-// ---------- test packages (registered raw, like deckClusters.test.ts) ----------
+// ---------- test packages (registered raw) ----------
 
 /** a belt-like SDK part: declares a `path` handle, steps a linear surface velocity (the SDK belt shape) */
 function sdkBeltPkg(): PartPackage {
@@ -137,7 +136,7 @@ function spurPkg(): PartPackage {
 
 // ---------- scene helpers ----------
 
-/** an SDK belt (the `test.belt` path-handle fixture) at world (x, 2, z) - the "real belt" foil in the cluster/starve tests. Its deck facets merge into a butted cluster like any belt. */
+/** an SDK belt (the `test.belt` path-handle fixture) at world (x, 2, z) - the "real belt" foil in the butted-pair tests. */
 function sdkBelt(id: string, x: number, z: number, speed = 2): SdkPart {
   return sdkPart(id, 'test.belt', [x, 2, z], { segments: [[4, 0]], width: 0.6, height: 0.5, speed })
 }
@@ -199,23 +198,21 @@ describe('SDK conveyor sim parity (friction / clusters / interlock / curved guar
     expect(deckFrictionOf(world, 'cr')).toBeCloseTo(CONVEYOR_FRICTION, 6)
   })
 
-  it('an SDK belt inside a merged deck cluster does not poison the compound to roller friction', () => {
+  it('an SDK belt butted to another keeps the belt grip', () => {
     registerPackage(sdkBeltPkg())
-    // SDK belt 'a' (front end at world x = 2.0) butted by the SDK belt 'b' (back end at 2.25 − pulley 0.25):
-    // 'a' is the lowest-id cluster owner and builds the one merged compound for both members.
+    // SDK belt 'a' (front end at world x = 2.0) butted by the SDK belt 'b' (back end at 2.25 − pulley 0.25)
     world = new SimWorld(
       Jolt,
       scene(sdkBelt('a', -2.25, 0), sdkPart('b', 'test.belt', [2.25, 2, 0], { segments: [[4, 0]], width: 0.6, height: 0.5, speed: 1.5 })),
     )
-    expect(deckFrictionOf(world, 'a')).toBeCloseTo(BELT_FRICTION, 6) // all-belt cluster keeps the belt grip
+    expect(deckFrictionOf(world, 'a')).toBeCloseTo(BELT_FRICTION, 6)
+    expect(deckFrictionOf(world, 'b')).toBeCloseTo(BELT_FRICTION, 6)
   })
 
-  it('a straight face-handle SDK conveyor leaves a butted cluster its deck (cargo rests, not falls)', () => {
+  it('a belt butted by a straight face-handle SDK conveyor keeps its deck (cargo rests, not falls)', () => {
     registerPackage(spurPkg())
     registerPackage(sdkBeltPkg())
-    // spur 'a' (id < 'b') centre-origin at x=4: its back end butts the belt's front end at x = 2.0. If it were
-    // mergeable it would own the cluster but never build the merged deck (its deck comes from the scripted flat
-    // path) - the belt member early-returns and cargo dropped on the belt falls straight through.
+    // spur 'a' (id < 'b') centre-origin at x=4: its back end butts the belt's front end at x = 2.0
     world = new SimWorld(Jolt, scene(sdkPart('a', 'test.spur', [4, 2, 0], { length: 4, width: 0.6, speed: 1.5 }), sdkBelt('b', -2.25, 0, 0)))
     world.spawnBoxAt(0, 2.3, 0, 0.15, 0.15, 0.15)
     for (let i = 0; i < DEFAULT_SIM_HZ * 2; i++) world.step()

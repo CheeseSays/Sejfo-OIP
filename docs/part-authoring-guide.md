@@ -5,6 +5,13 @@ to someone as a single file. Every built-in part is authored on this same SDK
 ([architecture.md](architecture.md)), so [`examples/parts/`](../examples/parts/) is a library of worked
 examples: whatever you are building, a shipped part already does something like it.
 
+The step-by-step part guides on the site start before this one. Four guides take one blade stop from a model to a part
+that stops product, all through the app's own UI and with no code in the part: [a part from your own model](https://www.openindustryproject.org/guides/part-model/),
+[a piece that moves on a PLC command](https://www.openindustryproject.org/guides/part-motion/) (Split into pieces, a
+joint, PLC control Two positions), [its state back to the PLC](https://www.openindustryproject.org/guides/part-feedback/)
+and [stopping product](https://www.openindustryproject.org/guides/part-product/) (a collider under the moving node).
+Their pages are `guides/part-*/`, each followed by its `e2e/guide-part-*.mjs`.
+
 The API reference is the generated SDK in [`packages/part-sdk/`](../packages/part-sdk/), the same types the
 in-app editor uses for autocomplete. This guide is the overview; those files have the details:
 
@@ -386,7 +393,7 @@ definePart({
 Give every param a `desc` (see [Params](#params)); it is the Inspector's hover text.
 
 To be a conveyor to its neighbours (guard openings where another conveyor butts it, end-to-end and
-side-merge snapping, deck merging), declare it in the manifest:
+side-merge snapping), declare it in the manifest:
 
 ```jsonc
 "conveyor": { "surface": "roller", "speedParam": "speed" }
@@ -408,6 +415,10 @@ side-merge snapping, deck merging), declare it in the manifest:
 - `speedParam` names the number param the host reads outside your tick (belt scroll, roller spin, the flow
   arrow, the pilot riding the surface, the spawner-interlock seed before the first tick). Any name works.
 - `reverseParam` names a hidden boolean the snap flips to turn a curve's flow around.
+- `endRollerInset` is for a curved roller bed: how far in from each end its first and last axles stand, in metres
+  along the centreline. Use half your roller pitch. A straight roller bed butted to the curve then puts its first
+  roller one pitch on from that axle, so the spacing carries across the joint and no roller stands past an end.
+  Leave it out and the host takes your end axle to be on the end face.
 - `frictionParam` names the number param that is the surface's friction against a standard carton, the figure a
   belt datasheet quotes (a smooth PVC belt about 0.4, a rough-top about 0.9, a low-friction modular belt about
   0.2). Other cargo grips by its own friction against it. Without one the surface grips as its `surface` kind
@@ -421,14 +432,22 @@ A rig is a flat list of links, each `{ name, parent?, shape, offset, rotation?|q
 - `cosmetic: true` on a joint the behavior drives purely from its own state (rolling wheels, a piston
   tracking a lift). The rig gizmo skips it (no ring, never the IK end-effector), and the idle `pose` row
   indexes only the author-posable axes. The SDK AGV's wheels and piston are the reference.
+- `mimic: { joint, multiplier?, offset? }` on a joint that follows another: the host poses it at the leader's
+  value × `multiplier` (default 1) + `offset` (default 0), held to its own limits, everywhere the leader is posed.
+  A gripper's second finger is the usual case: the behavior commands only the leader, and `ctx.setJoint` on the
+  follower changes nothing. The leader must be another joint of the rig that follows none. The gizmo and the PLC
+  panel leave a follower out.
 - `rest: { param, scale?, add? }` on a joint the behavior slews to one param's value and holds, in the joint's
   native unit (the turntable's `{ param: 'deckAngleDeg', scale: π/180 }`). The host can then mirror the
   settled pose (the pilot's surface-carry direction on a held deck) without running the behavior.
 
 `posable: true` on the rig geometry opts the part into the **teach-by-pose gizmo**: joint rings and an IK
 end-effector handle, shown when the placed part is selected and the sim is stopped. Hovering a handle names
-the joint and shows its angle; a joint with limits draws only the arc it can reach. On an arm ending in a
-three-joint wrist, dragging the end-effector keeps the tool's orientation; hold Alt to let it turn. A dragged
+the joint and shows its angle; a joint with limits draws only the arc it can reach. Up to eight joints get rings.
+The end-effector is the rig's `tool` link (a flange or TCP frame), else the last posable joint's link, and a drag
+moves only the joints between the root and it, so a gripper's fingers beside the tool keep their place. On a chain
+of six or more joints, three of them revolute, dragging the end-effector keeps the tool's orientation, whatever the
+wrist's shape; hold Alt to let it turn. A dragged
 pose is jogging, not an edit: the Inspector says the arm is jogged and offers Reset, and nothing is saved
 until Inspector → **Capture Pose** records it (robot, gantry, AGV lift). Leave `posable` off when the sim or
 PLC drives the joints (safety gate, diverter, blade stop, turntable); they articulate the same, without a pose
@@ -541,7 +560,7 @@ Every field is data the host reads; no field changes what another means.
 |---|---|
 | `offsetParams` | param-driven placement (a hinge at `±length/2`) |
 | `rotationParams` | param-driven turn, per Euler axis in radians (a splay of `angle` degrees is `scale: π/180`); not with `quat` |
-| `showParam` | a boolean param; the link exists (mesh and body) only while true. Works on arrayed links (zero instances), as with the platform's railing and support toggles |
+| `showParam` | a boolean param; the link exists (mesh and body) only while true. Works on arrayed links (zero instances), as with the platform's railing and support toggles. `'param=value'` names an enum param instead: the link exists only while it is that value (an imported robot's own hand, `'tool=hand'`) |
 | `array` | repeat the link: `count` (a param name) + `step` (optionally `centered`; `stepParams` makes a step axis track a param); or `distribute` along a span (`spanAdd` lengthens it past the param, so a railing just outside a deck reaches the corner; `worldPhase` pins copies to the world pitch grid so butted beds align); or a `grid` crossing two param-driven axes into an X×Z lattice (a pitch per axis, or a fixed `maxSpacing`). `grid` works on a `mesh` link too. `omitFirstParam` / `omitLastParam` name booleans that drop the end copy of a 1-D array, so butted barriers don't double a post. `pitch` fits round(span ÷ pitch) copies exactly `pitch` apart (span = `spanParam × spanScale + spanAdd`, plus `param × scale` for each of `spanTerms`; at most 1024 copies), the count for carriers on a loop. `posable: true` lets the behavior move each copy ([Rows of moving carriers](#rows-of-moving-carriers-posable-arrays)) |
 | `aim` | a two-point look-at (hydraulics that stay connected as a parent moves) |
 
@@ -591,7 +610,12 @@ and squares against a side guard. See [sdk-geometry-flexibility.md](sdk-geometry
 **A gripper lifts every cargo body inside its volume**, each held at its own captured offset, so the group
 moves rigidly (a palletizer head taking a formed layer, a fork carrying a pallet and its stack). There is no
 single/multi-pick switch: `grip.zone` is how you say how much the tool holds. Declare a zone on any gripper
-wider than what it grips. The `radius` sphere (measured to the box surface, so a cup that brushes a case
+wider than what it grips. A gripper made for one part says so with `grip.takes: { part, at?, rotation?, reach?,
+maxTurn?, snap? }`: it takes the nearest body of that part in its volume and no other cargo, and holds it at `at` /
+`rotation` (Euler XYZ, radians) in the link's frame, moving it there as it takes it (`snap: false` holds it as it
+lies). `reach` (m) and `maxTurn` (degrees: one number for the whole turn, or three for the turn about the held
+part's X, Y and Z) leave a body that lies further off than that, and `measured.grips` stays false for it. A body in a unit
+load is not taken, and `takes` does not go with `forks`. The `radius` sphere (measured to the box surface, so a cup that brushes a case
 still seals) suits a tool no bigger than one load; on a plate it would lift whatever stands beside the target.
 Use the zone's `offset` when the tool engages away from its frame: the AGV's volume sits 1.1 m out on the
 tines. A pallet's collider is solid, so the tines never enter it. `forkPockets` only checks that the fork spread
@@ -791,6 +815,12 @@ never repeats the count rule. Things that ride a carrier and move against it (a 
 a second posable array with the same count, posed with the same index; a link can't hang under a posable array,
 because it would follow the row, not one copy. All copies of an array draw as one instanced mesh.
 
+A copy reaches its new pose by moving there during the step, and it pushes whatever it touches at that velocity.
+Its speed for the step is the distance moved divided by the step time, so a jump across the machine hits cargo at
+thousands of m/s. Never move a copy that may be touching cargo a long way in one step. To recycle a carrier, first move it straight down, away from the cargo, on one step.
+Move it back under the bed on the next step, and up into place on the one after. Or pose it along a return run
+under the bed, as the real machine does.
+
 A carrier with its own belt (a cross-belt sorter, a vertical conveyor's powered platforms) is a posable array that
 `conveys`: each copy is a deck of its own, posed like any copy, and run on its own with
 `ctx.setSurfaceSpeed(speed, link, i)` along the copy's local +X (`ctx.setSurfaceSpeed(speed, link)` runs every
@@ -836,8 +866,8 @@ geometry(g, p, ctx) {
 `frame` link that exists only to declare the grid, so the host can resolve it across butted beds. Two butted
 beds share one world pitch grid, so `deltas` also locates the neighbour's rollers: the next grid line past your
 head is `deltas[last][0] + pitch`. `butt` says whether anything is there at all. The shipped case is the roller
-conveyor's skew transfer plate: it replaces the rollers the skew clips away, laps across a butt seam to the
-neighbour roller's face, and stays flush at a free end
+conveyor's seam strip: a skewed bed ends in a cross member, not a roller, so at a butt it draws a strip from its
+end to the neighbour roller's face, and none at a free end
 ([roller-conveyor](../examples/parts/roller-conveyor/part.js)).
 
 Every field is optional and `ctx` may be empty (a headless call passes nothing), so write the placement-free
@@ -932,9 +962,13 @@ STEP to GLB: it reads the file's units, turns its up axis into +Y, and sets the 
 - **Merge by colour**: a handful of meshes instead of one per solid. Turn it off to keep each solid as a named
   node you can split out.
 
-A large assembly takes about 2 s per MB of STEP. Headless, `npm run import-model -- model.step` runs the same
-conversion to `model.glb`, with the same choices as options (`--up z|y`, `--detail coarse`, `--min-part-mm <n>`,
-`--no-merge`) and the up axis guessed from the header when `--up` is not given.
+Converting took 1 to 2 s per MB of STEP on a 2020s desktop, depending on the geometry, whatever the choices
+above: nearly all of it is reading the file's solids, before any of them is skipped or meshed. A STEP, USD or robot
+import shows how long it has been going while it runs, and **Cancel** stops it with nothing imported. A very large
+assembly (a 185 MB one, for example) is more than the converter can hold and is refused at the end of the wait:
+export it in smaller pieces. Headless, `npm run import-model -- model.step` runs the same conversion to
+`model.glb`, with the same choices as options (`--up z|y`, `--detail coarse`, `--min-part-mm <n>`, `--no-merge`)
+and the up axis guessed from the header when `--up` is not given.
 
 It also reads **USD** (`.usd` / `.usda` / `.usdc` / `.usdz`). A USD model is often several files: a model file
 that is only an index of layers and textures in folders beside it. A `.usdz` holds them all. On the desktop,
@@ -943,14 +977,20 @@ model file is checked first, and one that pulls in files that are not there asks
 folder…**) instead of converting. The folder's model file is the USD file nearest its top (a choice is offered when
 there are several). The reader composes the model as USD does (references, payloads,
 variants as selected, overrides, instancing), takes its units and up axis from the file, and the import writes
-one mesh per material, on the node's origin like STEP. The choices:
+the model on the node's origin like STEP. The choices:
 
 - **Detail**: reduced simplifies each mesh to about a quarter of its triangles. Models made for rendering are
   often far heavier than a simulation needs: a 2 m roller conveyor came in at 290k triangles (72k reduced), a
   cardboard box at 15k. Cargo spawned by the hundred needs reduced.
 - **Texture size**: the longest side of each texture, 512 to 2048 px (1024 by default).
+- **Merge by material** (on by default): one mesh per material, so a model of hundreds of parts draws in a
+  handful of calls. Turn it off to keep the model's prim tree instead: a node per prim on the way to each mesh,
+  named by the prim (a repeated name is numbered: `Geom`, `Geom_2`). A moving part is then a node like any other,
+  so **Split into pieces** gives it a node of its own and **Add joint** moves it (see "Carving in the editor"
+  below). Copies of one mesh the reader draws instanced keep the first copy's prim, the others filed beside it as
+  `<name>#2`, `<name>#3`.
 
-What it leaves out: physics values (mass, friction, colliders: give the part its own), animation, lights, and
+What it leaves out: physics values (mass, friction, colliders and joints: give the part its own), animation, lights, and
 geometry other than meshes and the basic shapes (curves, points). A model's own licence travels with it and the
 import does not record it: one that asks for credit (CC BY) still does. The reader runs only in the app (the
 browser or the desktop app), not in `import-model`; an agent uses `import_model`, which reads a `.usd` model file
@@ -963,6 +1003,67 @@ with the layers and images under its folder. Convert anything else first:
 - STL → the same, but an STL is one mesh with no nodes and no units. Split the moving pieces into separate,
   named objects in Blender first (nothing can be rigged otherwise), and check the scale.
 - IGES → tessellate in a CAD tool (FreeCAD, CAD Assistant) and export GLB with the assembly's named parts.
+
+### A robot (URDF)
+
+**Import part > A robot (unzipped folder)…** takes a robot description folder (its `.urdf` or `.xacro` file and the meshes it
+names) and makes a posable part of it, with no options to set. A browser's folder dialog lists no files, so the
+folder itself is what to select. A `.zip` of that folder works too, picked in **Import part > A robot (.zip or URDF file)…** or
+dropped on the Parts dock or the 3D view, and so does the folder dropped there. A zip may unpack to 200 MB at most. Each URDF link becomes a rig link and each revolute, continuous
+or prismatic joint becomes a joint with the file's limits. A continuous joint gets ±180°. A fixed joint joins its
+links without one. Joint value 0 is the pose the robot was described in. The links keep their URDF frames, so
+nothing is re-expressed per link. URDF's +Z up becomes +Y by one turn on the root link. Each link's visuals go into
+one GLB, a node per link, drawn by that link (`node`).
+
+- **Meshes**: STL, COLLADA (`.dae`) and OBJ. `package://<package>/<path>` is matched against the picked folder by
+  its longest tail, so the folder can be the package, its parent or a workspace. A relative path is resolved
+  against the URDF file. A COLLADA file keeps its own colours, units and up axis, and an OBJ the colours of the
+  `.mtl` file it names. A material painted with an image keeps it as a texture (a UR20's grey and blue are one
+  image), shrunk to 1024 px on its longest side and stored once in the part however many meshes use it. STL, an OBJ
+  without its `.mtl`, and the primitives (box, cylinder, sphere) take the URDF material's colour, read as sRGB.
+- **Size**: past 150k triangles in all, the meshes are simplified toward that. Robot CAD exports are usually far
+  finer than a simulation needs. A mesh whose normals are stored per triangle corner (nothing to share) gets them
+  recomputed, smooth across faces that meet within 30°, which keeps its vertex count near a welded mesh's.
+- **Collision**: each `<collision>` becomes a hidden link under its URDF link: a box or cylinder as itself, a sphere
+  as the box around it, and a mesh as the box that bounds it in its own frame. So cargo meets the robot's links,
+  coarsely. A link without `<collision>` draws and does not collide, as in URDF.
+- **Tool**: the link named `tool0` (ROS-Industrial's flange frame), else one with `tcp`, `flange` or `ee` in its
+  name, becomes the rig's `tool`, the point the pose gizmo drags.
+- **A robot**: the part is a robot (see "Robots: let the host run the controller"), driving the joints between the
+  root and the tool, with waypoints, jobs and the PLC tags in its Inspector. It carries the app's tools (vacuum
+  plate or clamp gripper, picked in its Inspector's Tool), mounted along the frame's +Z (the outward direction of
+  `tool0` and of a TCP frame). An arm whose URDF has a hand (a single sliding joint beside the arm) grips with that
+  hand, its finger opening and closing with the grip, and its Tool offers "Its own hand" first. Picking another tool
+  takes the hand off: the hand's links are `showParam: 'tool=hand'` (`robot.hand` in the declaration), and the app's
+  tool mounts on the link the hand was fixed to. A hand that is part of the arm's last moving link cannot come off,
+  so that arm keeps only its hand.
+- **Ready pose**: an arm of revolute joints idles in a ready pose, also its Home waypoint: the tool pointing down in
+  front of the base (+X) at 40% of the arm's length out and 15% up, with the elbow as high as it goes. The pose an
+  arm was described in is often not a working one (a UR lies flat), and teaching by position starts from the idle
+  pose, so this keeps taught poses elbow up. An arm with a sliding joint, or one no ready pose reaches, idles at 0.
+- **mimic** becomes a joint `mimic`, so a gripper's second finger follows the first. A follower of a fixed or
+  missing joint, or of one that follows another itself, moves on its own and is listed.
+- **Not imported**: inertia, floating and planar joints (the link stays put), and Gazebo tags. Each is
+  listed in a message after the import.
+- **xacro** is expanded to URDF first (core/xacro.ts), as ROS's `xacro` tool does, so a description published only
+  as xacro imports without ROS. Properties, arguments, macros (defaults, `^`, `*block`, `**content`), includes, `if`
+  and `unless`, `insert_block`, `element` and `attribute` are read, with `$(arg)`, `$(find)`, `$(eval)`,
+  `$(optenv)`, `$(dirname)` and `$(anon)`. A `${...}` expression is the part of Python descriptions use (arithmetic,
+  comparisons, `in`, `a if c else b`, indexing, a YAML dict's keys as attributes), and `xacro.load_yaml` reads a YAML
+  file in the folder, an angle tagged `!degrees` in radians as xacro reads it (UR descriptions write joint limits and
+  mesh turns that way). `$(find pkg)` is the folder whose `package.xml` names `pkg`, so pick a folder holding every
+  package the robot uses (often the repository it came from). Arguments take their defaults. When one names a model
+  the folder lacks (a UR description's `ur_type` names none on purpose), the import asks which, from the folders that
+  hold the rest of the missing file's path, and names the part with it (`ur (ur5e)`). An on/off argument whose other
+  value adds or removes a link (Franka's `hand`) is asked about before the import, as a checkbox at its default; one
+  that changes only what ROS reads beside the robot (a controller, a simulator plugin) is not. A switch turned on
+  names the part too (`panda (hand)`). Not read: an include's `ns`,
+  `$(env)`, and Python beyond that part; each stops the import with its reason.
+
+A lone `.urdf` (from Import part's file picker or a drop) imports its primitives and lists the meshes it could not
+find. A folder with several robot descriptions at its top asks which one to import; a xacro file that only defines
+macros for others is not offered. The new part's joints can be driven
+from the PLC with no code: select a joint's node and use the Joint section's PLC control.
 
 ### 1. Read the model
 
@@ -1076,6 +1177,26 @@ The Part Editor writes the same carving for you. Import the model onto a node (*
    are lost. Each joint's param keys are kept on that line too, so a placed copy's tag names stay bound when other
    joints change. A script you wrote is replaced
    only after a confirm, and setting every joint back to None gives the empty template.
+8. **Grip area** makes the part a gripper. **Add grip area** puts a `frame` node under the selected node with a
+   `grip.zone` box, and selects it: move the node to where the tool takes hold (between the fingers, under the cup)
+   and set the box's **Size** and **Center**, or pick **Sphere** for a `grip.radius`. The view draws the area over
+   the part while its node is selected (**Show area** turns that off); it is never drawn in a scene. A gripper takes
+   every cargo body in the area when it closes, so keep the area close to the size of what is gripped. Its
+   **PLC control** has **None**, where the behavior closes it with `ctx.setGrip(name, on)`, and **Grip tag**, which
+   writes the behavior as a joint's PLC control does (the same script and `// oip-panel` line, so a part can have
+   both): a BOOL `Grip` tag in (TRUE takes the cargo in the area, FALSE lets it go) and a BOOL `Holding` tag out.
+   The script is written again when the node is renamed, and without the grip area when the area or its node is
+   removed. A node that already has a `grip` shows the same section, and a size a param sets (`sizeParams`,
+   `radiusParams`) is read-only there.
+9. **Takes** in that section says what the gripper takes. **Anything in the area** is every body in it, as it lies.
+   **One part, held in place** (`grip.takes`) makes the gripper for one cargo part: pick the **Part**, and it is drawn
+   in the gripper while the node is selected, so **Held at** and **Held turn** are set by eye until it sits in the
+   tool as it should. The gripper then takes one body of that part, the nearest to its place, and no other cargo,
+   and moves it to that place and turn as it takes it. **A part that lies off** is **corrected** (taken wherever it
+   lies in the area), **left** (with a **Max distance** and a **Max turn** it is taken only if it already lies
+   within them, and `Holding` stays FALSE for one that does not) or **taken as it lies** (held where it was caught,
+   `snap: false`). Max turn is per axis of the part as it is drawn in the gripper, and 180 leaves an axis free, so a
+   can that may stand any way round is `5, 180, 5`.
 
 A piece split under the wrong node can be fixed two ways. **Merge back into model** removes the piece with its
 joint, so the model draws it again, and the pieces under it move up. **Delete** does the same for the node and
@@ -1307,6 +1428,15 @@ fact your part's own declarations say it needs and it doesn't take
 | `railCuts` | `[x, c, side ±1]` | how a rail end is cut to stop against the host's frame | a straight, spur or belt with rails |
 | `legRests` | `[x0, x1, dy]` | per-leg footing over a platform crossing under the part | a legged part |
 
+**Guard height.** The host builds a belt's and a curve's guard colliders, places a sensor beam's hole and puts the
+opening handles at the height of the part's `guardHeight` number param, in metres above the conveying surface
+([src/core/guards/guardHeight.ts](../src/core/guards/guardHeight.ts)). A part that draws guards of a height the
+user can set declares the param under that name and draws to it:
+[_shared/guardHeight.js](../examples/parts/_shared/guardHeight.js) (`guardHeightParam`, `guardHeightOf`), used by
+every first-party conveyor. A part without the param has the 0.15 m guard. A hole's `y` arrives already pulled under
+the top return of a guard that tall, and a beam above the guard cuts nothing. A photo eye's housing stands 0.145 m
+above the surface, so a lower guard leaves its top return off at each hole panel (`EYE_CLEAR`).
+
 A spur takes end joins only (it is itself the merge), so no conveyor end opens its guards. Only a device mounted on
 one does, through `guardGaps`. Build each solid run of a gapped guard as its own `collision: 'box'` part, so the
 collider stops at the gap as the mesh does: [_shared/guardGaps.js](../examples/parts/_shared/guardGaps.js)
@@ -1315,7 +1445,7 @@ guard and rail links itself.
 
 ## Behavior: the `ctx` surface
 
-Besides `params` and the required `step(ctx)`, `definePart` declares:
+Besides `params` and the required `step(ctx)` (or `react(ctx)` in its place, below), `definePart` declares:
 
 - `joints`, `grippers`, `lamps`, `servos`: typed name lists for `ctx.joints` / `ctx.grips` / `ctx.lamps` /
   `ctx.servos`;
@@ -1339,12 +1469,14 @@ never share one. There is no `ctx.state`.
 | Grippers | `grips.name = bool` (`setGrip(name, on)` for a computed name), `measured.grips` (true = actually carrying). If something takes the load out of a closed gripper (the walking pilot, a drag), it drops its whole load, reads false, and stays open until you command it false again |
 | Mobility | `drive(forward, turn)` moves the live root; steer closed-loop off `position` / `forward` |
 | Sensing | `sense(beam)` → `{ hit, distance, color, marks?, face?, yaw? }` (hits cargo and the walking pilot, whose `color` is a mid grey that reads as no colour; `yaw` is the cargo's heading about the vertical, as `heading()` reads a part's, which [vision-inspector](../examples/parts/vision-inspector/) checks against an expected angle), `zone(name, filter?)` → cargo count (never the pilot or a box it carries; `{ part }` counts one product, `{ kind }` one kind), `zoneAge(name, filter?)` → that cargo's summed age (s), `weight(link)` → kg on a `loadCell` link |
-| Cargo | `spawn({ part, params, color, mass, offset, marks })` makes a product: the cargo part `part` names, as if placed, with `params` over its own and `marks` the facts it starts with (a label's code, a destination) ([spawner](../examples/parts/box-spawner/behavior.ts)). The other form, `spawn({ kind, size, ... })` (`kind` `'box'`, the default, `'pallet'` or `'tote'`), makes a bare body. At most 8 a tick, the rest dropped. `despawn(zone)`. See cargo conservation below |
+| Cargo | `spawn({ part, params, color, mass, offset, yaw, marks })` makes a product: the cargo part `part` names, as if placed, with `params` over its own, `yaw` how far it is turned about the vertical from the part's heading (radians) and `marks` the facts it starts with (a label's code, a destination) ([spawner](../examples/parts/box-spawner/behavior.ts)). The other form, `spawn({ kind, size, ... })` (`kind` `'box'`, the default, `'pallet'` or `'tote'`), makes a bare body. At most 8 a tick, the rest dropped. `despawn(zone)`. See cargo conservation below |
 | Product state | See below |
 | Lamps | `lamps.name = bool` (`setEmissive(name, on)` for a computed name) |
-| PLC tags | `readTag` / `writeTag` (BOOL), `readNumber` / `writeNumber` (INT/REAL), `rising` / `falling` edges |
+| PLC tags | `readTag` (BOOL) / `readNumber` (INT/REAL), `writeTag` (a boolean or a number; `writeNumber` takes only a number), `rising` / `falling` edges |
 | Ownership | `tagDriven(name)`: is the tag an attached program's output (a controller owns it)? |
 | Interaction | `used()`: one-tick pulse on pilot Use |
+| Reactive parts | `again()`: in `react`, call me on the next tick too |
+| Encoder | `countTravel({ speed, encoderTag?, pulseTag?, pulseEvery? })`: the host counts a surface's travel on every tick until the next call (see `react` below) |
 | Readouts | `report(param, value)`: a param's effective value (the Inspector's live readout; see `setpointFor`); `display(name, value)`: a live caption for a `label` link's `textFrom` |
 | Randomness | `rng()`: deterministic, seeded from the instance's params (identical params = identical stream; add a `seed` param to decorrelate) |
 
@@ -1373,14 +1505,85 @@ inside its footprint.
   replaced). `reformHit(beam, spec)` does it to the one body a beam hit, as `markHit` does for marks. A body a rig gripper
   holds is remade in the gripper's hand, so a robot can carry a case through its changes. A unit load and a body the
   walking pilot holds are left alone.
+- `become(zone, part)` turns each item in the zone into another product where it stands: a labeller makes a jar a
+  labelled jar, a sealer a tray a bagged tray. It stays the same item, moving as it was, with its marks and its age,
+  and is not counted as finished, so a line's cycle time covers the whole trip. Give the two products the same size
+  where they meet the machine, since the new one stands with its centre where the old one's was. Use it instead of
+  `despawn` and `spawn`, which count the item as finished and start a new one. Many items into one (jars into a
+  tray) is an assembly, below.
 - **Product attributes**: a param flagged `attribute: true` on a cargo part (or a unit load) is authored and saved
   like any param, starts the run as that mark, is type-checked when a machine marks it, and reads out live in
   the Inspector.
+- **Assemblies**: a cargo part whose manifest declares `assembly: { slots }` is the base of a product. A loose piece
+  of a slot's part that reaches the slot snaps exactly into it and rides with the base as one body, and the base's
+  marks say which slots are filled. A slot with `hold: true` is a fixture's: what it holds can be lifted out again
+  with everything assembled on it. `becomes` swaps a finished product for one body
+  ([cargo-bodies.md](cargo-bodies.md#assemblies)).
 - **Unit loads**: `definePart({ unit: { joinWhen?, dress? } })` makes the part a unit-load product type. Its scene
   children are the load (nothing inferred), it selects as one, and it starts a run joined and dressed as its
   params say ([unit-load](../examples/parts/unit-load/)). With nothing filed under it, a unit load with a
   `courses` param above 0 stacks the standard load itself (a 48 x 40 in pallet under courses of the
   0.6 x 0.4 x 0.4 case layer) as real cargo.
+
+### `react`: a part that only answers its inputs
+
+`step(ctx)` runs on every tick. A photo-eye, a lamp or a stop has nothing to do on most of them: it reads a beam or
+a tag and writes the same answer as the tick before. Write such a part with `react(ctx)` in place of `step(ctx)`.
+A part has one or the other.
+
+The host calls `react`:
+
+- on the part's first tick;
+- on a tick where something it hands the part differs from the last call: a tag, a beam or zone reading, a click
+  (`used()`), a measured joint, or a conveyor's speed if the part read one;
+- on the tick after a call that asked for one with `ctx.again()`.
+
+On every other tick it is not called, and what it last commanded stands: the tags it wrote, surface speeds, joints,
+lamps, displays and outlines. A request made once (a spawn, a despawn, a mark, a log line) is made on the tick of
+the call and not repeated.
+
+```js
+definePart({
+  params: { tag: { type: 'tag', dir: 'out', stType: 'BOOL', default: '' } },
+  react(ctx) {
+    const present = ctx.sense('lens').hit
+    ctx.lamps.led = present
+    if (ctx.params.tag) ctx.writeTag(ctx.params.tag, present)
+  },
+})
+```
+
+Two rules:
+
+- **While the part is timing or moving something of its own, it calls `ctx.again()` on every call.** A drive
+  ramping to speed, a rack rising: each needs the next tick, so it asks. `ctx.dt` is one tick's length, as in
+  `step`. A part that forgets to ask stops moving, in the editor and in every test, which is easy to see.
+- **A call does not mean something changed.** The host may call `react` on a tick where nothing the part reads is
+  different (another part's tag changed the table it shares), so do not count calls as events. Detect an event the
+  usual way, with `ctx.rising` / `ctx.falling` or by keeping the last value.
+
+A part that reads a load cell (`ctx.weight`) or a zone's marks is called on every tick while it does. A part with
+a servo is too: the host moves the servo.
+
+**An encoder does not need the next tick.** A conveyor's encoder follows from its speed, so the part gives the host
+the speed and the host counts:
+
+```js
+ctx.countTravel({ speed: v, encoderTag: ctx.params.encoderTag, pulseTag: ctx.params.pulseTag, pulseEvery: 0.0254 })
+```
+
+`speed` is in m/s. `encoderTag` takes the odometer in metres, which counts back while the speed is negative.
+`pulseTag` is true for the one tick on which another `pulseEvery` metres (one inch if left out) have been
+travelled, in either direction. The host adds the travel on the tick of the call and on every tick after it, at
+that speed, until the part is called again. So a conveyor at a steady speed waits like any other reactive part, and
+its encoder goes on counting. Call it on every call while the count should run, with the speed as it is now: a
+call that leaves it out stops the count, and the two tags are then no longer written. The count carries on from
+where it stood whatever the speed becomes, and a part called on every tick gets the same count as one that waits
+([conveyorDrive.js](../examples/parts/_shared/conveyorDrive.js)).
+
+A line of several hundred parts then costs what its busy parts cost. Measured on a 420-part sorter line, writing
+the photo-eyes, chutes and sorter sections as reactive parts left out 77% of the part calls and took the step from
+7.8 to 5.8 ms, with every value the parts and the PLC exchanged unchanged.
 
 ### A sensor on a watched PLC: show the PLC's value
 
@@ -1569,6 +1772,45 @@ definePart({
 - Units are the joint's own: metres, or radians for a revolute joint.
 - A revolute servo with `"modulo": 6.283185307179586` turns without end (a rotary table, a spindle), its position
   wrapping; its `min` / `max` must cover 0 to the modulo.
+
+### Robots: let the host run the controller
+
+An arm that picks and places (any number of joints) should be a **robot**: declare it, and the host runs the robot
+controller for it, the one every robot part shares, so a fix to it reaches every robot in every project.
+
+```js
+definePart({
+  robot: { gripper: 'gripper', lamp: 'vacuumLamp' },
+  params: { /* waypoints, jobs, speed, accel, commandTag, executeTag, doneTag ... */ },
+  step(ctx) { ctx.robot.step() },
+})
+```
+
+- The controller owns the robot's **jobs**: programs of steps taught in the Inspector (Move to a waypoint, stopping
+  or blending through it; Grip on or off; Wait; Wait for an input; Set an output). The PLC picks a job by number on
+  the command tag, pulses Execute and waits for Done; an Enable input holds the arm while the cell is unsafe. A robot
+  with no jobs takes a waypoint row as the command and holds its grip from the gripper tag.
+- Motion is one coordinated trapezoidal profile per move over every joint, and blend points overlap two moves so
+  each joint's speed changes smoothly.
+- It reads the part's params by fixed names, declared like any other params (the list is on `RobotController` in
+  the SDK). Waypoints are in degrees for a revolute joint and millimetres for a prismatic one.
+- `robot: true` drives every joint that is not a servo, cosmetic or mimic, in rig order. An object names the `joints`
+  (the waypoint columns), the `gripper` link a Grip step closes, a `lamp` lit while it holds, and a `gripJoint` (a
+  finger) that opens and closes with the grip.
+- **Tools**: `tool` in the declaration names the link the app draws the robot's tool on, the one its `tool` param
+  picks (`vacuum`, `gripper` or `none`; core/robot/robotTools.ts). Both are sized by `toolSizeX` / `toolSizeZ`: the
+  vacuum plate is that big (its adapter and bolt pattern shrink to fit a plate smaller than them), and the clamp
+  gripper's paddles stand that far apart at the grip joint's 0 and are that deep. Closing, the paddles stop on the load
+  the grip holds (the sim tells the controller how far it reaches across the gripper), within 50 mm either way of that
+  width; holding nothing, they close fully. The tool
+  frame has +Y toward the wrist with the tool hanging along -Y; the robot puts its gripper link (the grip zone) at the
+  tools' grip point, and two finger links at the frame's origin on a `cosmetic` sliding joint (the `gripJoint`) and
+  its `mimic`, which the clamp's paddles ride. The six-axis robot carries all of it.
+- **A hand of its own**: `hand: { gripper, gripJoint }` is a second gripper and finger, the arm's own, used in place
+  of `gripper` and `gripJoint` while the `tool` param is `'hand'` (which it must offer). The hand's links take
+  `showParam: 'tool=hand'`, so picking a tool takes the hand off, and the grip point the pose gizmo's IK and the
+  agent's teaching read follows the tool carried. The tool's lamp stays dark while the hand grips.
+- The six-axis robot is the reference; a URDF import makes one of these for any arm.
 
 ### The PLC handshake pattern
 

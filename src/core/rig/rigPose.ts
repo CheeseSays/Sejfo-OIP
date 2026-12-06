@@ -8,6 +8,7 @@ import { clamp, forwardXZ } from '../math'
 import type { PartPackageGeometry, RigDelta, RigJoint, RigLegShape, RigLink, RigShape, SizeParamRef, Vec3Tuple } from '../parts/partPackage'
 import type { ParamSchema, ParamValue } from '../parts/partApi'
 import { resolvePartParams } from '../parts/partScript'
+import { showParamShows } from './rigLinkBody'
 
 /** Instance param bag (custom-part params: number/boolean/string), as seen by C-paramgeo size resolution. */
 export type RigParams = Record<string, number | boolean | string>
@@ -347,8 +348,25 @@ interface RigTables {
   aimScratch: Float64Array | null
   /** backing buffer for the `Map` form, so cold callers don't allocate one per call */
   mapScratch: Float64Array | null
+  /** each `mimic` joint's leader, by the follower's name; null ⇒ the rig has none */
+  leaders: Map<string, RigGeometry['joints'][number]> | null
 }
 const rigTableCache = new WeakMap<RigGeometry, RigTables>()
+
+/**
+ * The value a joint is posed at, before its own limits: its command in `values`, or for a `mimic` joint its leader's
+ * value (clamped to the leader's limits, as the leader is posed) × multiplier + offset. Absent is rest (0).
+ */
+export function jointValue(joint: RigGeometry['joints'][number], values: Record<string, number>, geo: RigGeometry, params?: RigParams): number {
+  return valueIn(rigTables(geo), joint, values, params)
+}
+
+function valueIn(t: RigTables, joint: RigGeometry['joints'][number], values: Record<string, number>, params: RigParams | undefined): number {
+  const leader = joint.mimic ? t.leaders?.get(joint.name) : undefined
+  if (!leader) return values[joint.name] ?? 0
+  const [lo, hi] = jointLimits(leader, params)
+  return clamp(values[leader.name] ?? 0, lo, hi) * (joint.mimic!.multiplier ?? 1) + (joint.mimic!.offset ?? 0)
+}
 function rigTables(geo: RigGeometry): RigTables {
   const hit = rigTableCache.get(geo)
   if (hit && hit.links === geo.links && hit.joints === geo.joints) return hit
@@ -448,9 +466,23 @@ function rigTables(geo: RigGeometry): RigTables {
     legs: legCount > 0 ? legs : null,
     aimScratch: null,
     mapScratch: null,
+    leaders: leadersOf(geo.joints),
   }
   rigTableCache.set(geo, built)
   return built
+}
+
+/** Each mimic joint's leader. A leader that is itself a mimic, or missing, is left out (validation refuses both), so
+ *  that follower poses from its own command. */
+function leadersOf(joints: RigGeometry['joints']): Map<string, RigGeometry['joints'][number]> | null {
+  if (!joints.some((j) => j.mimic)) return null
+  const byName = new Map(joints.map((j) => [j.name, j]))
+  const out = new Map<string, RigGeometry['joints'][number]>()
+  for (const j of joints) {
+    const leader = j.mimic ? byName.get(j.mimic.joint) : undefined
+    if (leader && leader !== j && !leader.mimic) out.set(j.name, leader)
+  }
+  return out
 }
 
 // ─── Flat pose composition ────────────────────────────────────────────────────────────────────────
@@ -615,7 +647,8 @@ function writeLocalPose(t: RigTables, i: number, values: Record<string, number>,
     if (joint) {
       const axis = joint.axis
       const [lo, hi] = jointLimits(joint, params)
-      const v = clamp(values[joint.name] ?? 0, lo, hi)
+      // the per-step FK path: a joint that follows none reads its own value with no call
+      const v = clamp(joint.mimic ? valueIn(t, joint, values, params) : (values[joint.name] ?? 0), lo, hi)
       if (joint.type === 'revolute') {
         const len = Math.hypot(axis[0], axis[1], axis[2]) || 1
         const h = v / 2
@@ -778,7 +811,7 @@ export function idleJointValues(geo: RigGeometry, poseParam: unknown): Record<st
   const out: Record<string, number> = {}
   const row = Array.isArray(poseParam) && Array.isArray(poseParam[0]) ? (poseParam[0] as unknown[]) : undefined
   if (!row) return out
-  geo.joints.filter((j) => !j.cosmetic).forEach((j, i) => {
+  geo.joints.filter((j) => !j.cosmetic && !j.mimic).forEach((j, i) => {
     const d = row[i]
     if (typeof d === 'number') out[j.name] = (d * Math.PI) / 180
   })
@@ -1044,6 +1077,52 @@ export function resolvedGrabZone(link: RigLink, params: RigParams): { half: Vec3
   return { half: [s[0] / 2, s[1] / 2, s[2] / 2], offset: o ? [o[0], o[1], o[2]] : [0, 0, 0] }
 }
 
+/** The place a gripper made for one part holds it (`grip.takes`), in the link's frame, and the limits on what it
+ *  takes; null for a gripper that takes whatever is in its volume. */
+export function resolvedGripTakes(link: RigLink): { part: string; at: Vec3; quat: Quat; snap: boolean; reach?: number; maxTurn?: number | Vec3 } | null {
+  const t = link.grip?.takes
+  if (!t) return null
+  return {
+    part: t.part,
+    at: t.at ? [t.at[0], t.at[1], t.at[2]] : [0, 0, 0],
+    quat: t.rotation ? qFromEulerXYZ([t.rotation[0], t.rotation[1], t.rotation[2]]) : [0, 0, 0, 1],
+    snap: t.snap !== false,
+    ...(t.reach !== undefined ? { reach: t.reach } : {}),
+    ...(t.maxTurn !== undefined ? { maxTurn: typeof t.maxTurn === 'number' ? t.maxTurn : [t.maxTurn[0], t.maxTurn[1], t.maxTurn[2]] } : {}),
+  }
+}
+
+/**
+ * Whether a body turned `actual` is within `maxTurn` of `held` (both in one frame; `grip.takes.maxTurn`). One
+ * number limits the whole turn. Three limit the turn about each of `held`'s own axes, and a turn about one axis does
+ * not count against the others: the difference is taken apart one axis at a time, the freest first, each time taking
+ * out the twist about that axis and leaving the rest for the next (swing-twist). So a can that is free about Y and
+ * tilted one degree reads one degree of tilt however far round it stands.
+ */
+export function withinTurn(maxTurn: number | Vec3, held: Quat, actual: Quat): boolean {
+  if (typeof maxTurn === 'number') return turnBetweenDeg(held, actual) <= maxTurn
+  // the difference in held's frame: held^-1 * actual
+  let d = qMul(qConjugate(held), actual)
+  const order = [0, 1, 2].sort((i, j) => maxTurn[j]! - maxTurn[i]! || i - j)
+  for (const k of order) {
+    // the twist about axis k: the part of the difference that is a turn about it. None when the rest is a half
+    // turn about an axis square to k.
+    const n = Math.hypot(d[k]!, d[3])
+    if (n < 1e-9) continue
+    const twist = (2 * Math.atan2(Math.abs(d[k]!), Math.abs(d[3])) * 180) / Math.PI
+    if (twist > maxTurn[k]! + 1e-6) return false
+    const undo: Quat = [0, 0, 0, d[3] / n]
+    undo[k] = -d[k]! / n
+    d = qMul(d, undo)
+  }
+  return true
+}
+
+/** the angle between two orientations, degrees (0 to 180) */
+export function turnBetweenDeg(a: Quat, b: Quat): number {
+  const w = Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])
+  return (2 * Math.acos(Math.min(1, w)) * 180) / Math.PI
+}
 
 /**
  * Host-computed cross-part geometry input for a placed part - the SDK-visible half of the seam-resolver
@@ -1169,7 +1248,7 @@ function gridAxisCoords(axis: { sizeParam: string; pitchParam?: string; marginPa
  *  MAX_PITCH_INSTANCES (1024), and the always-instanced `distribute` form at the far higher MAX_DISTRIBUTE_INSTANCES. A
  *  non-array link (or one with no resolvable count) yields a single `[0,0,0]` (the link itself). */
 export function arrayInstanceDeltas(array: NonNullable<RigLink['array']>, params: RigParams, seam?: SeamContext, showParam?: string): Vec3[] {
-  if (showParam && params[showParam] === false) return []
+  if (!showParamShows(showParam, params)) return []
   const MAX = MAX_INSTANCES
   const num = (name: string, fallback: number): number => {
     const v = params[name]
@@ -1365,7 +1444,7 @@ export function rigRestExtent(geo: RigGeometry, params: RigParams): { min: Vec3;
     if (s.kind === 'frame') continue
     if (s.kind !== 'box' && s.kind !== 'cylinder' && s.kind !== 'cone') return null
     if (link.array) return null
-    if (link.showParam && params[link.showParam] === false) continue
+    if (!showParamShows(link.showParam, params)) continue
     const h = s.kind === 'cone' ? ([s.radius, s.height / 2, s.radius] as Vec3) : linkHalfExtents(link, params)
     const pose = poses.get(link.name)
     if (!pose) return null
@@ -1404,8 +1483,9 @@ export function linkFieldOwnership(geo: RigGeometry, linkName: string, params: R
   const link = geo.links.find((l) => l.name === linkName)
   if (!link) return null
   const offset: LinkFieldOwnership['offset'] = [null, null, null]
-  // the last resolving ref for an axis owns it, since resolvedOffset applies them in order
-  for (const sp of link.offsetParams ?? []) offset[sp.axis] = refOwner(sp, params, false) ?? offset[sp.axis]
+  // the last resolving ref for an axis owns it, since resolvedOffset applies them in order. A `plus` ref adds to the
+  // value before it, so it leaves the owner as it was: the authored offset still moves the link when nothing set it.
+  for (const sp of link.offsetParams ?? []) if (!sp.plus) offset[sp.axis] = refOwner(sp, params, false) ?? offset[sp.axis]
   let rotation: LinkFieldOwner | null = link.aim ? { by: 'aim', target: link.aim.target } : null
   // a param owns the rotation only when its refs cover all three axes: with fewer, an edit to the other axes still turns the link
   if (!rotation && !link.quat && new Set((link.rotationParams ?? []).map((sp) => sp.axis)).size === 3) {

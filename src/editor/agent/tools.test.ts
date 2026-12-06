@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AGENT_TOOLS, agentResultText, agentToolDefinitions, callAgentTool, type AgentController, type AgentToolContext } from './tools'
+import { AGENT_TOOLS, READ_ONLY_TOOLS, agentResultText, agentToolDefinitions, callAgentTool, type AgentController, type AgentToolContext } from './tools'
 import { EditorStore } from '../store/store'
 import { registerPackage, unregisterPackage } from '../../core/parts/partRegistry'
 import type { PartPackage } from '../../core/parts/partPackage'
@@ -78,6 +78,21 @@ describe('agent tools: the list', () => {
     }
   })
 
+  it('a tool that changes nothing carries the read-only hint, and every name in that list is a tool', () => {
+    const defs = new Map(agentToolDefinitions().map((d) => [d.name, d]))
+    for (const name of READ_ONLY_TOOLS) expect(defs.has(name), name).toBe(true)
+    expect(defs.get('get_scene')?.annotations).toEqual({ readOnlyHint: true })
+    expect(defs.get('add_part')?.annotations).toBeUndefined()
+    expect(defs.get('run')?.annotations).toBeUndefined()
+  })
+
+  it('an argument the tool does not take is refused by name, not dropped', async () => {
+    const c = ctx()
+    expect(await refused(c, 'add_part', { package: 'agent.belt', position: [0, 0, 0], rotation: 1.57 })).toBe("'add_part' takes no argument 'rotation' (it takes: package, position, rotationY, name, parent, params, onto)")
+    expect(c.store.getState().scene.parts).toHaveLength(0)
+    expect(await refused(c, 'get_guide', { verbose: true })).toMatch(/it takes: none/)
+  })
+
   it('an unknown tool and non-object arguments come back as errors, never a throw', async () => {
     const c = ctx()
     expect(await refused(c, 'no_such_tool')).toMatch(/no tool/)
@@ -143,6 +158,21 @@ describe('agent tools: authoring is ordinary editing', () => {
     expect(((await ok(c, 'update_part', { id, name: 'Belt' })) as { name: string }).name).toBe('Belt 2')
     await ok(c, 'update_part', { id, name: '' })
     expect(c.store.getState().scene.parts.find((p) => p.id === id)?.name).toBeUndefined()
+  })
+
+  it('places one building, edits its params and dock doors, and lists the doors', async () => {
+    const c = ctx()
+    const rules = [{ wall: 'dock_door', run: 1, gap: 0, count: 1, start: 10, doorCount: 2, trailer: true }]
+    const { id } = (await ok(c, 'add_part', { package: 'building', position: [0, 0, 0], params: { lengthSections: 5, widthSections: 4, rules } })) as { id: string }
+    expect(await refused(c, 'add_part', { package: 'building', position: [0, 0, 0] })).toMatch(/already has a building/)
+    const read = (await ok(c, 'get_part', { id })) as { dockDoors: { key: string; side: string }[] }
+    expect(read.dockDoors.map((d) => `${d.key} ${d.side}`)).toEqual(['10:0 left', '10:1 left'])
+    await ok(c, 'update_part', { id, params: { openDoors: ['10:1'] } })
+    expect(c.store.getState().scene.parts.find((p) => p.id === id)?.params).toMatchObject({ lengthSections: 5, openDoors: ['10:1'] })
+    expect(await refused(c, 'update_part', { id, params: { openDoors: ['2:0'] } })).toMatch(/do not cut/)
+    const r = (await ok(c, 'update_part', { id, params: { rules: [] } })) as { notes: string[] }
+    expect(r.notes).toEqual(['openDoors: 10:1 dropped, since the wall rules no longer cut that door'])
+    expect(c.store.getState().scene.parts.find((p) => p.id === id)?.params).not.toHaveProperty('openDoors')
   })
 
   it('delete_parts takes a soft-parented child with it, as one step', async () => {
@@ -283,6 +313,28 @@ describe('agent tools: snap_part seats a part through the real snap engine', () 
     expect(placed.params.maxRange).toBeCloseTo(0.84, 2)
     expect(c.store.getEditHistory().events.length).toBe(steps + 1)
     expect(c.store.getEditHistory().events.at(-1)?.label).toMatch(/^Agent: snap /)
+  })
+
+  it('add_part with `onto` places and seats in one step, to the seat snap_part gives, and places nothing when nothing engages', async () => {
+    const c = lineCtx()
+    const belt = ((await ok(c, 'add_part', { package: 'oip.belt-conveyor', position: [0, 0.8, 0], params: { shapePreset: 'custom', segments: [[5, 0]], width: 0.8 } })) as { id: string }).id
+    const steps = c.store.getEditHistory().events.length
+    const r = (await ok(c, 'add_part', { package: 'oip.diffuse-sensor', position: [3, 0.8, -0.5], onto: belt, params: { tag: 'Eye' } })) as { id: string; onto: string; position: number[]; fits?: Record<string, number> }
+    expect(r.onto).toBe(belt)
+    expect(r.position[1]).toBeCloseTo(0.78, 3)
+    expect(r.position[2]).toBeCloseTo(-0.457, 2)
+    const placed = c.store.getState().scene.parts.find((p) => p.id === r.id) as SdkPart
+    expect(placed.params).toMatchObject({ tag: 'Eye' })
+    expect(placed.params.maxRange).toBeCloseTo(0.84, 2)
+    expect(c.store.getEditHistory().events.length).toBe(steps + 1)
+    expect(c.store.getEditHistory().events.at(-1)?.label).toMatch(/^Agent: place .* on /)
+    // without a position the drop is the host's top centre
+    expect(((await ok(c, 'add_part', { package: 'oip.diffuse-sensor', onto: belt })) as { onto: string }).onto).toBe(belt)
+    const box = ((await ok(c, 'add_part', { package: 'oip.box', position: [9, 0.15, 9] })) as { id: string }).id
+    const before = c.store.getState().scene
+    expect(await refused(c, 'add_part', { package: 'oip.diffuse-sensor', onto: box })).toMatch(new RegExp(`nothing on '${box}' engages`))
+    expect(await refused(c, 'add_part', { package: 'oip.diffuse-sensor' })).toMatch(/'position' must be/)
+    expect(c.store.getState().scene).toBe(before)
   })
 
   it('says why nothing seats, and changes nothing', async () => {
@@ -456,6 +508,16 @@ describe('agent tools: operating', () => {
     expect('forces' in ((await ok(c, 'get_tags')) as object)).toBe(false)
     expect(c.store.getState().scene).toBe(before)
     expect(c.store.getEditHistory().events).toHaveLength(0)
+  })
+
+  it('get_tags without names returns at most 2000 variables and counts the rest', async () => {
+    const many = Object.fromEntries(Array.from({ length: 2500 }, (_, i) => [`V${i}`, i]))
+    const c = ctx(fakeController(many))
+    const all = (await ok(c, 'get_tags')) as { tags: Record<string, unknown>; tagsOmitted?: number }
+    expect(Object.keys(all.tags)).toHaveLength(2000)
+    expect(all.tagsOmitted).toBe(500)
+    // a name asked for is answered wherever it stands in the table
+    expect(await ok(c, 'get_tags', { names: ['V2499'] })).toEqual({ running: true, tags: { V2499: 2499 }, missing: [] })
   })
 
   it("get_tags carries each task's scan time, rounded to the microsecond", async () => {

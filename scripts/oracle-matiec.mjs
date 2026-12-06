@@ -16,7 +16,9 @@
 //
 //   2. EXECUTE + DIFF (--execute). The generated C is built and stepped scan-by-scan with
 //      the corpus inputs, and the variable image is diffed against the same goldens: this
-//      catches a wrong ANSWER rather than a wrong program. Also blocking in CI, with one
+//      catches a wrong ANSWER rather than a wrong program. Every other variable of the program
+//      is then diffed against what this engine holds in it (`diffImage`), since a golden names
+//      only what its author thought to check. Also blocking in CI, with one
 //      documented divergence (the FOR bound) reported rather than failed. It caught every
 //      timer running one scan ahead of a real runtime, which three goldens had agreed with.
 //      Its assumptions about iec2c's output are pinned by src/plc/oracleShape.test.ts.
@@ -39,7 +41,7 @@ import { fileURLToPath } from 'node:url'
 import { CONFORMANCE_CASES } from '../src/plc/conformanceCases.ts'
 // What MATIEC's generated C looks like, and the replay driver written against it. Typed and
 // unit-tested (src/plc/oracleShape.test.ts) because this tier only runs where MATIEC does.
-import { SHIM_DECLARATIONS, declaredTypes, locatedNames, parseInstance, parseInstances, renderHarness, translationUnits } from '../src/plc/oracleShape.ts'
+import { SHIM_DECLARATIONS, arrayBounds, declaredTypes, locatedNames, matiecPlace, parseInstance, parseInstances, parseMatiecTypes, renderHarness, translationUnits } from '../src/plc/oracleShape.ts'
 // The renderer is the PRODUCT's exporter, not a test fixture. Rendering the corpus through
 // the exact code path a user's "export" button runs is what makes this gate mean something:
 // it proves the artifact we hand people compiles with a real IEC compiler. If these ever
@@ -136,8 +138,9 @@ function cSources(outDir) {
     .map((name) => ({ name, text: readFileSync(join(outDir, name), 'utf8') }))
 }
 
-/** Every variable a case asserts on, with whether it must be read back as a float. */
-export function watchedVars(c) {
+/** Every variable a case asserts on, with whether it must be read back as a float, and then each of `more`: the
+ *  other values to print, each with where the generated program holds it and its declared type. */
+export function watchedVars(c, more = []) {
   const out = new Map()
   for (const step of c.steps) {
     for (const k of Object.keys(step.expect ?? {})) {
@@ -151,7 +154,95 @@ export function watchedVars(c) {
     }
     for (const k of Object.keys(step.close ?? {})) out.set(k, { name: k, kind: 'real' })
   }
+  const have = new Set([...out.keys()].map((k) => k.toUpperCase()))
+  for (const w of more) if (!have.has(w.name.toUpperCase())) out.set(w.name, { kind: 'int', ...w })
   return [...out.values()]
+}
+
+// ---- the variables no golden names ----
+//
+// A golden names what its author thought to check, and a compiler was compared on nothing else: a FOR variable read
+// 3 here and 4 on every compiler asked, with 22 loops in the corpus and none whose golden listed its variable. So
+// every value the program holds is compared too, with what this engine holds there after the same scan
+// (scripts/lib/engine-image.mjs): a variable, an array's element, a structure's field, a block instance's member.
+
+/**
+ * What this engine holds in every case's variables after every scan, by case name: `{ types, steps }`, or
+ * `{ error }`. Made by a child process, since it loads the engine, which this script's loader cannot.
+ */
+export function engineImages() {
+  const script = join(ROOT, 'scripts', 'lib', 'engine-image.mjs')
+  return JSON.parse(execFileSync(process.execPath, ['--experimental-transform-types', '--no-warnings', script], { stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 }).toString())
+}
+
+/** The fewest values outside the goldens a full run compares (measured: 788). */
+const IMAGE_FLOOR = 700
+
+/**
+ * The image's values MATIEC's generated program holds too, each with the C that reads it and its declared type
+ * (src/plc/oracleShape.ts `matiecPlace`). A name that starts at a program instance is read on that instance; beside
+ * several instances a bare name is a global, which is no member of a program.
+ */
+function unlisted(image, facts, types) {
+  if (!image?.types) return []
+  const keys = Object.keys(image.types)
+  const bounds = arrayBounds(keys)
+  const out = []
+  for (const k of keys) {
+    const dot = k.indexOf('.')
+    let place = null
+    if (facts.instances) {
+      const inst = dot < 0 ? undefined : facts.instances.find((i) => i.name.toUpperCase() === k.slice(0, dot).toUpperCase())
+      if (inst) {
+        // the bounds are keyed by the whole name, so the instance's own name is put back in front of each
+        const inner = new Map([...bounds].filter(([at]) => at.startsWith(inst.name.toUpperCase() + '.')).map(([at, b]) => [at.slice(inst.name.length + 1), b]))
+        place = matiecPlace(k.slice(dot + 1), { symbol: inst.symbol, structType: inst.structType }, types, inner)
+      }
+    } else place = matiecPlace(k, { symbol: facts.instance, structType: facts.structType }, types, bounds)
+    if (place) out.push({ name: k, lvalue: place.lvalue, type: place.iecType })
+  }
+  return out
+}
+
+/** Whether a compiler's value for a variable of type `type` is this engine's. */
+function sameValue(type, ours, theirs) {
+  if (typeof ours === 'boolean') return theirs === (ours ? 1 : 0)
+  if (typeof ours === 'string' || typeof theirs === 'string') return String(ours) === String(theirs)
+  if (typeof ours !== 'number' || typeof theirs !== 'number') return false
+  // a REAL is single precision on both sides and an LREAL double; the libraries' last digits may differ
+  if (type === 'REAL') return Math.abs(ours - theirs) <= 1e-5 * Math.max(1, Math.abs(ours))
+  if (type === 'LREAL') return Math.abs(ours - theirs) <= 1e-9 * Math.max(1, Math.abs(ours))
+  // milliseconds here, from nanoseconds there
+  if (type === 'TIME' || type === 'DATE' || type === 'TOD' || type === 'DT') return Math.abs(ours - theirs) <= 1e-6
+  return ours === theirs
+}
+
+/**
+ * The values no golden of the step names, where the compiler's is not this engine's. `lines` is the driver's
+ * output, and only what it printed is compared. `declared` is the compiler's type for each printed name, in upper
+ * case: what a value is held to where this engine does not tell its type.
+ */
+export function diffImage(c, lines, image, declared = new Map()) {
+  const problems = []
+  if (!image?.steps) return problems
+  const runnable = c.steps.filter((s) => !s.throws)
+  runnable.forEach((step, i) => {
+    let theirs
+    try {
+      // printf writes a number that is not finite as a bare word, which JSON does not read
+      theirs = JSON.parse(lines[i].replace(/:(-?)(nan|inf)\b/gi, (_, sign, w) => `:"${w.toLowerCase() === 'nan' ? 'NaN' : sign + 'Infinity'}"`))
+    } catch {
+      return
+    }
+    const named = new Set([...Object.keys(step.expect ?? {}), ...Object.keys(step.close ?? {})].map((k) => k.toUpperCase()))
+    for (const [k, ours] of Object.entries(image.steps[i] ?? {})) {
+      const key = k.toUpperCase()
+      if (named.has(key) || !(key in theirs)) continue
+      const type = image.types[k] ?? declared.get(key)
+      if (!sameValue(type, ours, theirs[key])) problems.push(`scan ${i + 1}: ${k} (${type}, in no golden) is ${JSON.stringify(ours)} here, oracle says ${JSON.stringify(theirs[key])}`)
+    }
+  })
+  return problems
 }
 
 // ---- diffing one case's replayed image against the goldens ----
@@ -256,6 +347,8 @@ function main() {
 
   const failures = []
   const diverged = []
+  const images = execute ? engineImages() : {}
+  let compared = 0
 
   for (const { c, stem, file } of rendered) {
     const outDir = join(WORK, stem)
@@ -302,7 +395,7 @@ function main() {
 
     // ---- tier 2: does it produce the same answers? ----
     try {
-      const watched = watchedVars(c)
+      let watched = watchedVars(c)
       const pous = join(outDir, 'POUS.h')
       const pousText = existsSync(pous) ? readFileSync(pous, 'utf8') : ''
       let facts
@@ -324,6 +417,12 @@ function main() {
         const { instance, structType } = discoverInstance(outDir, 'Main')
         facts = { instance, structType, watched, types: declaredTypes(pousText, structType), located: locatedNames(pousText, structType) }
       }
+      const image = images[c.name]
+      if (image?.error) throw new Error(`this engine did not run the case for its image: ${image.error}`)
+      const stdBlocks = join(lib, 'C', 'iec_std_FB.h')
+      const more = unlisted(image, facts, parseMatiecTypes(pousText, existsSync(stdBlocks) ? readFileSync(stdBlocks, 'utf8') : ''))
+      watched = facts.watched = watchedVars(c, more)
+      compared += more.length
       writeFileSync(join(outDir, 'harness.c'), renderHarness(c, facts), 'utf8')
       const shimHeader = join(outDir, 'oracle_shims.h')
       writeFileSync(shimHeader, SHIM_DECLARATIONS, 'utf8')
@@ -336,6 +435,8 @@ function main() {
       const out = execFileSync(bin, { stdio: 'pipe' }).toString()
       const lines = out.split('\n').map((l) => l.trim()).filter(Boolean)
       const problems = diffCase(c, lines)
+      // a case whose goldens already differ is a documented divergence, reported as that alone
+      if (!problems.length) problems.push(...diffImage(c, lines, image, new Map(more.map((w) => [w.name.toUpperCase(), w.type]))))
       if (problems.length) {
         ;(c.divergence ? diverged : failures).push({ name: c.name, tier: 'semantics', detail: problems.join('\n      ') })
         console.log(`  ${c.divergence ? 'diverges' : 'MISMATCH'}  ${c.name}`)
@@ -348,6 +449,10 @@ function main() {
       console.log(`  HARNESS   ${c.name}`)
     }
   }
+
+  // The image is the only check on a variable no golden names. A run that compared few of them is not checking
+  // what it says: the image was empty, or the generated struct's shape moved and no variable resolved.
+  if (execute && compared < IMAGE_FLOOR) failures.push({ name: 'variables no golden names', tier: 'image', detail: `only ${compared} were compared, under the floor of ${IMAGE_FLOOR}` })
 
   console.log()
   for (const c of skipped) console.log(`  withheld  ${c.name}\n            ${c.oracle.skip}`)
@@ -362,7 +467,7 @@ function main() {
     for (const f of failures) console.log(`  - [${f.tier}] ${f.name}\n      ${f.detail}`)
     return 1
   }
-  console.log(`\nall ${rendered.length} replayed cases agree with MATIEC.`)
+  console.log(`\nall ${rendered.length} replayed cases agree with MATIEC${execute ? `, on their goldens and on ${compared} values no golden names` : ''}.`)
   return 0
 }
 

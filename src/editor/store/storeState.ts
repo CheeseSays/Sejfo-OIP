@@ -1,6 +1,8 @@
 // The editor store's state shape (EditorState and the types it is built from), its initial value, and the pure
 // reads over it (the edit target, rig-node keys, the guard-openings target). Extracted from store.ts verbatim; the
 // types stay re-exported there.
+import type { ProjectModule } from '../../core/project/projectModule'
+import type { HeldModule } from '../../core/project/projectModule'
 import type { Controller } from '../../core/controller'
 import type { FlexPose } from '../../core/parts/partGeometry'
 import type { PartPackage } from '../../core/parts/partPackage'
@@ -78,6 +80,8 @@ export interface Notice {
   message: string
   /** one follow-up the toast offers as a button: a command id (editor/commands.ts), run on click */
   action?: { label: string; command: string }
+  /** stays until dismissed: it says why a link did not open what it named, which a timer could take away unread */
+  stay?: boolean
 }
 
 /** "Use Snap" grid increments (Configure Snap dialog) */
@@ -149,6 +153,17 @@ export function editStack(s: EditorState): EditTarget[] {
   return t ? [t] : []
 }
 
+/**
+ * What a linked-folder error is, for the banner's buttons (FolderLinkBanner.tsx):
+ * - `retry`: the folder could not be reached, read or written, which can clear on its own (a drive remounted).
+ * - `broken`: the folder's changes do not make a project (a file half-written, or a mistake). The app's copy is
+ *   intact, so it can be written over them.
+ * - `splitOff`: the folder became an older multi-scene project, which reopening it splits.
+ * - `noFolder`: the project could not be given its first folder; there is nothing to unlink.
+ * - null: any other error; Unlink is the only way out offered.
+ */
+export type FolderErrorKind = 'retry' | 'broken' | 'splitOff' | 'noFolder' | null
+
 export interface EditorState {
   scene: SceneJSON
   /**
@@ -178,6 +193,13 @@ export interface EditorState {
    * replaced with the program (a wholesale load without one is IEC) and undone with it (commitProgram).
    */
   stDialect?: string
+  /**
+   * The compiled program that runs in place of the text (core/project/projectModule.ts), or null. Part of the program
+   * document: kept, undone and replaced with it. In a room it is one this browser may run; one it may not is
+   * `plcModuleHeld`, which carries none of its bytes.
+   */
+  plcModule: ProjectModule | null
+  plcModuleHeld: HeldModule | null
   /**
    * The active scene's physics step rate in whole Hz, MIN_SIM_HZ..MAX_SIM_HZ (core/project/project.ts ProjectMachine.simHz),
    * set in the Inspector with nothing selected. It sets how often the world moves and its sensors sample, and so
@@ -336,6 +358,8 @@ export interface EditorState {
   presenting: boolean
   /** a display link's Present, which cannot be left from inside the app (main.tsx); only its URL sets it */
   presentLocked: boolean
+  /** one's own Present with the values panel open for editing the project's display list (components/PresentValues.tsx) */
+  presentEditing: boolean
   /** view-only (shared read-only link): authoring is disabled and nothing this client does reaches the shared doc */
   readOnly: boolean
   /** collaborative (room) mode: a shared Yjs doc owns the scene. Mirrors the private `collab` flag so the UI
@@ -416,6 +440,8 @@ export interface EditorState {
    *  Sticky like {@link autosaveError}: the folder is the source of truth while linked, so a failed
    *  read means what is on screen no longer matches the disk, and that must not be missable. */
   folderError: string | null
+  /** What kind of failure {@link folderError} is, so the banner offers the way out that fits (FolderErrorKind). */
+  folderErrorKind: FolderErrorKind
   /** non-fatal note about the linked folder (files it holds that project.json never references).
    *  Separate from folderError: a warning must never gate the link the way an error does. */
   folderNote: string | null
@@ -435,6 +461,10 @@ export interface EditorState {
   /** Files changed both here and in that folder since the two last agreed, differently. While set, the
    *  folder is neither written nor read; the banner asks which version to keep. */
   folderConflict: string[] | null
+  /** Files the folder changed while the project is shared. A load would replace the project under the room, so
+   *  they are not loaded, and the folder is neither written nor read until the banner's choice: stop sharing (the
+   *  sync then takes them as usual) or overwrite them with the shared project. */
+  folderHeldWhileShared: string[] | null
   /** what an explicit Save did, and where the work is: "Saved", "Saved in this browser", "Saved as a
    *  folder" (auto-dismissed). editor/project/saveProject.ts, and the desktop folder flows. */
   saveNotice: Notice | null
@@ -467,6 +497,8 @@ export function initialEditorState(scene: SceneJSON | undefined, stProgram: stri
     stScanMs,
     // the solo buffer predates controller tables; every boot path that carries one replaces this
     controller: null,
+    plcModule: null,
+    plcModuleHeld: null,
     // every real boot path replaces this with the document's own rate (project, room, demo)
     simHz: DEFAULT_SIM_HZ,
     plcPrefs,
@@ -523,6 +555,7 @@ export function initialEditorState(scene: SceneJSON | undefined, stProgram: stri
     distractionFree: false,
     presenting: false,
     presentLocked: false,
+    presentEditing: false,
     readOnly: false,
     collab: false,
     listSelect: null,
@@ -540,10 +573,12 @@ export function initialEditorState(scene: SceneJSON | undefined, stProgram: stri
     testCount: 0,
     linkedFolder: null,
     folderError: null,
+    folderErrorKind: null,
     folderNote: null,
     pausedFolder: null,
     folderPath: null,
     folderConflict: null,
+    folderHeldWhileShared: null,
     saveNotice: null,
   }
 }

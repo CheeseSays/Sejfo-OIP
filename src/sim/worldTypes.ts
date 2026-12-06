@@ -5,6 +5,8 @@ import type Jolt from 'jolt-physics'
 import type { FrameBeamHit } from '../core/frame'
 import type { CargoMarkValue, PartPackage } from '../core/parts/partPackage'
 import type { BehaviorInput } from './embeddedBehavior'
+import type { TravelCount } from './travelCount'
+import type { BeamBounds, BeamEmitter } from './cargoSensing'
 import type { ConveyorEntry } from '../core/geometry/collisionShapes'
 import { packageRev } from '../core/parts/partRegistry'
 import { copySubPose, subPoseEq } from '../core/rig/rigPose'
@@ -76,6 +78,13 @@ export interface LiveBox {
   shapeKey?: string
   /** CARGO_CAP_* bits (core/frame.ts cargoCapsOf): what it is to the machines around it, read instead of its kind */
   caps: number
+  /** the slot of an assembly this piece fills (partPackage.ts AssemblyDecl), absent otherwise. On a fixed assembly,
+   *  and in a fixture's hold slot, it is joined to the base's load, and this is cleared when it is taken out or the
+   *  load apart. On a loose one it is its own body. */
+  seat?: string
+  /** the frame id of the base whose slot `seat` is. The base is in the same load (not always its anchor: a
+   *  product's base sits in its fixture's load), or for a loose assembly is another body (CargoFlow.snapAssemblies). */
+  seatOn?: number
 }
 
 /**
@@ -125,8 +134,10 @@ export interface PartGroup {
   bodies: Jolt.Body[]
   conveyorKeys: number[]
   boxIds: number[]
-  /** the behaviors and rigs this part's build attached. A clustered deck's owner attaches every member's behavior,
-   *  so they are filed under the owner, which every member's edit rebuilds (deckClusterKey). */
+  /** a cargo part whose body went when its product became one body (AssemblyDecl.becomes): it is gone for the rest
+   *  of the run, and a live edit does not build it again (updateScene) */
+  spent?: boolean
+  /** the behaviors and rigs this part's build attached */
   behaviors?: BehaviorRecord[]
   rigs?: RigInstance[]
 }
@@ -150,6 +161,8 @@ export interface AppliedRigInputs {
 /** value-equality for the flat command records a behavior replaces each tick (fresh object, usually
  *  identical content; identity comparison would report every tick as a change) */
 export function flatRecEq(a: Record<string, number | boolean> | undefined, b: Record<string, number | boolean>): boolean {
+  // the same table handed again: a PLC whose outputs did not change hands back the one it built last (LocalPlcLink)
+  if (a === b) return true
   const ka = a ? Object.keys(a) : []
   if (ka.length !== Object.keys(b).length) return false
   for (const k of ka) if (a![k] !== b[k]) return false
@@ -178,6 +191,18 @@ export function snapshotRigInputs(rec: BehaviorRecord, rootPos: [number, number,
 
 export interface BehaviorRecord {
   handle: number
+  /** a call wrote this part's joints, grips or sub poses since its rig last looked: the rig driver compares them
+   *  only then (rigDriver.ts), and clears it */
+  rigDirty?: boolean
+  /** a gripper is commanded closed: its rig looks for cargo on every step, called or not */
+  gripsOn?: boolean
+  /** counts the times this part's rig wrote what the part reads back (its measured joints, what its grippers hold) */
+  feedbackRev?: number
+  /** {@link feedbackRev} as it stood when the inputs this part waits on were last found unchanged: equal, the rig has
+   *  written nothing since, and the read-back is not compared (SimWorld.tickBehaviors) */
+  calmRev?: number
+  /** what this part senses with, looked up once per change of the sensor and load-cell registries */
+  sense?: { rev: number; emitters: BeamEmitter[] | undefined; plain: boolean }
   /** conveyor surface entry (deck parts); absent for a joint-only rig behavior */
   entry?: Extract<ConveyorEntry, { kind: 'linear' }>
   /** All of this part's conveying-deck entries (a flat deck has one; a rig can have several, e.g. a curved
@@ -215,6 +240,9 @@ export interface BehaviorRecord {
   /** gripper held-state from the previous tick (true = actually carrying cargo), fed back as
    *  ctx.measured.grips so a behavior can confirm a pick. Written in handleGrips; rig parts only. */
   heldGrips?: Record<string, boolean>
+  /** for each gripper holding cargo, how far its load reaches from the gripper along the gripper's X, either side (m):
+   *  what a clamp's pads close to (the robot controller's grip joint). Written in handleGrips; rig parts only. */
+  heldWidths?: Record<string, number>
   /** latest gripper open/close commands this step (rig), captured in tickBehaviors */
   grips?: Record<string, boolean>
   /** latest emissive lamp states this step (rig setEmissive/ctx.lamps), captured for the frame (render-only) */
@@ -230,6 +258,13 @@ export interface BehaviorRecord {
   /** latest sensor-beam results this step (beam link name → nearest-cargo hit), captured in tickBehaviors
    *  for the frame: the same castBeam output handed to the behavior as ctx.sense */
   beamHits?: Record<string, FrameBeamHit>
+  /** the same readings in the order of the part's emitters: each is replaced only when its beam reads something new */
+  beamList?: FrameBeamHit[]
+  /** every beam read clear at its full range on the last cast, so a step with nothing near them casts none
+   *  (SensorRegistry.nothingNear) */
+  beamsClear?: boolean
+  /** the floor box the part's beams lie in, with the emitters it was measured from (SensorRegistry.nothingNear) */
+  beamBounds?: BeamBounds
   /** the cargo body each beam hit this step, for the beams that hit one (ctx.markHit marks it); absent when none did */
   beamBoxes?: Record<string, LiveBox>
   /** latest free-form link pose overrides this step (rig setSubPose), captured in tickBehaviors */
@@ -237,8 +272,11 @@ export interface BehaviorRecord {
   /** a posable conveying array's copy speeds this tick (ctx.setSurfaceSpeed(speed, link, i)), by link; {} when the
    *  part has conveying copies and ran none, so the view stops their belts */
   copySpeeds?: Record<string, number[]>
-  /** latest PLC tags this script wrote this step (ctx.writeTag/writeNumber), captured for the frame */
-  tags?: Record<string, number | boolean>
+  /** the surface travel the host counts for the part, once it has asked (ctx.countTravel, travelCount.ts) */
+  travel?: TravelCount
+  /** latest PLC tags this script wrote this step (ctx.writeTag/writeNumber), captured for the frame. Written by
+   *  BehaviorBus.setPartTags only, which refuses a write outside the parts phase. */
+  readonly tags?: Record<string, number | boolean>
   /** set once the behavior has driven its base (ctx.drive) - the live root pos/fwd has moved off the saved
    *  scene pose, so the frame must emit a basePose for this part and RigDriver.drive must compose from it */
   mobile?: boolean
@@ -246,6 +284,10 @@ export interface BehaviorRecord {
    *  tick (no per-tick object churn). The runtime copies every field into its own persistent state, so it's
    *  safe to reuse / share references (b.pos, the tag tables) here. */
   input?: BehaviorInput
+  /** a reactive part's last inputs, and whether it is waiting for one to change (sim/partSleep.ts) */
+  sleep?: import('./partSleep').SleepState
+  /** where this part's conveyor entries are in the native facet table (ConveyorFacets.syncPart) */
+  facetSlots?: { rev: number; entries: ConveyorEntry[]; slots: number[] }
 }
 
 /**
@@ -271,17 +313,24 @@ export function behaviorRecord(handle: number, pos: [number, number, number], fw
     joints: init.joints,
     measuredJoints: undefined,
     heldGrips: undefined,
+    heldWidths: undefined,
     grips: undefined,
     lamps: undefined,
     values: undefined,
     displays: undefined,
     beamHits: undefined,
+    beamList: undefined,
+    beamsClear: undefined,
+    beamBounds: undefined,
     beamBoxes: undefined,
     subPoses: undefined,
     copySpeeds: undefined,
+    travel: undefined,
     tags: undefined,
     mobile: undefined,
     input: undefined,
+    sleep: undefined,
+    facetSlots: undefined,
   }
 }
 
@@ -324,7 +373,7 @@ export interface RigInstance {
    *  C-multigrab gripper holds every cargo body in its volume at once: a palletizer layer head lifting a formed
    *  layer, a fork carrying a pallet plus the stack on it. A tool no bigger than one load finds one body
    *  in its volume, so the ordinary path is a one-element list. */
-  grips: Map<string, { bodyId: number; offPos: Vec3; offQuat: Quat }[]>
+  grips: Map<string, { bodyId: number; offPos: Vec3; offQuat: Quat; reachX?: number }[]>
   /** grippers whose load was taken out of them (takeFromGripper) while still commanded closed. They stay open
    *  until the behavior opens them: without the latch a closed, empty gripper re-seeks every step and would
    *  re-grab the stack it just let fall before it had fallen at all. */
@@ -342,9 +391,9 @@ export interface RigInstance {
 /**
  * Identity of a part's physics-relevant fields; a change means rebuild the
  * part's bodies. `resolvedKey` (simResolvedKey) folds in every neighbour-derived
- * input the bodies depend on - side-guard openings, spur end extents, the
- * butted-belt deck-merge cluster, and the stair→platform structure cut - so a
- * conveyor's guard colliders / merged deck / a platform's cut deck rebuild when a
+ * input the bodies depend on - side-guard openings, spur end extents, merged guard runs
+ * and the stair→platform structure cut - so a
+ * conveyor's guard colliders / a platform's cut deck rebuild when a
  * neighbour butts/leaves or a stair snaps, even though its own pose/params are unchanged.
  *
  * A custom part also folds in its package's registration rev (this registry

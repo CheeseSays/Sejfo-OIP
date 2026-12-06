@@ -149,6 +149,7 @@ The primary ones:
 | occt-import-js (STEP import: Open CASCADE Technology compiled to WebAssembly, a lazy worker chunk) | LGPL-2.1 |
 | @huggingface/usd-web-viewer (USD import: a USD reader in Rust compiled to WebAssembly, a lazy worker chunk; its `THIRD_PARTY_LICENSES` lists the Rust crates inside) | MIT (the crates inside: each used under MIT) |
 | meshoptimizer simplifier (USD import's reduced detail, a lazy chunk; Copyright Arseny Kapoulkine) | MIT |
+| yaml (the YAML files a xacro robot description reads, a lazy chunk) | ISC |
 
 This list covers the primary redistributed runtime dependencies (the generated
 file has all of them); build-only tooling is not bundled into the shipped artifact.
@@ -172,7 +173,7 @@ from those files and lists them too.
 
 Monaco carries its own copy of DOMPurify (3.4.15 in monaco-editor 0.57). The build
 redirects Monaco's import of it to the npm `dompurify` package, which `package.json`
-pins to a patched version (3.4.16, GHSA-p98j-92pf-mc4p), so the sanitizer that ships
+pins to a patched version (its `//overrides-dompurify` note lists the advisories), so the sanitizer that ships
 is the pinned one and its license texts come with the npm package
 (`scripts/lib/monaco-dompurify.mjs`).
 `gltfpack` and `@gltf-transform/*`, which compress the models during
@@ -210,15 +211,16 @@ by messages and is fetched only when someone imports a STEP file.
 ### jolt-physics is a local fork, not the upstream package
 
 `jolt-physics` does not come from npm here. It is a local build, version
-**`1.1.0-oip.9`**, installed from `vendor/jolt-physics-1.1.0-oip.9.tgz` through a
+**`1.1.1-oip.14`**, installed from `vendor/jolt-physics-1.1.1-oip.14.tgz` through a
 `file:` dependency in `package.json`. No such version is published on npm.
 
 The vendored `package.json` names the version and the fork in its `description`, but
 keeps upstream's `repository` and `homepage` fields. Those point at
-<https://github.com/jrouwe/JoltPhysics.js>, which has no `1.1.0-oip.9` and none of the
+<https://github.com/jrouwe/JoltPhysics.js>, which has no `1.1.1-oip.14` and none of the
 changes listed here.
 
-**The fork's source is in this repository:** upstream's `1.1.0` tag plus the four patches
+**The fork's source is in this repository:** upstream commit `c43eabb` (Jolt 5.7.0, three
+commits after the `1.1.1` tag) plus the eight patches
 in `vendor/jolt-physics-src/`, which `node scripts/jolt-src.mjs <dir>` applies to a fresh
 upstream clone.
 
@@ -231,19 +233,21 @@ upstream clone.
   between them at runtime (`src/sim/worker.ts`, `src/sim/world.ts`). The live one is
   reported as `conveyorListener: 'native' | 'js' | 'none'`, and `?jsconveyor` forces
   the JS path. So the fork is detectable, and the app runs without it.
-- **What the four commits touch**, against upstream's `1.1.0` tag (523 insertions in
-  6 files):
-  `JoltJS.h` (+315, the listener and `BodySnapshot`, a batched reader for body positions
-  and rotations), `JoltJS.idl` (+20, the bindings that expose them to JavaScript),
-  `CMakeLists.txt` (+15/-2: sizes the thread pool to the machine, fixes a node worker
-  import, applies the patch), and a `patches/` directory that applies a
-  coupled-planar-friction patch to the Jolt C++ source the build pulls in. The shipped
+- **What the eight commits touch**, against that upstream commit (1533 insertions in
+  8 files):
+  `JoltJS.h` (+615, the listener, `ConveyorSeams`, which removes the edge between two conveyor bodies as Jolt does
+  inside one, and `BodySnapshot`, a batched reader for body positions
+  and rotations), `JoltJS.idl` (+31, the bindings that expose them to JavaScript),
+  `CMakeLists.txt` (+10/-1: sizes the thread pool to the machine, applies the patches), and a `patches/` directory that applies
+  three patches to the Jolt C++ source the build pulls in: coupled planar friction, friction at the center of
+  pressure (a body resting on several conveying surfaces is gripped by each in proportion to the weight it bears there),
+  and contact along parallel edges (two cylinders side by side touch along a line, not at one point of it). The shipped
   single-threaded builds are also compiled with SIMD, a build option rather than a source
   change (`vendor/README.md`).
 - **Rebuilding:** see [vendor/README.md](vendor/README.md). The `patches/README.md` that
-  the first patch adds explains the friction patch.
+  the first patch adds explains the three Jolt patches.
 - **Traceability:** the `-oip.N` suffix is applied when the tarball is packaged, and
-  the fork's own `package.json` reads `1.1.0`. So `-oip.9` does not name a commit of
+  the fork's own `package.json` reads `1.1.1`. So `-oip.14` does not name a commit of
   the fork.
 
 Only the built tarball lives here. MIT requires the copyright notice to travel with it,
@@ -274,10 +278,10 @@ shell's production dependency tree before packaging (`scripts/desktop-licenses.m
 under BSD-3-Clause, Apache-2.0, ISC, 0BSD, BlueOak-1.0.0, Python-2.0 and the Unlicense.
 Electron's own license and Chromium's (`LICENSE.electron.txt`, `LICENSES.chromium.html`)
 sit beside the executable. Electron (the version `apps/desktop/package-lock.json` pins,
-currently 42.11.10) includes Chromium's build of FFmpeg as
+currently 45.5.0) includes Chromium's build of FFmpeg as
 `ffmpeg.dll` / `libffmpeg.so`, which is LGPL-2.1-or-later. It is shipped unmodified, as
 Electron releases it; its source is Chromium's `third_party/ffmpeg` at the Chromium version
-that Electron release is built on (Chromium 148.0.7778.280 for Electron 42.11.10:
+that Electron release is built on (Chromium 156.0.8078.109 for Electron 45.5.0:
 <https://chromium.googlesource.com/chromium/third_party/ffmpeg/>, at the revision pinned by
 that Chromium's `DEPS`), and Electron publishes the matching binaries as the `ffmpeg-v<version>-*`
 assets of each release at <https://github.com/electron/electron/releases>. The desktop app
@@ -321,6 +325,7 @@ under the GPL, and nothing in the importing file would show it.
 | ffmpeg-static | GPL | Build-only devDependency; nothing it produces is linked into the bundle. |
 | [snap7](https://snap7.sourceforge.net/) (through [python-snap7](https://github.com/gijzelaerr/python-snap7) 2.x) | LGPL-3.0 (python-snap7: MIT) | Installed by hand into `.s7-loop/` (gitignored) and run as a **separate S7 server process** by `npm run s7-loop`. Never linked, never redistributed. |
 | libplctag's `ab_server` | MPL-2.0 OR LGPL-2.0-or-later | The upstream release's EtherNet/IP test simulator, fetched beside the library by `scripts/fetch-libplctag.mjs` and run as a **separate process** by the EtherNet/IP tests. electron-builder leaves it out of the installer. |
+| [Eclipse Mosquitto](https://mosquitto.org/) | EPL-2.0 OR EDL-1.0 | An MQTT broker and its command-line clients, from the machine's own install, run as **separate processes** by `e2e/verify-mqtt-electron.mjs` and `src/editor/links/mqttLive.test.ts`. Never linked, never redistributed. |
 
 Running a GPL program is unrestricted, and a GPL compiler's license does not reach what it compiles, so our
 exported ST stays ours.
@@ -337,8 +342,8 @@ corresponding source.
 
 No commercial vendor software (a vendor's IDE, PLC runtime or SCADA) is used to develop or test this
 project. Its external checks are open source: MATIEC, STruC++, the OpenPLC editor and runtime, the
-PLCopen TC6 schema, snap7 (an S7 server, for `npm run s7-loop`) and libplctag's `ab_server` (an
-EtherNet/IP test simulator). Nothing a vendor's software produced is committed or shipped.
+PLCopen TC6 schema, snap7 (an S7 server, for `npm run s7-loop`), libplctag's `ab_server` (an
+EtherNet/IP test simulator) and Mosquitto (an MQTT broker). Nothing a vendor's software produced is committed or shipped.
 
 The one vendor component the app itself uses is Beckhoff's `TcAdsDll.dll`, for the ADS link, and it is
 loaded at run time from the TwinCAT installation already on the user's PC, under that user's license (see

@@ -1,10 +1,6 @@
-/* ===== Keyboard shortcuts reference (ShortcutsOverlay) ===================== */
-/* Reuses the shared modal chrome (.author-backdrop / .author-dialog); only the
-   two-column key list below is its own. Rendered off core/keymap.ts, so the rows
+/* ===== Keyboard shortcuts list (settings/ShortcutsSection.tsx) ============= */
+/* The two-column key list in Settings > Keyboard. Rendered off core/keymap.ts, so the rows
    are however many bindings the table holds - it scrolls rather than paginates. */
-.shortcuts-dialog {
-  width: min(880px, 100%);
-}
 
 .shortcuts-groups {
   columns: 2;
@@ -61,7 +57,7 @@
   color: var(--text-dim);
 }
 
-.shortcuts-dialog kbd {
+.settings-window kbd {
   font: 11px/1 ui-monospace, 'Cascadia Mono', Consolas, monospace;
   background: var(--bg);
   border: 1px solid var(--line);

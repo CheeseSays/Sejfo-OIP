@@ -94,6 +94,11 @@ Predicates: `equals` / `notEquals` (BOOL/INT exact), `min` / `max` (numeric boun
 `"equals": {"tag": "Lane1Out"}`, `"min": {"probe": {...}}`. Tag names are the scene-level names, the same
 namespace the scene's ST program sees.
 
+A 64-bit integer (`LINT`, `ULINT`, `LWORD`) past 2^53 is written as its digits in quotes:
+`"equals": "117095789334888449"`. JSON reads the bare number as the nearest one a number holds, which is a
+different value, so `equals` and `notEquals` refuse a bare whole number that large. The other predicates take the
+quoted form too, and compare such values exactly. A range takes two plain numbers.
+
 An `eventually` over a window that starts with the run, and already holds on its first sample, passes with a
 warning: nothing had to happen for it to pass. A fresh output reads false and a sensor starts clear, so
 `"eventually": true, "tag": "Ready", "equals": false` is true before the line has done anything. Check the
@@ -330,7 +335,7 @@ reset with a box standing at the eye), or delete the fault from the test, and it
 ## The runner
 
 ```
-npm run test-project -- <project-folder> [--only <file-or-name>] [--trace <tag,tag,...|all>] [--cargo <t,t,...>] [--context <seconds>] [--json]
+npm run test-project -- <project-folder> [--only <file-or-name>] [--trace <tag,tag,...|all>] [--cargo <t,t,...>] [--context <seconds>] [--jobs <n>] [--json]
 ```
 
 | exit | meaning |
@@ -365,6 +370,20 @@ a tag that changes too often to read is cut to its first and last changes. `--tr
 lead-up of each failed check and the trace as one object, for an agent to read rather than scrape. This is how an
 agent that cannot look at a running scene sees what the program did.
 
+**Each test says how fast it ran**: `ran 720s in 72.8s, 9.9x real time (sim 45.3s, checks 27.1s, setup 0.4s)`, and
+`--json` carries the three times as `timing` per test, in milliseconds. `sim` is the physics steps and the program's
+scans, `checks` is reading each step's values and judging them, and `setup` is building the world and the program.
+A step's sample holds only the tags the checks and the trace read, each looked up where it is, once every checked
+tag has appeared. Before that, and for `--trace all`, it holds every tag of the line, which on a large line costs
+more than the step itself. A frame of the cargo is built only for a run with a probe, a jam or `--cargo`.
+
+**Tests that would take long run several at a time**, each on a worker thread that opens the folder again
+(scripts/lib/projectTestWorker.mjs). A worker takes about as long to open the folder as the command took to start,
+so with three tests or more the first runs alone, and the rest go to workers only when at its speed they would take
+more than twice that. `--jobs <n>` sets how many run at a time and skips the estimate; `--jobs 1` runs them one
+after another. Each test steps a world of its own, so its result is the same either way, and the report keeps the
+folder's order.
+
 `test-project` runs the project's tests: the specs `project.json` lists under `tests`, plus every `tests/*.test.json`
 it does not list (all of them, when it lists none). Per test: load the project (same codec + part baking
 as `validate-project`), then `runProjectTest(Jolt, project, spec)` builds a `SimWorld`, compiles the
@@ -377,7 +396,8 @@ the checks. Exit codes as in the table above. Same vite-`ssrLoadModule` shape as
 `SimWorld` itself casts sensor beams (`world.ts` tickBehaviors) and lets each part write its
 detections/state as tags, so it runs headless, and the runner wires:
 
-- **part → PLC:** `world.frame().tags` (every part's writes) flattened into the ST program's inputs;
+- **part → PLC:** `world.behaviorTagWrites()` (every part's writes, in the order Play's scan reads them) as the ST
+  program's inputs;
 - **PLC → part:** the ST outputs (plus scheduled test `inputs`) pushed via `setBehaviorInputTags`;
 - **checks** sample the union of part tags + the PLC's own variables (`link.watch`) + the test
   stimulus, so a check can assert on a sensor detection, a conveyor's running flag, or an ST coil
@@ -500,7 +520,14 @@ is not installable in a standalone repo.
 ## In the app
 
 The editor runs a project's tests in place: run all, red/green per check (`sim.runTests`,
-`TestResultsOverlay.tsx`).
+`TestResultsOverlay.tsx`). The agent's `run_test` uses the same run.
+
+They run in a worker of their own (`projectTests.worker.ts`), started for the run and ended with it, so the editor
+stays live while a long test steps. The worker gets a copy of the project, with every part the page has registered
+that the project does not hold itself, since a worker starts with no parts. Where a worker cannot start, the tests
+run on the page (`projectTestsLoop.ts`, the loop the worker runs), which blocks it for each test.
+Closing the overlay stops the run: its worker is ended in the middle of the test it is on (`runProjectTests`'
+`signal`). `verify-project-tests-ui.mjs` checks that the worker ran, and that closing ends it.
 
 ## Not building
 

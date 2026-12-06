@@ -5,8 +5,18 @@
 // The runner that produces those samples by stepping SimWorld + the ST engine lives in the editor
 // layer, the only one that can import both sim and plc (editor/project/projectTestRunner.ts).
 
-/** A tag value a check can assert on. Behavior/PLC tags are booleans or numbers. */
+import { isWideDigits } from '../watchTable'
+
+/** A value a spec states: an input, a fault, a literal a check compares against. */
 export type TestValue = number | boolean
+
+/** A value a sample holds for a tag. A 64-bit integer past 2^53 is its decimal digits (core/watchTable.ts
+ *  `wideValue`), and a STRING variable is its text, so a sample can hold a string where a spec cannot state one. */
+export type SampleValue = TestValue | string
+
+/** A 64-bit integer past 2^53 as a check states it: its decimal digits in quotes ("117095789334888449"). JSON reads
+ *  the bare number as the nearest one a number holds, which is a different value. */
+export type WideLiteral = string
 
 /** A scheduled stimulus: set `tag` to `value` at simulated time `at` (persists until re-set). */
 export interface TestInput {
@@ -259,11 +269,12 @@ export interface TestCheck {
   until?: number // window end for `always` / `eventually` (default: the run's end)
   within?: number // the older spelling of `until`, for `eventually` only
   // predicate (exactly one)
-  equals?: TestValue | TestOperand
-  notEquals?: TestValue | TestOperand
-  min?: number | TestOperand
-  max?: number | TestOperand
-  near?: number | TestOperand
+  // a literal may be a 64-bit integer past 2^53 as quoted digits ({@link WideLiteral})
+  equals?: TestValue | WideLiteral | TestOperand
+  notEquals?: TestValue | WideLiteral | TestOperand
+  min?: number | WideLiteral | TestOperand
+  max?: number | WideLiteral | TestOperand
+  near?: number | WideLiteral | TestOperand
   tolerance?: number // modifier for `near` (defaults to 0)
 }
 
@@ -310,6 +321,22 @@ const SOURCE_KEYS = ['tag', 'probe'] as const
 const PROBE_KINDS = ['count', 'pose', 'joint', 'lamp', 'passed', 'square'] as const
 const FAULT_KINDS: readonly FaultKind[] = ['sensorStuck', 'actuatorDead', 'commsLoss', 'jam']
 const POSE_AXES: readonly PoseAxis[] = ['x', 'y', 'z', 'yaw']
+const SPEC_KEYS = ['name', 'duration', 'scanMs', 'scene', 'inputs', 'faults', 'checks'] as const
+const INPUT_KEYS = ['at', 'tag', 'value'] as const
+const FAULT_KEYS = ['at', 'until', 'kind', 'part', 'zone', 'value', 'inputs', 'outputs', 'statusTag'] as const
+const CHECK_KEYS = [...SOURCE_KEYS, ...TEMPORAL_KEYS, 'from', 'until', 'within', ...PREDICATE_KEYS, 'tolerance'] as const
+
+/**
+ * Refuse the keys of `o` that the format does not have. A misspelled key otherwise reads as absent, and the test
+ * runs without what it was meant to say: `untill` leaves a deadline open to the end of the run.
+ */
+function refuseUnknownKeys(o: Record<string, unknown>, known: readonly string[], at: string, errors: string[]): boolean {
+  const before = errors.length
+  for (const k of Object.keys(o)) {
+    if (!known.includes(k)) errors.push(`${at === '' ? k : `${at}.${k}`} is not a key ${at === '' ? 'of a test' : 'here'} (${known.join('/')})`)
+  }
+  return errors.length === before
+}
 
 /**
  * The sample-table key a probe check's value is stored under. NUL-prefixed so it can never collide with
@@ -342,6 +369,11 @@ export function describeProbe(p: TestProbe): string {
 /** Is a predicate's right-hand side another tag or a probe, rather than a literal? */
 export function isOperand(v: unknown): v is TestOperand {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/** What to add to a refused literal that came in quotes: the one thing quotes are for. */
+function quoted(v: unknown): string {
+  return typeof v === 'string' ? ' (only a 64-bit integer past 2^53 goes in quotes, as its digits: "117095789334888449")' : ''
 }
 
 function isValue(v: unknown): v is TestValue {
@@ -389,6 +421,8 @@ function validateProbe(raw: unknown, path: string, errors: string[]): TestProbe 
     errors.push(`${path} must have exactly one of ${PROBE_KINDS.join('/')}`)
     return undefined
   }
+  // a filter beside the probe and not inside it (`zone` one level too high) would be dropped
+  if (!refuseUnknownKeys(p, PROBE_KINDS, path, errors)) return undefined
 
   if (kinds[0] === 'count' || kinds[0] === 'passed' || kinds[0] === 'square') {
     const kind = kinds[0]
@@ -472,7 +506,7 @@ function validateProbe(raw: unknown, path: string, errors: string[]): TestProbe 
       return undefined
     }
     const j = jo as Record<string, unknown>
-    let jok = true
+    let jok = refuseUnknownKeys(j, ['part', 'joint'], `${path}.joint`, errors)
     if (typeof j.part !== 'string' || j.part === '') {
       errors.push(`${path}.joint.part must be a non-empty part id`)
       jok = false
@@ -491,7 +525,7 @@ function validateProbe(raw: unknown, path: string, errors: string[]): TestProbe 
       return undefined
     }
     const l = lo as Record<string, unknown>
-    let lok = true
+    let lok = refuseUnknownKeys(l, ['part', 'lamp'], `${path}.lamp`, errors)
     if (typeof l.part !== 'string' || l.part === '') {
       errors.push(`${path}.lamp.part must be a non-empty part id`)
       lok = false
@@ -509,7 +543,7 @@ function validateProbe(raw: unknown, path: string, errors: string[]): TestProbe 
     return undefined
   }
   const f = po as Record<string, unknown>
-  let ok = true
+  let ok = refuseUnknownKeys(f, ['part', 'axis'], `${path}.pose`, errors)
   if (typeof f.part !== 'string' || f.part === '') {
     errors.push(`${path}.pose.part must be a non-empty part id`)
     ok = false
@@ -550,9 +584,10 @@ function checkPredicateTypes(at: string, pk: PredicateKey, probe: TestProbe | un
   const numeric = pk === 'min' || pk === 'max' || pk === 'near'
   if (src === 'bool' && (numeric || other === 'number')) {
     errors.push(`${at} must use equals: true or false (or notEquals) - ${describeProbe(probe!)} yields lit / dark, not a number`)
-  } else if (numeric && other === 'bool') {
+  } else if (numeric && operand && other === 'bool') {
     errors.push(`${at}.${pk} compares with ${describeProbe((operand as { probe: TestProbe }).probe)}, which yields lit / dark, not a number`)
-  } else if (src === 'number' && other === 'bool') {
+  } else if (!numeric && src === 'number' && other === 'bool') {
+    // a boolean literal for min/max/near already has its "must be a number" error
     errors.push(
       operand
         ? `${at}.${pk} compares a count/coordinate with ${describeProbe((operand as { probe: TestProbe }).probe)}, which yields lit / dark`
@@ -616,6 +651,9 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
     return { ok: false, errors: ['test must be a JSON object'] }
   }
   const d = data as Record<string, unknown>
+  refuseUnknownKeys(d, SPEC_KEYS, '', errors)
+  // a stimulus at or after the end of the run never happens, and the checks would then judge a run without it
+  const duration = typeof d.duration === 'number' ? d.duration : Infinity
 
   if (typeof d.duration !== 'number' || !(d.duration > 0)) errors.push('duration must be a positive number of seconds')
   if (d.scene !== undefined && typeof d.scene !== 'string') errors.push('scene must be a scene id string')
@@ -627,7 +665,9 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
     else
       d.inputs.forEach((raw, i) => {
         const r = raw as Record<string, unknown>
+        if (typeof r === 'object' && r !== null) refuseUnknownKeys(r, INPUT_KEYS, `inputs[${i}]`, errors)
         if (typeof r?.at !== 'number' || r.at < 0) errors.push(`inputs[${i}].at must be a time ≥ 0`)
+        else if (r.at >= duration) errors.push(`inputs[${i}].at (${r.at}s) is not before the end of the run (duration ${duration}s)`)
         if (typeof r?.tag !== 'string' || r.tag === '') errors.push(`inputs[${i}].tag must be a non-empty string`)
         if (!isValue(r?.value)) errors.push(`inputs[${i}].value must be a boolean or finite number`)
         if (errors.length === 0) inputs.push({ at: r.at as number, tag: r.tag as string, value: r.value as TestValue })
@@ -646,7 +686,9 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
         }
         const r = raw as Record<string, unknown>
         const before = errors.length
+        refuseUnknownKeys(r, FAULT_KEYS, at, errors)
         if (typeof r.at !== 'number' || !(r.at >= 0)) errors.push(`${at}.at must be a time ≥ 0`)
+        else if (r.at >= duration) errors.push(`${at}.at (${r.at}s) is not before the end of the run (duration ${duration}s)`)
         if (r.until !== undefined && (typeof r.until !== 'number' || typeof r.at !== 'number' || !(r.until > r.at))) {
           errors.push(`${at}.until must be a time after at (when the fault clears)`)
         }
@@ -702,6 +744,7 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
   d.checks.forEach((raw, i) => {
     const c = raw as Record<string, unknown>
     const at = `checks[${i}]`
+    if (typeof c === 'object' && c !== null) refuseUnknownKeys(c, CHECK_KEYS, at, errors)
     // source: a tag or a world probe, never both, since everything downstream reads one value per step.
     const sources = SOURCE_KEYS.filter((k) => c?.[k] !== undefined)
     if (sources.length !== 1) errors.push(`${at} must have exactly one of ${SOURCE_KEYS.join('/')}`)
@@ -711,7 +754,7 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
     if (temporal.length !== 1) errors.push(`${at} must have exactly one of ${TEMPORAL_KEYS.join('/')}`)
     if (c?.at !== undefined && (typeof c.at !== 'number' || c.at < 0)) errors.push(`${at}.at must be a time ≥ 0`)
     if (c?.within !== undefined && (typeof c.within !== 'number' || c.within <= 0)) errors.push(`${at}.within must be a positive time`)
-    validateWindow(c, at, typeof d.duration === 'number' ? d.duration : Infinity, errors)
+    validateWindow(c, at, duration, errors)
     const given = PREDICATE_KEYS.filter((k) => c?.[k] !== undefined)
     // a range is `min` and `max` together, both numbers: checked here and then judged as one predicate
     const range = given.length === 2 && given.includes('min') && given.includes('max')
@@ -727,9 +770,13 @@ export function validateTestSpec(data: unknown): { ok: true; spec: TestSpec } | 
     if (pk !== undefined) {
       const rhs = c[pk]
       if (isOperand(rhs)) operand = validateOperand(rhs, `${at}.${pk}`, errors)
-      else if (pk === 'equals' || pk === 'notEquals') {
-        if (!isValue(rhs)) errors.push(`${at}.${pk} must be a boolean, a finite number, or {"tag": ...} / {"probe": ...}`)
-      } else if (typeof rhs !== 'number' || !Number.isFinite(rhs)) errors.push(`${at}.${pk} must be a number, or {"tag": ...} / {"probe": ...}`)
+      else if (typeof rhs === 'string' && isWideDigits(rhs)) {
+        // a 64-bit integer past 2^53, as its digits
+      } else if (pk === 'equals' || pk === 'notEquals') {
+        if (!isValue(rhs)) errors.push(`${at}.${pk} must be a boolean, a finite number, or {"tag": ...} / {"probe": ...}${quoted(rhs)}`)
+        // read from JSON it is already the nearest number, so the digits the author wrote are gone
+        else if (typeof rhs === 'number' && Number.isInteger(rhs) && !Number.isSafeInteger(rhs)) errors.push(`${at}.${pk} is a whole number past 2^53, which a JSON number does not hold exactly: write a 64-bit integer as its digits in quotes ("117095789334888449"), and compare a REAL with near`)
+      } else if (typeof rhs !== 'number' || !Number.isFinite(rhs)) errors.push(`${at}.${pk} must be a number, or {"tag": ...} / {"probe": ...}${quoted(rhs)}`)
     }
     if (c?.tolerance !== undefined && (typeof c.tolerance !== 'number' || !(c.tolerance >= 0))) errors.push(`${at}.tolerance must be a number ≥ 0`)
     // A probe yields a count or a coordinate (a lamp: a BOOL), so a predicate of the other type can never hold.
@@ -760,7 +807,7 @@ interface Predicate {
   lo?: number
   hi?: number
   /** the literal right-hand side, when it is one */
-  literal?: TestValue
+  literal?: SampleValue
   /** the sample-table key of the right-hand side, when it is another tag or a probe */
   key?: string
   /** how the right-hand side reads in messages: `3`, `Lane1Out`, `passed(zone …)` */
@@ -787,25 +834,51 @@ function predicateOf(check: TestCheck, index: number): Predicate {
 }
 
 /** Evaluate a predicate: the observed value against the right-hand side read at the same step. */
-function predicateHolds(p: Predicate, value: TestValue, rhs: TestValue): boolean {
+function predicateHolds(p: Predicate, value: SampleValue, rhs: SampleValue): boolean {
   switch (p.op) {
     case 'equals':
-      return value === rhs
+      return sameValue(value, rhs)
     case 'notEquals':
-      return value !== rhs
+      return !sameValue(value, rhs)
     case 'min':
-      return typeof value === 'number' && typeof rhs === 'number' && value >= rhs
-    case 'max':
-      return typeof value === 'number' && typeof rhs === 'number' && value <= rhs
-    case 'near':
-      return typeof value === 'number' && typeof rhs === 'number' && Math.abs(value - rhs) <= p.tolerance
-    case 'range':
-      return typeof value === 'number' && value >= p.lo! && value <= p.hi!
+    case 'max': {
+      const d = difference(value, rhs)
+      return d !== undefined && (p.op === 'min' ? d >= 0 : d <= 0)
+    }
+    case 'near': {
+      const d = difference(value, rhs)
+      return d !== undefined && Math.abs(d) <= p.tolerance
+    }
+    case 'range': {
+      const lo = difference(value, p.lo!)
+      const hi = difference(value, p.hi!)
+      return lo !== undefined && hi !== undefined && lo >= 0 && hi <= 0
+    }
   }
 }
 
+/** Whether two values are the same. A 64-bit integer is a number up to 2^53 and its digits past it, and a check may
+ *  state either in digits, so one in digits is compared by value. */
+function sameValue(a: SampleValue, b: SampleValue): boolean {
+  return a === b || ((isWideDigits(a) || isWideDigits(b)) && difference(a, b) === 0)
+}
+
+/**
+ * `a - b` for two values that are numbers, or undefined when either is not one (a BOOL, a STRING's text). A 64-bit
+ * integer past 2^53 is held as its digits, and two of those can differ by less than a number resolves, so whole
+ * numbers are subtracted exactly.
+ */
+function difference(a: SampleValue, b: SampleValue): number | undefined {
+  const whole = (v: SampleValue): boolean => (typeof v === 'number' ? Number.isInteger(v) : isWideDigits(v))
+  if ((isWideDigits(a) || isWideDigits(b)) && whole(a) && whole(b)) return Number(BigInt(a) - BigInt(b))
+  const n = (v: SampleValue): number | undefined => (typeof v === 'number' ? v : isWideDigits(v) ? Number(v) : undefined)
+  const x = n(a)
+  const y = n(b)
+  return x === undefined || y === undefined ? undefined : x - y
+}
+
 /** `= 3`, `≥ Lane1Out`, `≈ 1.2 (±0.05)`; with `rhs`, an operand's value at that moment too: `= Lane1Out (8)`. */
-function describePredicate(p: Predicate, rhs?: TestValue): string {
+function describePredicate(p: Predicate, rhs?: SampleValue): string {
   const side = p.key !== undefined && rhs !== undefined ? `${p.label} (${rhs})` : p.label
   return `${PRED_SYMBOL[p.op]} ${side}${p.op === 'near' ? ` (±${p.tolerance})` : ''}`
 }
@@ -882,6 +955,11 @@ export class TestEvaluator {
   private readonly seenTags = new Set<string>()
   /** the time of the run's first sample, once there is one */
   private firstTime: number | null = null
+  /** The sample-table keys the checks read, each once: a check's tag or probe, and a right-hand tag or probe. */
+  readonly reads: readonly string[]
+  /** per check: whether its source, and its right-hand side, is a tag (not a probe or a literal) */
+  private readonly tagSides: { source: boolean; operand: boolean }[]
+  private namesNeeded: boolean
 
   constructor(private readonly spec: TestSpec) {
     this.duration = spec.duration
@@ -889,6 +967,10 @@ export class TestEvaluator {
     this.labels = spec.checks.map((c) => (c.probe ? describeProbe(c.probe) : (c.tag ?? '(no source)')))
     this.nouns = spec.checks.map((c) => (c.probe ? `probe ${describeProbe(c.probe)}` : `tag "${c.tag}"`))
     this.preds = spec.checks.map((c, i) => predicateOf(c, i))
+    this.reads = [...new Set([...this.keys, ...this.preds.flatMap((p) => (p.key !== undefined ? [p.key] : []))])]
+    this.tagSides = spec.checks.map((c, i) => ({ source: !c.probe, operand: this.preds[i]!.key !== undefined && this.preds[i]!.key !== operandProbeKey(i) }))
+    // nothing has appeared yet, so any tag a check names is still to come
+    this.namesNeeded = this.tagSides.some((s) => s.source || s.operand)
     this.windows = spec.checks.map((c) => windowOf(c, spec.duration))
     this.states = this.preds.map((p) => ({
       sawTag: false,
@@ -904,10 +986,23 @@ export class TestEvaluator {
     }))
   }
 
-  /** Feed one sampled step: the sim time and the flat value table observed after that step. */
-  sample(time: number, tags: Readonly<Record<string, TestValue>>): void {
-    for (const key of Object.keys(tags)) {
-      if (key.charCodeAt(0) !== 0) this.seenTags.add(key) // NUL-prefixed keys are probe bookkeeping
+  /**
+   * Whether a sample must hold every tag of its step, and not only the keys in {@link reads}. True until each tag a
+   * check names has appeared: a tag that never appears fails with the names the run did publish ({@link whyNoTag}),
+   * which are collected from the samples. Once every one has appeared no message lists them, and a sample of the
+   * keys in `reads` gives the same verdict.
+   */
+  get needsNames(): boolean {
+    return this.namesNeeded
+  }
+
+  /** Feed one sampled step: the sim time and the flat value table observed after that step ({@link needsNames}
+   *  says how much of it). */
+  sample(time: number, tags: Readonly<Record<string, SampleValue>>): void {
+    if (this.namesNeeded) {
+      for (const key of Object.keys(tags)) {
+        if (key.charCodeAt(0) !== 0) this.seenTags.add(key) // NUL-prefixed keys are probe bookkeeping
+      }
     }
     this.firstTime ??= time
     this.spec.checks.forEach((check, i) => {
@@ -965,6 +1060,7 @@ export class TestEvaluator {
         return
       }
     })
+    if (this.namesNeeded) this.namesNeeded = this.tagSides.some((s, i) => (s.source && !this.states[i]!.sawTag) || (s.operand && !this.states[i]!.sawOperand))
   }
 
   /**
@@ -1056,8 +1152,8 @@ export class TestEvaluator {
 export interface TagTrace {
   tag: string
   /** the value at the start of the window (absent: the tag did not exist yet) */
-  start?: TestValue
-  changes: { t: number; v: TestValue }[]
+  start?: SampleValue
+  changes: { t: number; v: SampleValue }[]
 }
 
 /** A stretch of the run to record: [from, to] in sim seconds. */
@@ -1072,22 +1168,23 @@ export interface TraceWindow {
  * is its `start`, so a tag that did not move in the window still says what it was.
  */
 export class TraceRecorder {
-  private readonly last = new Map<string, TestValue>()
+  private readonly last = new Map<string, SampleValue>()
   private readonly traces: Map<string, TagTrace>[]
-  private readonly want: ReadonlySet<string> | null
+  /** The tags it keeps, or null for every one: all of a sample that it reads. */
+  readonly tags: ReadonlySet<string> | null
 
   constructor(
     tags: readonly string[] | 'all',
     private readonly windows: readonly TraceWindow[] = [{ from: 0, to: Infinity }],
   ) {
-    this.want = tags === 'all' ? null : new Set(tags)
+    this.tags = tags === 'all' ? null : new Set(tags)
     this.traces = windows.map(() => new Map())
   }
 
-  sample(time: number, tags: Readonly<Record<string, TestValue>>): void {
+  sample(time: number, tags: Readonly<Record<string, SampleValue>>): void {
     for (const key of Object.keys(tags)) {
       if (key.charCodeAt(0) === 0) continue // probe bookkeeping, not a tag anyone can name
-      if (this.want && !this.want.has(key)) continue
+      if (this.tags && !this.tags.has(key)) continue
       const v = tags[key]!
       const before = this.last.get(key)
       this.windows.forEach((w, k) => {
@@ -1115,8 +1212,9 @@ export class TraceRecorder {
 /** A trace as lines of text, for a terminal or a log: `Stop  FALSE -> 3.100s TRUE`. A tag that changes too often to
  *  read (an encoder, a position) is cut to its first and last few changes, with the count between. */
 export function formatTrace(traces: readonly TagTrace[], maxChanges = 8): string[] {
-  const show = (v: TestValue): string => (typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(6))))
-  const at = (c: { t: number; v: TestValue }): string => `${c.t.toFixed(3)}s ${show(c.v)}`
+  // a string is a 64-bit integer's digits or a STRING's text, shown as it is
+  const show = (v: SampleValue): string => (typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : typeof v === 'string' || Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(6))))
+  const at = (c: { t: number; v: SampleValue }): string => `${c.t.toFixed(3)}s ${show(c.v)}`
   const width = Math.max(0, ...traces.map((t) => t.tag.length))
   return traces.map((t) => {
     const head = t.start === undefined ? '(none)' : show(t.start)

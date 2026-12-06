@@ -86,6 +86,22 @@ export class BehaviorBus {
     return this.drivenTags
   }
 
+  // Whether a part's tags may be written: only while the parts run (SimWorld.step). The scans for the next step
+  // are asked for when the parts have run (sim/plcThread.ts), so a tag written later in the step would reach a
+  // controller on its own worker a step late, and one on this worker on time.
+  private partsRunning = false
+
+  /** The parts phase of a step begins (true) or has ended (false). */
+  partsPhase(running: boolean): void {
+    this.partsRunning = running
+  }
+
+  /** part→PLC: hold the tags a part wrote on its call. Refused outside the parts phase. */
+  setPartTags(b: BehaviorRecord, tags: Record<string, number | boolean>): void {
+    if (!this.partsRunning) throw new Error("a part's tags are written in the parts phase of a step only (src/plc/DEVICE-IO.md, the program scans on a worker of its own)")
+    ;(b as { tags?: Record<string, number | boolean> }).tags = tags
+  }
+
   /** part→PLC: the tags behaviors wrote on the last step, flattened across parts in attach order, last wins,
    *  partId-gated (SimWorld.behaviorTagWrites) */
   tagWrites(): Record<string, number | boolean> {
@@ -94,9 +110,24 @@ export class BehaviorBus {
     return flat
   }
 
+  /** {@link tagWrites}, one write at a time and in the same order, with no table built: a later write of a tag is
+   *  the one that counts, as there. For a reader that keeps them elsewhere (sim/plcThread.ts). */
+  eachTagWrite(put: (name: string, value: number | boolean) => void): void {
+    for (const b of this.behaviors) {
+      if (!b.partId || !b.tags) continue
+      const tags = b.tags
+      for (const k in tags) put(k, tags[k]!)
+    }
+  }
+
   /** C-interaction: register a "use" on a part; wasUsed reads true for it on the next tick */
   use(partId: string): void {
     this.pendingUse.add(partId)
+  }
+
+  /** was any part clicked for this tick? */
+  get anyUse(): boolean {
+    return this.pendingUse.size > 0
   }
 
   wasUsed(partId: string): boolean {
@@ -132,8 +163,13 @@ export class BehaviorBus {
 
   /** destroy these behavior instances and drop their records (their part is rebuilt or deleted) */
   remove(recs: readonly BehaviorRecord[]): void {
-    const gone = new Set(recs)
     for (const b of recs) behavior.destroy(b.handle)
+    this.detach(recs)
+  }
+
+  /** drop these records and leave their instances alive, for a part rebuilt at a new pose to take again */
+  detach(recs: readonly BehaviorRecord[]): void {
+    const gone = new Set(recs)
     let n = 0
     for (const b of this.behaviors) if (!gone.has(b)) this.behaviors[n++] = b
     this.behaviors.length = n

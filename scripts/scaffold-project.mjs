@@ -101,7 +101,8 @@ values, so a change to the PLC program or the parts is caught automatically. Run
   - temporal: \`"at": t\` (sample once), \`"always": true\` (must hold), \`"eventually": true\` (must hold
     at some point); \`always\` / \`eventually\` take an optional window \`"from": t1, "until": t2\`.
   - predicate: \`"equals"\` / \`"notEquals"\` (bool/int), \`"min"\`/\`"max"\` (numbers), \`"near"\` + \`"tolerance"\`
-    (reals), against a value or another tag / probe: \`"equals": { "tag": "SinkCount" }\`.
+    (reals), against a value or another tag / probe: \`"equals": { "tag": "SinkCount" }\`. A 64-bit
+    integer past 2^53 is written as its digits in quotes: \`"equals": "117095789334888449"\`.
 
 ## Asserting on the world, not just the tags
 

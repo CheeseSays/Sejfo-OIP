@@ -48,7 +48,7 @@ VAR
   Shifted    : R_TRIG;
   layerDone  : BOOL;
 
-  Step       : INT;
+  ArmStep    : INT;
   OutStep    : INT := 100;
   Moving     : BOOL;
   Started    : BOOL;
@@ -157,11 +157,11 @@ TurnSettle(IN := OutStep = 115, PT := T#1200ms);
 LoadLeft(CLK := LoadOut);
 
 IF safe THEN
-  CASE Step OF
+  CASE ArmStep OF
     0:  picking := FALSE;
         IF layerDone AND NOT palletFull THEN
           placeIdx := layerIdx;
-          ArmCmd := 1; ArmExec := TRUE; Moving := TRUE; Started := FALSE; picking := TRUE; Step := 10;
+          ArmCmd := 1; ArmExec := TRUE; Moving := TRUE; Started := FALSE; picking := TRUE; ArmStep := 10;
         END_IF;
     10: IF NOT Moving THEN
           rowPhase := 0;
@@ -170,17 +170,17 @@ IF safe THEN
           picking := FALSE;
           layerIdx := layerIdx + 1;
           IF layerIdx >= ${COURSES} THEN layerIdx := 0; END_IF;
-          ArmCmd := placeIdx + 2; ArmExec := TRUE; Moving := TRUE; Started := FALSE; Step := 20;
+          ArmCmd := placeIdx + 2; ArmExec := TRUE; Moving := TRUE; Started := FALSE; ArmStep := 20;
         END_IF;
     20: IF NOT Moving THEN
           IF placeIdx >= ${COURSES - 1} THEN
             IF OutStep = 0 THEN
               palletFull := TRUE;
               OutStep := 100;
-              Step := 0;
+              ArmStep := 0;
             END_IF;
           ELSE
-            Step := 0;
+            ArmStep := 0;
           END_IF;
         END_IF;
   END_CASE;
@@ -221,7 +221,7 @@ Truck(Enable := safe, Idle := RackIdle, Grant := TRUE,
       WayOut := ${RACK_WAYS.out}, WayMid := ${RACK_WAYS.mid}, WayIn := ${RACK_WAYS.in},
       DropBase := ${RACK_BAY_BASE}, Slots := ${RACK_SLOTS});
 RackCmd := Truck.Cmd; RackExec := Truck.Exec; RackFork := Truck.Fork;
-TruckStep := Truck.Step; TruckSlot := Truck.Slot; TruckDone := Truck.Done;
+TruckStep := Truck.TripStep; TruckSlot := Truck.Slot; TruckDone := Truck.Done;
 
 MagEmpty(IN := (MagLevel = 0) AND NOT PalletReady, PT := T#1000ms);
 Supply(Enable := safe, Idle := SupplyIdle, Grant := TRUE,
@@ -230,7 +230,7 @@ Supply(Enable := safe, Idle := SupplyIdle, Grant := TRUE,
        WayOut := 0, WayMid := 0, WayIn := 0,
        DropBase := ${SUPPLY.dropBase}, Slots := ${SUPPLY.slots});
 SupplyCmd := Supply.Cmd; SupplyExec := Supply.Exec; SupplyFork := Supply.Fork;
-S3Step := Supply.Step; S3Slot := Supply.Slot; S3Done := Supply.Done;
+S3Step := Supply.TripStep; S3Slot := Supply.Slot; S3Done := Supply.Done;
 
 IF safe AND NOT picking THEN
   Infeed := InfeedSpeed;
@@ -303,7 +303,7 @@ VAR_OUTPUT
   Exec : BOOL;
   Fork : BOOL;
   Want : BOOL;
-  Step : INT;
+  TripStep : INT;
   Slot : INT;
   Done : BOOL;
 END_VAR
@@ -328,11 +328,11 @@ LADDER
   |Moving| |Started| (R Exec);
   |Moving| |Started| |Idle| (R Moving);
   (* the forks take their time at the pick and at the drop *)
-  EQ(IN1 := Step, IN2 := 20, OUT) |Enable| |/Moving| Lift(IN, PT := T#600ms);
-  EQ(IN1 := Step, IN2 := 30, OUT) |Enable| |/Moving| Drop(IN, PT := T#600ms);
+  EQ(IN1 := TripStep, IN2 := 20, OUT) |Enable| |/Moving| Lift(IN, PT := T#600ms);
+  EQ(IN1 := TripStep, IN2 := 30, OUT) |Enable| |/Moving| Drop(IN, PT := T#600ms);
   (* no move to send unless a step sends one; every step tests the step as the scan found it *)
   MOVE(IN := -1, OUT => Send);
-  MOVE(IN := Step, OUT => stepNow);
+  MOVE(IN := TripStep, OUT => stepNow);
   LT(IN1 := wi, IN2 := WayOut, OUT) (moreOut);
   LT(IN1 := wi, IN2 := WayMid, OUT) (moreMid);
   LT(IN1 := wi, IN2 := WayIn, OUT) (moreIn);
@@ -343,33 +343,33 @@ LADDER
   MUL(IN1 := Slot, IN2 := PickStride, OUT => pk);
   ADD(IN1 := pk, IN2 := PickBase, OUT => pk);
   (* 0: a full lane asks for the aisle *)
-  EQ(IN1 := stepNow, IN2 := 0, OUT) |Enable| |Request| |Idle| |/Done| MOVE(IN := 5, OUT => Step) (S Want);
+  EQ(IN1 := stepNow, IN2 := 0, OUT) |Enable| |Request| |Idle| |/Done| MOVE(IN := 5, OUT => TripStep) (S Want);
   (* 5-6: the aisle is granted: out along the way, a row at a time *)
-  EQ(IN1 := stepNow, IN2 := 5, OUT) |Enable| |Grant| MOVE(IN := 0, OUT => wi) MOVE(IN := 6, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 5, OUT) |Enable| |Grant| MOVE(IN := 0, OUT => wi) MOVE(IN := 6, OUT => TripStep);
   EQ(IN1 := stepNow, IN2 := 6, OUT) |Enable| |/Moving| |moreOut| ADD(IN1 := WayBase, IN2 := wi, OUT => Send) ADD(IN1 := wi, IN2 := 1, OUT => wi);
-  EQ(IN1 := stepNow, IN2 := 6, OUT) |Enable| |/Moving| |/moreOut| MOVE(IN := pk, OUT => Send) MOVE(IN := 12, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 6, OUT) |Enable| |/Moving| |/moreOut| MOVE(IN := pk, OUT => Send) MOVE(IN := 12, OUT => TripStep);
   (* 12-16: into the pick *)
-  EQ(IN1 := stepNow, IN2 := 12, OUT) |Enable| |/Moving| ADD(IN1 := pk, IN2 := 1, OUT => Send) MOVE(IN := 14, OUT => Step);
-  EQ(IN1 := stepNow, IN2 := 14, OUT) |Enable| |/Moving| ADD(IN1 := pk, IN2 := 2, OUT => Send) MOVE(IN := 16, OUT => Step);
-  EQ(IN1 := stepNow, IN2 := 16, OUT) |Enable| |/Moving| ADD(IN1 := pk, IN2 := 3, OUT => Send) MOVE(IN := 20, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 12, OUT) |Enable| |/Moving| ADD(IN1 := pk, IN2 := 1, OUT => Send) MOVE(IN := 14, OUT => TripStep);
+  EQ(IN1 := stepNow, IN2 := 14, OUT) |Enable| |/Moving| ADD(IN1 := pk, IN2 := 2, OUT => Send) MOVE(IN := 16, OUT => TripStep);
+  EQ(IN1 := stepNow, IN2 := 16, OUT) |Enable| |/Moving| ADD(IN1 := pk, IN2 := 3, OUT => Send) MOVE(IN := 20, OUT => TripStep);
   (* 20: forks up, then back out *)
   EQ(IN1 := stepNow, IN2 := 20, OUT) |Enable| |/Moving| (S Fork);
-  EQ(IN1 := stepNow, IN2 := 20, OUT) |Enable| |/Moving| |Lift.Q| ADD(IN1 := pk, IN2 := 4, OUT => Send) MOVE(IN := 0, OUT => wi) MOVE(IN := 22, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 20, OUT) |Enable| |/Moving| |Lift.Q| ADD(IN1 := pk, IN2 := 4, OUT => Send) MOVE(IN := 0, OUT => wi) MOVE(IN := 22, OUT => TripStep);
   (* 22: down the aisle, then to the bay *)
   EQ(IN1 := stepNow, IN2 := 22, OUT) |Enable| |/Moving| |moreMid| ADD(IN1 := WayBase, IN2 := WayOut, IN3 := wi, OUT => Send) ADD(IN1 := wi, IN2 := 1, OUT => wi);
-  EQ(IN1 := stepNow, IN2 := 22, OUT) |Enable| |/Moving| |/moreMid| MOVE(IN := bay, OUT => Send) MOVE(IN := 24, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 22, OUT) |Enable| |/Moving| |/moreMid| MOVE(IN := bay, OUT => Send) MOVE(IN := 24, OUT => TripStep);
   (* 24-25: into the bay *)
-  EQ(IN1 := stepNow, IN2 := 24, OUT) |Enable| |/Moving| ADD(IN1 := bay, IN2 := 1, OUT => Send) MOVE(IN := 25, OUT => Step);
-  EQ(IN1 := stepNow, IN2 := 25, OUT) |Enable| |/Moving| ADD(IN1 := bay, IN2 := 2, OUT => Send) MOVE(IN := 30, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 24, OUT) |Enable| |/Moving| ADD(IN1 := bay, IN2 := 1, OUT => Send) MOVE(IN := 25, OUT => TripStep);
+  EQ(IN1 := stepNow, IN2 := 25, OUT) |Enable| |/Moving| ADD(IN1 := bay, IN2 := 2, OUT => Send) MOVE(IN := 30, OUT => TripStep);
   (* 30: forks down, then back out *)
   EQ(IN1 := stepNow, IN2 := 30, OUT) |Enable| |/Moving| (R Fork);
-  EQ(IN1 := stepNow, IN2 := 30, OUT) |Enable| |/Moving| |Drop.Q| ADD(IN1 := bay, IN2 := 3, OUT => Send) MOVE(IN := 0, OUT => wi) MOVE(IN := 32, OUT => Step);
+  EQ(IN1 := stepNow, IN2 := 30, OUT) |Enable| |/Moving| |Drop.Q| ADD(IN1 := bay, IN2 := 3, OUT => Send) MOVE(IN := 0, OUT => wi) MOVE(IN := 32, OUT => TripStep);
   (* 32: home along the way; the next load goes to the next bay, and past the last the truck is done *)
   EQ(IN1 := stepNow, IN2 := 32, OUT) |Enable| |/Moving| |moreIn| ADD(IN1 := WayBase, IN2 := WayOut, IN3 := WayMid, IN4 := wi, OUT => Send) ADD(IN1 := wi, IN2 := 1, OUT => wi);
-  EQ(IN1 := stepNow, IN2 := 32, OUT) |Enable| |/Moving| |/moreIn| ADD(IN1 := Slot, IN2 := 1, OUT => Slot) MOVE(IN := 0, OUT => Send) MOVE(IN := 40, OUT => Step) (homing);
+  EQ(IN1 := stepNow, IN2 := 32, OUT) |Enable| |/Moving| |/moreIn| ADD(IN1 := Slot, IN2 := 1, OUT => Slot) MOVE(IN := 0, OUT => Send) MOVE(IN := 40, OUT => TripStep) (homing);
   GE(IN1 := Slot, IN2 := Slots, OUT) |homing| SUB(IN1 := Slots, IN2 := 1, OUT => Slot) (S Done);
   (* 40: home, and the aisle is free again *)
-  EQ(IN1 := stepNow, IN2 := 40, OUT) |Enable| |/Moving| MOVE(IN := 0, OUT => Step) (R Want);
+  EQ(IN1 := stepNow, IN2 := 40, OUT) |Enable| |/Moving| MOVE(IN := 0, OUT => TripStep) (R Want);
   (* a step that sent a move starts it *)
   GE(IN1 := Send, IN2 := 0, OUT) MOVE(IN := Send, OUT => Cmd) (S Exec) (S Moving) (R Started);
 END_LADDER

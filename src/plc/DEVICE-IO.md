@@ -25,10 +25,59 @@ drops the program to STOP worker-side and comes back as a `plcFault` message.
 > would depend on the render frame rate, so timing-sensitive logic would behave differently at 30 vs 120 fps. In
 > the step loop there is no main-thread hop on the latency path.
 
+### The program scans on a worker of its own
+
+A step is the parts, then the physics. The scans before the next step read only what the parts wrote, and nothing
+after the parts in a step writes a tag. So the program is compiled on a second worker
+([`src/sim/plcThread.ts`](../sim/plcThread.ts)), and the sim worker asks for the next step's scans as soon as the
+parts have run. They are made while the physics steps, and their outputs are collected before the parts run again.
+
+What a scan reads and what it drives are the same as on one worker, and so is the run: only when the scan is made
+differs. A Step taken while paused scans on its own turn, so the frame it posts shows that step's scan and no later
+one. A frame's watch table is a copy of the program's memory taken between two scans.
+
+- **When.** One default controller, in a cross-origin isolated page (`plcThreadWanted`), whatever the program's
+  size. `?plcthread=0` turns it off. Several controllers,
+  and a program on the walker engine, scan on the sim worker as before.
+- **How they talk.** Two flags and a few buffers of shared memory ([`plcThreadWire.ts`](../sim/plcThreadWire.ts)).
+  The sim worker asks from inside a step, where it cannot take a message, so nothing crosses by message once a run
+  has started. A tag crosses as a number in a slot its name was given once.
+- **What it gains.** The scan and the rest of the step overlap, so a step costs the parts plus the longer of the
+  two. Measured on a 420-part line whose program scans in 1.6 ms a step: 4.4 to 3.2 ms a step. On the 2,000-part
+  reference line (`e2e/_reference.mjs`), which has almost no physics to overlap with: 146 to 154 steps a second.
+- **What it costs a small program.** On the reference line a 120-line program costs the sim worker 0.035 ms a step
+  more (0.076 to 0.111) and a 1,900-line one 0.04 ms less. The first Play of a page takes about 0.2 s longer, while
+  the second worker's code loads. A later Play takes the same time either way.
+- **The rule it rests on.** Nothing after the parts phase of `SimWorld.step` may write a part's tag. A part's tags
+  are written in one place, `tickBehaviors`, through `BehaviorBus.setPartTags`, which throws outside that phase.
+
+The project-test runner and `bench-sim` scan on one thread. Gated by `plcThread.test.ts` (the hand-over, with both
+ends on one thread) and `e2e/verify-plc-thread.mjs` (the two workers, in a browser).
+
+### A second run restarts the controller it had
+
+When a run ends without a fault, the sim worker keeps its controller: the compiled programs, and their worker when
+they scan on one ([`src/sim/worker.ts`](../sim/worker.ts) `parked`). The next run of the same programs on the same
+controllers restarts it (`PlcGroup.restart`): each program goes back as it was when compiled
+([docs/plc-typed-storage.md](../../docs/plc-typed-storage.md), "Restart"), and the link, the controller and the
+scheduler around it are made again on that run's scan time and wiring. The run is the run a newly compiled
+controller makes.
+
+- **What it gains.** Nothing is compiled, and the programs scan on the code the last run left optimised. Measured on
+  a generated 6,000-line program: 336 ms to compile against 0.4 ms to restart, 35 ms for the first step's scans
+  against 0.9 ms, and 0.7 to 0.8 ms a step over the first six seconds against 0.4 ms.
+- **When not.** A run that ended in a fault, other program text, other controllers, and a program on the walker
+  engine are compiled as on a first run. One controller is kept, and any other run ends it. The first run after a
+  program edit is a first run.
+- **How it shows.** `StepStats.plcKept`.
+
+Gated by the restart cases of `plcGroup.test.ts` and `plcThread.test.ts`, and by the third run of
+`e2e/verify-plc-thread.mjs`.
+
 ## The device-IO tag bridge (the whole bus)
 
 An SDK part's behavior reads and writes PLC tags **by name**: `ctx.readTag`/`writeTag` (BOOL) and
-`ctx.readNumber`/`writeNumber` (INT/REAL). There is no per-type binding table: a part authored to read
+`ctx.readNumber`/`writeNumber` (INT/REAL). `writeTag` also takes a number and writes it as `writeNumber` does. There is no per-type binding table: a part authored to read
 `"Run"` and write `"AtEnd"` is wired as soon as a program declares those tags.
 
 ```
@@ -173,9 +222,11 @@ reads a *frozen* copy of its inputs and writes its outputs once at the end. Two 
   exactly the cadence Play does.
 - **Writes and forces.** A write from the Watch dock, the ladder's Toggle Bit or `set_tag` goes into the running
   program once, between scans (`LocalPlcLink.force`), so a variable the program writes is overwritten by its next
-  scan. A force holds it instead (`LocalPlcLink.setForces`): the held value is written before every scan, so the
-  program reads it whatever the scene feeds, and again after the scan, so the output image and the parts see it
-  whatever the program wrote. A force is set from the Watch dock, a part's tag field in the Inspector, a device's tags
+  scan. A force holds it instead (`LocalPlcLink.setForces`), through the whole scan: the program reads the held value
+  whatever the scene feeds and whatever it wrote itself, and the output image and the parts get it. It holds what is
+  inside a function block too, an input as what the call gives (docs/plc-typed-storage.md, "Forces"). A single write
+  reaches inside a block too, until a call gives an input again or the body stores over it, but for an input the block
+  only compares with the call before (a counter's `CU`), which can only be forced. A force is set from the Watch dock, a part's tag field in the Inspector, a device's tags
   dialog (the PLC panel's Devices list), or the right-click menu on a rung's operand or a variable in the code; the
   agent has `force_tag` / `release_forces`. It shows in the warning colour wherever the variable or its part appears:
   the Watch dock, the rungs (an F beside the operand), the Inspector field, the Scene tree and Devices list rows, and
@@ -303,6 +354,22 @@ more than one variable is refused with the candidates listed; a NodeId written o
 is checked before use: a bit on a Boolean, a number on a numeric type, and the user's access level allowing
 the write or the read. The dock lists every tag against the node it found.
 
+**An array element** (`Lane[3]`, `Grid[2,3]`, `Recs[2].Ok`). OPC UA lets a server publish an array two ways, and
+the link takes both. Where each element is a node of its own, the browse lists it under some spelling of its index
+(`[3]`, `3`, or `Lane[3]`, under the array's node or beside it), and the tag binds to that node like any other: the
+index is the PLC's own, and a member of an element (`Recs[2].Ok`) is found the same way. Where the array is one node
+holding every element, the tag binds to that node with an index range, and each cycle reads or writes that one
+element. The element's own node is preferred when a server offers both, because its index needs no translating.
+
+Two rules here are ours. An index range counts from 0, as OPC UA defines it, and a server does not say what
+lower bound the PLC declared, so against an array that is one node `Lane[3]` is the fourth element whatever the
+program's bounds are; the dock says `element 3, counted from 0` beside such a tag. And a PLC that refuses a write
+to one element is reported by tag with that said: the link never reads the whole array, changes one element and
+writes it all back, which would overwrite whatever the PLC changed in between. At bind the node's ValueRank and
+ArrayDimensions are read, so an array named without an index, an index on a single value, the wrong number of
+indexes and an element past a known length are each refused by name before the first cycle. A NodeId names the
+whole node (it may itself end in brackets), so an element of an array node is asked for by the tag's name.
+
 **Where the browse starts.** Objects, unless the link names start points in "Browse from": paths of browse names
 from Objects (`DeviceSet.PLC.Programs`) or NodeIds, set per link on this computer like its address. A controller
 that also runs a CNC or drives can hold tens of thousands of variables a program never uses, and reading them all
@@ -323,8 +390,10 @@ the scene's tags, the program's (of the field's type), and, in this mode, the PL
 browsed, kept after Stop (`controller.plcTagList`), or a one-shot connect-browse-close from the list's "Read the
 PLC's tags" while stopped (`readOpcUaTagList`; the shell holds one link per window, so a run that starts meanwhile
 takes it over and the read never closes it). Each variable is offered by the shortest end of its path that names
-it ALONE (`opcUaTagNames`), so a pick always binds; array elements and structures are left out, since neither
-binds. The PLC's names are listed only once something is typed, best 50 first, because a large program's tree
+it ALONE (`opcUaTagNames`), so a pick always binds. An array element that has a node of its own is offered as
+`Lanes[3]`, however the server spells it, and the array above it is left out, as a structure is. An array that is
+one node is offered by its name, since a browse does not say what a node holds: its element is typed by hand. The
+PLC's names are listed only once something is typed, best 50 first, because a large program's tree
 runs to thousands. A typed tag the PLC does not hold gets a "not on PLC" chip naming the closest names
 (`closestOpcUaTagNames`), the verdict Play would give, before Play. Not filtered by type: the browse carries no
 data types, and reading 20,000 of them for a suggestion list is not worth a connect's time. The list stays a
@@ -361,20 +430,24 @@ PROGRAM is stopped still looks alive; only a lost connection or a silent server 
 
 `e2e/verify-external-plc-electron.mjs` drives it in the real desktop shell against a node-opcua server holding a
 `MAIN` object with `Eye` and `Run` under Objects, including the PLC going away mid-run and coming back, when the
-tags are found anew.
+tags are found anew. Array elements are held by `core/io/opcUa.test.ts` (which node a tag names),
+`externalPlc.test.ts` (the session, on a fake host) and `apps/desktop/opcUaIo.test.cjs` (index ranges on the wire,
+against a node-opcua server that holds its arrays the library's own way).
 
 **Connecting to a PLC runtime's OPC UA server:** publish the program's variables to its OPC UA server (how is the
 vendor's to document), and wire the parts to the variables' names. If a discovery server already holds port 4840
 on that machine, move the PLC's server to another port in its own configuration, and the endpoint is then
 `opc.tcp://<host>:<port>`.
 
-## By name: EtherNet/IP to a Logix controller
+## By name: EtherNet/IP to a Logix or Micro800 controller
 
 The dock's "EtherNet/IP, tags by name" mode talks CIP to a ControlLogix or CompactLogix, which holds its tags
 symbolically, so it works like OPC UA without the browse: a part's PLC tag is the request (`Eye`,
 `Program:MainProgram.Eye`, `Lane[3]`, `Status.3` for one bit of a DINT). Settings: the controller's address
 (`host` or `host:port`, 44818 by default) and the path to its CPU (`1,0` = backplane, slot 0; empty when the
-address is the controller's own port). On Play every tag is read once, which is how the controller says what
+address is the controller's own port), and the controller family. A Micro800 (Micro820/850/870) is the same
+CIP tag services reached at the controller's own port, so it takes no path (a path kept from a Logix setup is not
+sent) and libplctag is told `plc=Micro800`; only its global variables answer over the network. On Play every tag is read once, which is how the controller says what
 type it holds (`raw_tag_type_bytes`: 0xC1 BOOL ... 0xCA REAL); `core/io/eip.ts` refuses a bit on a number and the
 reverse, structures, and LINT. Then one write+read cycle every 20 ms.
 
@@ -399,8 +472,12 @@ the names; `eipNothingAnswered`) instead of calling each tag missing.
 
 **ab_server is not a controller** in two ways the smoke test pins: a missing tag answers BAD_PARAM (a real one
 answers NOT_FOUND; both read "the controller has no tag named ..."), and writing one bit (`Count.3`) is
-UNSUPPORTED there, because it lacks the read-modify-write service a Logix controller has. The link has not been
-run against real Logix hardware.
+UNSUPPORTED there, because it lacks the read-modify-write service a Logix controller has. The smoke test runs the
+same checks against ab_server's Micro800 mode, which also refuses the tag listing. On a real Micro800, libplctag
+2.7.2 sends the same `@tags` request as for Logix (ab_common.c gates it on Logix or Micro800) and normalises the
+reply to the same entry layout, which libplctag's own `list_tags_micro8x0` tool reads; a Micro850 user reported it
+listing reliably from libplctag 2.6.10, after a regression in earlier 2.6 releases. The listing leaves out BOOL
+arrays, which the tag picker drops anyway. The link has not been run against real Logix or Micro800 hardware.
 
 ## By name: ADS to a TwinCAT runtime
 
@@ -524,6 +601,27 @@ function block's output (`T1.Q`), and a variable the SCENE feeds, by name or by 
 since the next scan takes the part's value again. A write crosses to the worker as `writePlcVars` and lands
 before the next scan (`LocalPlcLink.write`), so the program sees it exactly as it sees a part's tag.
 
+**Arrays and structures.** An array's element and a structure's field are variables like any other
+(`Lane[3]`, `Motor1.Run`), with the type their declaration gives and the same write rule: `varInfo` answers for
+a value inside a variable by walking the steps a write by that name walks. An array of bits, numbers or strings
+is also ONE node holding every element (`publishedArrays`), as a real PLC's server publishes it, with its
+ValueRank and ArrayDimensions, which a client reads and writes whole or by index range. An element's own node
+sits under the array's, named by the index the program declares (`[3]`, NodeId `ns=1;s=Main.Lane[3]`). An index
+range counts from 0, as OPC UA defines it, so offset 0 of `ARRAY[1..4]` is `Lane[1]`. The two stay in step, and a
+write to either reaches the program as a write to the element by its own name.
+
+An array longer than the watch table lists (512 elements) has only the one node, so a client reaches its
+elements by index range. Its values are not in a frame's keys: each update reads the whole array where the table
+keeps it (`readUnlistedArray`) and sends what changed by element name. That needs the table to be a copy of the
+program's memory, which the typed engine's is for one controller; on the walker, or with several controllers,
+such an array reads `BadWaitingForInitialData` and refuses a write. Not published as one node: an array of
+structures or function blocks (its fields are variables), an array inside another array's element, a 64-bit one,
+and one of more than 65,536 elements.
+
+node-opcua hands a bound variable's setter the written elements without their index range, and merges them into
+the value it last read. So the shell takes a write to an array node itself, at the node's `writeAttribute`, and
+answers a range that is not one, or runs past the end, with the status OPC UA gives for each.
+
 **Out of service, not gone.** The server lives for as long as it is switched on, not for one run, because a
 SCADA stays connected across Stop and Play. While nothing runs the program here (stopped, faulted, or an
 external PLC running the scene) every variable reads `BadOutOfService` and a write is refused with
@@ -543,10 +641,62 @@ node-opcua runs the server in the desktop shell's main process
 ([`apps/desktop/opcUaServer.cjs`](../../apps/desktop/opcUaServer.cjs)); a browser tab cannot listen on a port, and
 Controller Properties says so. `e2e/verify-opcua-server-electron.mjs` plays the SCADA against the real desktop
 shell: it browses, subscribes to the eye, presses Start, and the belt has to run and stop the box at the eye; Stop
-and Play again must keep the same subscription.
+and Play again must keep the same subscription. It writes an array's elements both ways, by the element's own node
+and by index range (the only way into its 600-element array), and the program has to read each one.
+`apps/desktop/opcUaServer.test.cjs` holds the nodes themselves, with the shell's own client.
 
 A SCADA or HMI connects as to any OPC UA server: add an OPC UA connection to this endpoint (security None,
 anonymous), browse PLC / Main, and subscribe.
+
+## The simulated PLC's MQTT publisher: the same variables on a broker
+
+The same program, published the other way round: instead of waiting for clients, the simulator connects out to an
+MQTT broker and publishes the default controller's variables there, for a dashboard, a historian or a SCADA's MQTT
+client. It is a switch of its own in Controller Properties ("MQTT publisher"), beside the OPC UA server, and both
+can be on. It is not a way to run the scene from a PLC: MQTT has no cycle and no way to tell a stopped PLC from a
+quiet one, which every external-PLC link above depends on.
+
+**What is published** is what the OPC UA server publishes (`publishedVariables`), with the same read-only rule, up
+to 2000 variables (`MAX_MQTT_VARIABLES`: each is a retained message the broker keeps). MQTT fixes no layout, so
+this one is ours ([`core/io/mqtt.ts`](../core/io/mqtt.ts)), under a prefix the user chooses (`oip`):
+
+| Topic | Payload |
+|---|---|
+| `oip/status` | `running` while a program runs here, `stopped` while it does not, `offline` once the simulator is gone |
+| `oip/tags/Main/Start` | the variable `Main.Start`, one level per dot: `true` / `false`, a number in decimal, a string as it is |
+| `oip/set/Main/Start` | publish here to write the variable, with the value as the payload |
+
+Status and values are retained, so a client that subscribes later has the current ones at once. `offline` is the
+connection's will: the broker publishes it when the simulator disappears without a goodbye. There is no "out of
+service" for a value, so the values keep what they last were and `oip/status` says whether they are live. A
+variable the program no longer has gets its retained message cleared.
+
+**A write** reaches the program only while it runs, only for a variable a client may write, and only when the
+payload is a value of its type (`true`, `false`, `1` or `0` for a BOOL, a whole number in range for an integer).
+A refused write is shown in Controller Properties with the reason, since MQTT has no answer to send. A write
+published retained is taken once, when it is published; the copy the broker hands every new subscription is
+ignored, or it would be written again on every reconnect.
+
+**The connection** ([`editor/links/mqttPublisher.ts`](../editor/links/mqttPublisher.ts)) is MQTT 3.1.1 at QoS 0,
+a clean session, written here ([`plc/link/mqttClient.ts`](link/mqttClient.ts)) and holding no socket, like the
+Modbus and S7 clients. Two transports carry it. `mqtt://host:1883` is plain TCP through the desktop shell's
+socket (`plcIo.cjs`), on a link number of its own (`MQTT_LINK`) so it never shares one with a controller's PLC.
+`ws://` and `wss://` are MQTT over WebSocket, which a browser tab can open too, so this is the one connection the
+web app makes by itself. A page served over https reaches only `wss://`, or `ws://` on the same computer. The second
+needs the browser's local-network permission: measured on the deployed site in Chromium, `ws://127.0.0.1` is
+refused (`ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`) until the site is granted it, and works once it is. The
+page cannot tell that refusal from a port with no WebSocket listener, so the hint names both. A lost
+connection is tried again every 3 s and everything is published again; a refused login is not retried.
+
+**Unsecured unless `wss://`**: `mqtt://` and `ws://` carry the password in the clear. The user name is a machine
+setting; the password is typed per session and never saved. There is no `mqtts://` yet.
+
+`src/editor/links/mqttLive.test.ts` runs the session against a real broker when `OIP_MQTT_BROKER` names one, with
+Mosquitto's own `mosquitto_sub` and `mosquitto_pub` as the other clients. `e2e/verify-mqtt-electron.mjs` does the
+same through the app, the desktop shell over `mqtt://` and a browser tab over `ws://`: a message on the set topic
+presses Start, and the belt has to run and stop the box at the eye. It starts a Mosquitto of its own and skips on
+a machine without one. `guides/mqtt/` is the step-by-step page, followed by `e2e/guide-mqtt.mjs` with the page's
+own Mosquitto commands and configuration file.
 
 ## Watch only: a PLC that runs real equipment
 
@@ -667,7 +817,7 @@ nothing drives them.
 
 Where a person meets it:
 
-- **Simulation > PLC Controllers…** (Controller Properties) lists the controllers in one section, the default first
+- **Simulation > Controller Properties…** lists the controllers in one section, the default first
   with its name, each with what runs it: This simulator or An external PLC. A simulated one lists the program
   instances it runs. A new one gets the first port after the default link's that no link uses, since two links serving on
   one port cannot both listen, and a clash is said on both links. Each folds to its status line, with one

@@ -1,8 +1,7 @@
 // The ST conformance corpus: the single source of truth for "what the standard says
 // this program does", read by two independent checkers:
 //
-//   - src/plc/conformance.test.ts runs every case through the interpreter and the
-//     emitted TypeScript, asserting the goldens below and inter-backend agreement.
+//   - src/plc/conformance.test.ts runs every case on both scan engines, asserting the goldens below.
 //   - scripts/oracle-matiec.mjs replays every case, rendered as a spec-legal IEC
 //     program, through MATIEC (`iec2c`), an external compiler.
 //
@@ -22,7 +21,7 @@ export interface Step {
   expect?: Record<string, TagValue>
   /** float expectations checked with toBeCloseTo (accumulated timer clocks etc.) */
   close?: Record<string, number>
-  /** the scan must fault in both backends; ends the case */
+  /** the scan must fault on both engines; ends the case */
   throws?: RegExp
 }
 
@@ -72,17 +71,20 @@ const OUTSIDE_EVERY_POU =
  * Why the array-of-instances cases cannot reach an external compiler, as measured. Kept
  * in one place because several cases share it word for word, and copies would drift apart.
  */
+const WSTRING_WITHHELD =
+  'NEITHER external compiler can check a WSTRING beyond its declaration, as measured. MATIEC parses the type and a double-quoted literal, then stops on the literal with an internal compiler error (generate_c_base.cc), and its string functions and comparisons take no WSTRING. STruC++ 0.6.2 compiles the declaration, the literal with its escapes, an assignment and the two conversions, and refuses a STRING stored into a WSTRING, but its runtime has no string function or comparison for the type and it reads no WSTRING[n]. Both scan engines are held to these goldens instead.'
+
 const FB_ARRAY_UNCHECKABLE =
-  'no external compiler here can build it. MATIEC (2nd edition) has no arrays of function-block instances and refuses the declaration ("invalid item data type in array specification"), and STruC++ 0.6.2 cannot parse a call on an array element ("Expected `Assign`, found `(`"), so it never reaches the check. The goldens are checked in-process, through both backends'
+  'no external compiler here can build it. MATIEC (2nd edition) has no arrays of function-block instances and refuses the declaration ("invalid item data type in array specification"), and STruC++ 0.6.2 cannot parse a call on an array element ("Expected `Assign`, found `(`"), so it never reaches the check. The goldens are checked in-process, through both engines'
 
 /** The same limit, for a `rejects` case: both compilers answer, but not about the rule the case is for. */
 const FB_ARRAY_REJECT_UNCHECKABLE =
-  'MATIEC refuses this program before reaching the rule it is about, because it has no arrays of function-block instances at all, so its rejection says nothing about the rule; STruC++ is not the strictness oracle (see scripts/oracle-strucpp.mjs). The rule is checked in-process, through both backends'
+  'MATIEC refuses this program before reaching the rule it is about, because it has no arrays of function-block instances at all, so its rejection says nothing about the rule; STruC++ is not the strictness oracle (see scripts/oracle-strucpp.mjs). The rule is checked in-process, through both engines'
 
 /** Why a starting value that mixes the two kinds of list cannot reach an external compiler, as
  *  measured; shared by every case that nests one kind of list inside the other. */
 const STRUCTURED_LIST_UNCHECKABLE =
-  'no external compiler here can check it. MATIEC takes a (field := ...) list, nested ones included, but refuses the two kinds of list mixed: a [...] list inside a struct\'s initializer, or field lists inside an array\'s [...] list, whether the array type is named or spelled out ("Initialization element identifier (...) is not declared in referenced structure/FB scope, or is set to value of incompatible datatype"). STruC++ 0.6.2 has no structured initial values at all. The goldens are checked in-process, through both backends'
+  'no external compiler here can check it. MATIEC takes a (field := ...) list, nested ones included, but refuses the two kinds of list mixed: a [...] list inside a struct\'s initializer, or field lists inside an array\'s [...] list, whether the array type is named or spelled out ("Initialization element identifier (...) is not declared in referenced structure/FB scope, or is set to value of incompatible datatype"). STruC++ 0.6.2 has no structured initial values at all. The goldens are checked in-process, through both engines'
 
 /** Why an object-oriented case is an edition difference: measured against STruC++ 0.6.2. */
 const OOP_EDITION =
@@ -90,11 +92,15 @@ const OOP_EDITION =
 
 /** The same limit, for a `rejects` case. */
 const OOP_REJECT_UNCHECKABLE =
-  'MATIEC refuses this program before reaching the rule it is about, because it has no object orientation at all, so its rejection says nothing about the rule; STruC++ is not the strictness oracle (see scripts/oracle-strucpp.mjs). The rule is checked in-process, through both engines and the emitted TypeScript'
+  'MATIEC refuses this program before reaching the rule it is about, because it has no object orientation at all, so its rejection says nothing about the rule; STruC++ is not the strictness oracle (see scripts/oracle-strucpp.mjs). The rule is checked in-process, through both engines'
 
 /** Why the interface-variable cases reach no external compiler, as measured. */
 const OOP_IFACE_UNCHECKABLE =
-  'no external compiler here has interface VARIABLES. STruC++ 0.6.2 has interfaces as signatures a block IMPLEMENTS, but refuses an instance assigned to a variable of one ("Cannot assign BELT to IDRIVE") and crashes when one is the input of a block; MATIEC has no object orientation. The goldens are checked in-process, through both engines and the emitted TypeScript'
+  'no external compiler here has interface VARIABLES. STruC++ 0.6.2 has interfaces as signatures a block IMPLEMENTS, but refuses an instance assigned to a variable of one ("Cannot assign BELT to IDRIVE") and crashes when one is the input of a block; MATIEC has no object orientation. The goldens are checked in-process, through both engines'
+
+/** Why a case mixing integer families, or an integer with a real, reaches no external compiler. */
+const WIDE_MIX_UNCHECKED =
+  "the operands are of different families (signed with unsigned, or an integer with a real), which IEC requires a conversion between. What the mix means here is this engine's rule, so no IEC compiler is asked about it"
 
 /** Why a ladder case reaches no ST oracle: MATIEC and STruC++ read text, and LADDER is only this engine's text. */
 const LADDER_TEXT =
@@ -230,7 +236,7 @@ wide := wa + wb; narrow := na + nb;`,
         oracle: { editionReject: 'IEC 2nd edition requires both operands of an arithmetic operator to have the same type, and MATIEC enforces that ("Data type mismatch for \'+\' expression"). 3rd edition defines implicit conversions, which widen INT into DINT here.' },
       },
       {
-        divergence: 'IEC does not define mixing signed with unsigned at all; our rule is that the UNSIGNED type wins the same-width tie, in either operand order, so the result is deterministic. (Bit strings no longer take part: arithmetic on ANY_BIT is rejected outright, which is what removed the other half of this divergence.)',
+        divergence: 'IEC does not define mixing signed with unsigned at all; our rule is that the UNSIGNED type wins the same-width tie, in either operand order, so the result is deterministic. (Bit strings take no part: arithmetic on ANY_BIT is rejected outright.)',
         name: 'same-width signed/unsigned ties resolve unsigned, both orders',
         src: `VAR ud : UDINT := 4294967295; di : DINT := 0; sb : SINT := -1; usb : USINT := 0;
 a : LREAL; b : LREAL; c : USINT; d : USINT; END_VAR
@@ -405,9 +411,8 @@ a := d AND m; o := d OR m; x := d XOR m; n := NOT d; s := SHL(one, 31); rl := RO
       },
       {
         // One bit of a word written in place: the word is rewritten with that bit set or cleared and
-        // the others kept. The word may be an array element, which the emitter must not write
-        // as `elemAt(..) = v`, a store JavaScript refuses at run time; bit 31 is the DWORD sign bit,
-        // which a signed JS `|` would turn negative.
+        // the others kept. The word may be an array element; bit 31 is the DWORD sign bit, which a
+        // signed JS `|` would turn negative.
         name: 'a bit write rewrites only that bit, of a variable or an array element',
         src: `VAR set : BOOL := TRUE; i : INT := 2; w : WORD; arr : ARRAY[1..3] OF DWORD; e1 : DWORD; e2 : DWORD; top : BOOL; END_VAR
 w.%X3 := set;
@@ -419,7 +424,7 @@ e1 := arr[1]; e2 := arr[2]; top := arr[i].%X31;`,
           { expect: { w: 8, e1: 16, e2: 2147483649, top: true } },
           { in: { set: false }, expect: { w: 0, e1: 0, e2: 2147483648, top: true } },
         ],
-        oracle: { skip: 'partial access (`.%Xn`) is an IEC 3rd-edition feature, which MATIEC, a 2nd-edition compiler, does not read; not yet replayed on STruC++, so the goldens are checked in-process, through both backends' },
+        oracle: { skip: 'partial access (`.%Xn`) is an IEC 3rd-edition feature, which MATIEC, a 2nd-edition compiler, does not read; not yet replayed on STruC++, so the goldens are checked in-process, through both engines' },
       },
     ],
   },
@@ -489,7 +494,7 @@ c := 0;
 FOR i := 1 TO n DO n := 10; c := c + 1; END_FOR;`,
         steps: [{ expect: { c: 3, n: 10 } }],
         divergence:
-          'The loop bound is snapshotted at entry here, and BOTH independent IEC compilers whose behaviour could be inspected re-read it every iteration, so this program runs 3 times here and 10 times there. MATIEC: its generated C puts `if (I <= N)` inside the loop, reading the live variable. RuSTy (PLC-lang): its FOR lowering plants the user-written bound expression in the loop\'s exit test rather than a temporary, and says so in its own comment. Neither is provably right: IEC constrains FOR to a count "determined in advance", but no edition text reachable from here says WHEN the final-value expression is evaluated, so where to read it is this engine\'s own rule. Two compilers agreeing is weaker evidence than it looks, since both lower FOR to a C/LLVM-style loop where re-reading is the lazy path. The snapshot is kept anyway: it is what makes the iteration count knowable at entry, which is the property FOR exists for (WHILE is the construct for a condition re-tested each pass), and the only runaway guard here is a count rather than a clock (the interpreter faults a loop after 1,000,000 iterations), so a body that grows its own bound would run a million iterations in one scan before that fault stopped it. Because it cannot be settled, it is not left silent either: exporting a loop whose body writes its own bound now WARNS (export.ts), which is the honest response to a difference nobody can adjudicate.',
+          'The loop bound is snapshotted at entry here, and BOTH independent IEC compilers whose behaviour could be inspected re-read it every iteration, so this program runs 3 times here and 10 times there. MATIEC: its generated C puts `if (I <= N)` inside the loop, reading the live variable. RuSTy (PLC-lang): its FOR lowering plants the user-written bound expression in the loop\'s exit test rather than a temporary, and says so in its own comment. Neither is provably right: IEC constrains FOR to a count "determined in advance", but no edition text reachable from here says WHEN the final-value expression is evaluated, so where to read it is this engine\'s own rule. Two compilers agreeing is weaker evidence than it looks, since both lower FOR to a C/LLVM-style loop where re-reading is the lazy path. The snapshot is kept anyway: it is what makes the iteration count knowable at entry, which is the property FOR exists for (WHILE is the construct for a condition re-tested each pass), and the only runaway guard here is a count rather than a clock (a loop faults after 1,000,000 iterations), so a body that grows its own bound would run a million iterations in one scan before that fault stopped it. Because it cannot be settled, it is not left silent either: exporting a loop whose body writes its own bound now WARNS (export.ts), which is the honest response to a difference nobody can adjudicate.',
       },
       {
         // MATIEC says "Assignment to FOR control variable is not allowed", and IEC agrees: the
@@ -501,6 +506,25 @@ k := 0;
 FOR j := 1 TO 3 DO k := k + 1; j := 100; END_FOR;`,
         steps: [],
         rejects: /cannot assign to FOR control variable 'j'/,
+      },
+      {
+        // The variable is stored before each test of the bound, so a loop that ends at its bound leaves it one
+        // step past the last pass, and a loop that makes no pass leaves the start value. MATIEC and STruC++ agree.
+        name: 'a FOR variable is one step past its last pass after the loop',
+        src: `VAR i : INT; j : INT := 7; k : INT; n : INT; END_VAR
+n := 0;
+FOR i := 1 TO 3 DO n := n + 1; END_FOR;
+FOR j := 5 TO 4 DO n := n + 100; END_FOR;
+FOR k := 1 TO 5 DO IF k = 2 THEN EXIT; END_IF; END_FOR;`,
+        steps: [{ expect: { i: 4, j: 5, k: 2, n: 3 } }],
+      },
+      {
+        // an element of a two-dimensional array is one place: the pair of subscripts names it, each within its own bounds
+        name: 'a two-dimensional array holds each element by its pair of subscripts',
+        src: `VAR g : ARRAY [1..2, 0..2] OF INT; i : INT; j : INT; s : INT; END_VAR
+FOR i := 1 TO 2 DO FOR j := 0 TO 2 DO g[i, j] := i * 10 + j; END_FOR; END_FOR;
+s := g[2, 1] + g[1, 2];`,
+        steps: [{ expect: { s: 33 } }],
       },
       {
         name: 'FOR sums with a descending BY step',
@@ -579,12 +603,29 @@ t(IN := go, PT := T#0.2s); q := t.Q;`,
       {
         // TP: a rising edge starts a fixed PT pulse; IN changes during it are ignored
         name: 'TP fixed-width pulse',
-        src: `VAR_INPUT go : BOOL; END_VAR VAR_OUTPUT q : BOOL; END_VAR VAR t : TP; END_VAR
-t(IN := go, PT := T#0.2s); q := t.Q;`,
+        src: `VAR_INPUT go : BOOL; END_VAR VAR_OUTPUT q : BOOL; et : TIME; END_VAR VAR t : TP; END_VAR
+t(IN := go, PT := T#0.2s); q := t.Q; et := t.ET;`,
         steps: [
           { in: { go: true }, expect: { q: true } },
-          { in: { go: false }, expect: { q: true } }, // pulse holds through the IN drop
-          { expect: { q: false } }, // PT elapsed
+          { in: { go: false }, expect: { q: true }, close: { et: 100 } }, // pulse holds through the IN drop
+          // PT elapsed. IN is already released, so ET is cleared on this same call and never reads PT
+          { expect: { q: false, et: 0 } },
+        ],
+      },
+      {
+        // IEC's diagram: one pulse per rising edge. While IN stays TRUE after the pulse, Q stays FALSE and ET holds
+        // at PT; ET clears when IN falls, and the next rising edge starts a new pulse.
+        name: 'a TP does not start again while IN stays TRUE',
+        src: `VAR_INPUT go : BOOL; END_VAR VAR_OUTPUT q : BOOL; et : TIME; END_VAR VAR t : TP; END_VAR
+t(IN := go, PT := T#0.2s); q := t.Q; et := t.ET;`,
+        steps: [
+          { in: { go: true }, expect: { q: true }, close: { et: 0 } },
+          { expect: { q: true }, close: { et: 100 } },
+          { expect: { q: false }, close: { et: 200 } }, // PT elapsed
+          { expect: { q: false }, close: { et: 200 } }, // IN still TRUE: no new pulse
+          { expect: { q: false }, close: { et: 200 } },
+          { in: { go: false }, expect: { q: false }, close: { et: 0 } },
+          { in: { go: true }, expect: { q: true }, close: { et: 0 } }, // a new edge, a new pulse
         ],
       },
       {
@@ -775,6 +816,52 @@ first := MUX(0, 10, 20, 30); middle := MUX(1, 10, 20, 30); last := MUX(2, 10, 20
         src: `VAR a : INT; b : REAL; c : REAL; END_VAR
 a := ABS(-5); b := SQRT(9.0); c := EXPT(2.0, 10.0);`,
         steps: [{ expect: { a: 5, b: 3, c: 1024 } }],
+      },
+      {
+        // IEC's real functions answer in their input's type. A root rounded to single precision is off in the 8th
+        // digit, which the subtraction brings to the front: the exact root less its REAL is about 1.5E-6.
+        name: 'a real function of an LREAL keeps its precision',
+        src: `VAR x : LREAL := 7056.01; END_VAR
+VAR_OUTPUT root : LREAL; back : LREAL; power : LREAL; sine : LREAL; END_VAR
+root := (SQRT(x) - 84.0) * 1000000.0;
+back := SQRT(x) * SQRT(x);
+power := (EXPT(x, 2) - 49787277.0) * 1000.0;
+sine := (SIN(x / 7056.01) - 0.8414709) * 1000000000.0;`,
+        steps: [{ close: { root: 59.52378844, back: 7056.01, power: 120.1, sine: 84.8078965 } }],
+      },
+      {
+        // An untyped literal takes its type from context, through a standard function as through an operator. Each
+        // answer is scaled so that one rounded to single precision is off by more than 1.
+        name: 'a real function of an untyped literal is an LREAL where an LREAL is wanted',
+        src: `VAR root : LREAL; END_VAR
+VAR_OUTPUT y : LREAL; END_VAR
+root := SQRT(2.0);
+y := (root - 1.4142135) * 1000000000.0;`,
+        steps: [{ close: { y: 62.3730951 } }],
+      },
+      {
+        name: 'a real function of an untyped literal is an LREAL beside an LREAL operand',
+        src: `VAR x : LREAL := 3.0; root : LREAL; END_VAR
+VAR_OUTPUT y : LREAL; END_VAR
+root := x * SQRT(2.0);
+y := (root - 4.2426406) * 1000000000.0;`,
+        steps: [{ close: { y: 87.119286 } }],
+      },
+      {
+        name: 'ADD of two untyped literals answers as + does',
+        src: `VAR a : LREAL; b : LREAL; END_VAR
+VAR_OUTPUT f : LREAL; o : LREAL; END_VAR
+a := ADD(0.1, 0.2); b := 0.1 + 0.2;
+f := (a - 0.25) * 1000000000.0; o := (b - 0.25) * 1000000000.0;`,
+        steps: [{ close: { f: 50000000.0, o: 50000000.0 } }],
+      },
+      {
+        name: 'ABS, MAX and EXPT of untyped literals are LREAL where an LREAL is wanted',
+        src: `VAR a : LREAL; m : LREAL; p : LREAL; END_VAR
+VAR_OUTPUT ya : LREAL; ym : LREAL; yp : LREAL; END_VAR
+a := ABS(-0.1); m := MAX(0.1, 0.05); p := EXPT(2.0, 0.5);
+ya := (a - 0.0625) * 1000000000.0; ym := (m - 0.0625) * 1000000000.0; yp := (p - 1.4142135) * 1000000000.0;`,
+        steps: [{ close: { ya: 37500000.0, ym: 37500000.0, yp: 62.3730951 } }],
       },
       {
         // The rest of IEC's REAL math set, at arguments whose answers are known exactly rather
@@ -1222,9 +1309,8 @@ q := F(TRUE);`,
     title: 'arrays and structs are values, copied whole',
     cases: [
       {
-        // An index outside its declared range faults here, naming the index and the range, in both
-        // backends: the interpreter in evalExpr/assignPlace, the emitted module through
-        // elemAt/elemSet. MATIEC does not check: it emits C, which reads past the array. A simulator
+        // An index outside its declared range faults here, naming the index and the range, on both
+        // engines. MATIEC does not check: it emits C, which reads past the array. A simulator
         // that returned the neighbouring bytes would hide the bug where it is cheapest to find, and
         // it would show up on the real line instead.
         //
@@ -1450,7 +1536,7 @@ chained := 2.0 ** 3.0 ** 2.0;`,
       {
         // the qualified spelling in every place a member can appear: an initial value, a store, a
         // CASE label and a comparison. The initial value is the one place in this corpus where an
-        // enumeration starts somewhere other than its first member, so it checks that both backends
+        // enumeration starts somewhere other than its first member, so it checks that both engines
         // keep a declared starting value.
         name: 'Mode#Member names an enumeration value wherever a member can go',
         src: `TYPE Mode : (Idle, Running, Faulted); END_TYPE
@@ -1577,10 +1663,8 @@ m := Idle;`,
     title: 'named types: TYPE Name : ARRAY and plain aliases',
     cases: [
       {
-        // A subrange place holds its declared bounds at run time, in both backends: the interpreter
-        // in checkRange, the emitted module through inRange, both applied after the width coercion
-        // and before the store, which is the one call site there is. Without this case the two
-        // backends could disagree about subranges unnoticed.
+        // A subrange place holds its declared bounds at run time, on both engines (checkRange),
+        // applied after the width coercion and before the store.
         name: 'a store outside a subrange faults',
         src: `TYPE Percent : INT (0..100); END_TYPE
 VAR n : INT := 250; level : Percent; END_VAR
@@ -1621,7 +1705,7 @@ b2 := b[2]; a2 := a[2];`,
           { expect: { b2: 4, a2: 20 } },
           { expect: { b2: 40, a2: 20 } }, // doubled from a as last scan's write left it
         ],
-        oracle: { skip: 'MATIEC compiles this program, which is its verdict that the ST is valid, but the C it generates cannot pass an array into a function or take one back as the result ("aggregate value used where an integer was expected"), so the replay has nothing to run. STruC++ (3rd edition) builds it. The goldens are checked in-process, through both backends' },
+        oracle: { skip: 'MATIEC compiles this program, which is its verdict that the ST is valid, but the C it generates cannot pass an array into a function or take one back as the result ("aggregate value used where an integer was expected"), so the replay has nothing to run. STruC++ (3rd edition) builds it. The goldens are checked in-process, through both engines' },
       },
       {
         // the addend is `inc`, not `step`: MATIEC reserves STEP, a Sequential Function Chart keyword,
@@ -1985,6 +2069,144 @@ s := TIME_TO_STRING(T#1s500ms);`,
         divergence:
           'The output is an IEC duration literal (T#1s500ms); IEC does not fix a TIME_TO_STRING format. Chosen so the output round-trips back through STRING_TO_TIME.',
         oracle: { skip: 'same as REAL_TO_STRING - the format is implementation-defined, so a diff against MATIEC would be reporting a permitted difference' },
+      },
+    ],
+  },
+  {
+    title: 'WSTRING is a character type of its own',
+    // A WSTRING is written in double quotes, takes the string library and the comparisons as a STRING does, and never
+    // mixes with one: a value crosses with WSTRING_TO_STRING or STRING_TO_WSTRING. The goldens are the STRING group's,
+    // derived the same way. Only the two refusals that need no literal reach an external compiler (WSTRING_WITHHELD).
+    cases: [
+      {
+        name: 'the string library takes a WSTRING and answers one',
+        src: `VAR w : WSTRING := "Conveyor"; END_VAR
+VAR_OUTPUT n : INT; l : WSTRING; r : WSTRING; m : WSTRING; f : INT; g : INT; END_VAR
+n := LEN(w); l := LEFT(w, 3); r := RIGHT(w, 3); m := MID(w, 2, 4);
+f := FIND(w, "vey"); g := FIND(w, "zz");`,
+        steps: [{ expect: { n: 8, l: 'Con', r: 'yor', m: 've', f: 4, g: 0 } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'CONCAT, INSERT, DELETE and REPLACE edit a WSTRING',
+        src: `VAR_OUTPUT c : WSTRING; i : WSTRING; d : WSTRING; p : WSTRING; END_VAR
+c := CONCAT("LINE", "-01");
+i := INSERT("ABEF", "CD", 2);
+d := DELETE("ABCDEF", 2, 3);
+p := REPLACE("ABCDEF", "xy", 2, 3);`,
+        steps: [{ expect: { c: 'LINE-01', i: 'ABCDEF', d: 'ABEF', p: 'ABxyEF' } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        // a character code in a WSTRING literal is four hex digits, one UTF-16 code unit; the quote that does not
+        // close a literal is an ordinary character in it
+        name: 'a WSTRING literal has its own escapes, and each quote is plain inside the other literal',
+        src: `VAR_OUTPUT q : WSTRING; d : WSTRING; u : WSTRING; a : WSTRING; n : INT; m : INT; k : INT; END_VAR
+q := "say $"hi$""; d := "a$$b"; u := "$00E9t$00E9"; a := "it's";
+n := LEN(q); m := LEN("x$000Dy"); k := LEN('a"b');`,
+        steps: [{ expect: { q: 'say "hi"', d: 'a$b', u: 'été', a: "it's", n: 8, m: 3, k: 3 } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'WSTRING compares lexicographically by character code',
+        src: `VAR a : WSTRING := "apple"; b : WSTRING := "banana"; c : WSTRING := "Apple"; END_VAR
+VAR_OUTPUT isLess : BOOL; isSame : BOOL; isAtLeast : BOOL; upperFirst : BOOL; differs : BOOL; END_VAR
+isLess := a < b; isSame := a = "apple"; isAtLeast := a >= b; upperFirst := c < a; differs := NE(a, b);`,
+        steps: [{ expect: { isLess: true, isSame: true, isAtLeast: false, upperFirst: true, differs: true } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'MIN, MAX and SEL take WSTRINGs and answer one',
+        src: `VAR pick : BOOL := TRUE; END_VAR
+VAR_OUTPUT lo : WSTRING; hi : WSTRING; s : WSTRING; END_VAR
+lo := MIN("b", "a", "c"); hi := MAX("b", "a", "c"); s := SEL(pick, "off", "on");`,
+        steps: [{ expect: { lo: 'a', hi: 'c', s: 'on' } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'WSTRING_TO_STRING and STRING_TO_WSTRING carry the text across',
+        src: `VAR w : WSTRING := "wide"; END_VAR
+VAR_OUTPUT s : STRING; v : WSTRING; t : WSTRING; n : INT; END_VAR
+s := WSTRING_TO_STRING(w); v := STRING_TO_WSTRING(CONCAT(s, '-1'));
+t := INT_TO_WSTRING(-42); n := WSTRING_TO_INT("1234");`,
+        steps: [{ expect: { s: 'wide', v: 'wide-1', t: '-42', n: 1234 } }],
+        divergence:
+          'A STRING here holds any character a WSTRING does (an IEC STRING is single-byte), so the two conversions copy the text unchanged, where a target may have to drop or replace a character its STRING cannot hold.',
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'a store into a WSTRING truncates to its declared capacity',
+        src: `VAR short : WSTRING[3]; END_VAR VAR_OUTPUT out : WSTRING[8]; n : INT; END_VAR
+short := "abcdef"; out := short; n := LEN(short);`,
+        steps: [{ expect: { out: 'abc', n: 3 } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'a WSTRING is a struct field and an array element, each with its capacity',
+        src: `TYPE Label : STRUCT name : WSTRING[8]; id : INT; END_STRUCT; END_TYPE
+VAR t : Label; u : Label; a : ARRAY [0..2] OF WSTRING[4]; b : ARRAY [0..2] OF WSTRING[4]; END_VAR
+VAR_OUTPUT x : WSTRING; y : WSTRING; n : INT; id : INT; END_VAR
+t.name := "conveyor-long"; t.id := 7; u := t;
+a[1] := "abcdef"; b := a;
+x := u.name; y := b[1]; n := LEN(b[0]); id := u.id;`,
+        steps: [{ expect: { x: 'conveyor', y: 'abcd', n: 0, id: 7 } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'a WSTRING is a function result, an input and a VAR_IN_OUT',
+        src: `FUNCTION Wrap : WSTRING
+VAR_INPUT s : WSTRING; END_VAR
+Wrap := CONCAT("[", s, "]");
+END_FUNCTION
+FUNCTION_BLOCK Stamp
+VAR_IN_OUT text : WSTRING; END_VAR
+VAR_OUTPUT len : INT; last : WSTRING; END_VAR
+text := CONCAT(text, "!"); len := LEN(text); last := RIGHT(text, 1);
+END_FUNCTION_BLOCK
+VAR st : Stamp; w : WSTRING := "go"; END_VAR
+VAR_OUTPUT out : WSTRING; n : INT; l : WSTRING; END_VAR
+st(text := w); out := Wrap(w); n := st.len; l := st.last;`,
+        steps: [{ expect: { out: '[go!]', n: 3, l: '!' } }, { expect: { out: '[go!!]', n: 4, l: '!' } }],
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        // strictness, and the one WSTRING rule an external compiler checks here: no literal is involved
+        name: 'rejects a STRING stored into a WSTRING',
+        src: `VAR w : WSTRING; s : STRING; END_VAR
+w := s;`,
+        steps: [],
+        rejects: /cannot assign STRING to 'w' of type WSTRING \(write STRING_TO_WSTRING\(\.\.\.\)\)/,
+      },
+      {
+        name: 'rejects a WSTRING compared with a STRING',
+        src: `VAR w : WSTRING; s : STRING; b : BOOL; END_VAR
+b := w = s;`,
+        steps: [],
+        rejects: /cannot compare WSTRING with STRING; a STRING and a WSTRING do not mix \(convert one side: WSTRING_TO_STRING\(\.\.\.\) or STRING_TO_WSTRING\(\.\.\.\)\)/,
+      },
+      {
+        name: 'rejects a double-quoted literal stored into a STRING',
+        src: `VAR s : STRING; END_VAR
+s := "wide";`,
+        steps: [],
+        rejects: /cannot assign WSTRING to 's' of type STRING \(write WSTRING_TO_STRING\(\.\.\.\)\)/,
+        oracle: { skip: WSTRING_WITHHELD },
+      },
+      {
+        name: 'rejects a string function given a STRING and a WSTRING together',
+        src: `VAR w : WSTRING; s : STRING; END_VAR
+w := CONCAT(w, s);`,
+        steps: [],
+        rejects: /'CONCAT': a STRING and a WSTRING do not mix/,
+        oracle: { skip: 'MATIEC refuses the program, but for a reason of its own: its CONCAT takes no WSTRING at all ("Data type incompatibility for value passed in position 1"), so its verdict says nothing about mixing the two kinds' },
+      },
+      {
+        name: 'rejects a conversion given the other kind of text',
+        src: `VAR w : WSTRING; n : INT; END_VAR
+n := STRING_TO_INT(w);`,
+        steps: [],
+        rejects: /STRING_TO_INT converts from STRING, got WSTRING \(write WSTRING_TO_STRING\(\.\.\.\) first\)/,
+        oracle: { skip: WSTRING_WITHHELD },
       },
     ],
   },
@@ -2911,7 +3133,7 @@ g := drive^.Gain();`,
           { in: { useChild: false }, expect: { g: 1 } },
         ],
         oracle: {
-          skip: 'no external compiler here runs it. MATIEC has no references; STruC++ 0.6.2 refuses a METHOD called through a dereferenced reference ("Expected `Semicolon`, found `(`" at drive^.Gain()) and does not build REF() of a function block either. The goldens are checked in-process, through both engines and the emitted TypeScript',
+          skip: 'no external compiler here runs it. MATIEC has no references; STruC++ 0.6.2 refuses a METHOD called through a dereferenced reference ("Expected `Semicolon`, found `(`" at drive^.Gain()) and does not build REF() of a function block either. The goldens are checked in-process, through both engines',
         },
       },
       {
@@ -2944,7 +3166,7 @@ bump(target := r2, seen => hit);`,
         src: 'VAR r : REF_TO INT; x : INT; END_VAR\nx := r^;',
         steps: [{ throws: /a REF_TO that is NULL was dereferenced/ }],
         divergence: 'IEC 61131-3 makes dereferencing a NULL reference an error and leaves what a controller then does to the implementation. This engine faults the scan, naming it, as it faults a subscript out of range; STruC++\'s runtime stops the POU the same way (its NullReference fault). MATIEC has no references',
-        oracle: { skip: 'the fault is a null dereference in every compiled target: a scan fault has no comparable image, and asking an external run for one asks its harness to stop. The rule is pinned in-process, through both engines and the emitted TypeScript' },
+        oracle: { skip: 'the fault is a null dereference in every compiled target: a scan fault has no comparable image, and asking an external run for one asks its harness to stop. The rule is pinned in-process, through both engines' },
       },
       {
         name: 'rejects REF() of a CONSTANT, which the reference would write through to',
@@ -3765,6 +3987,229 @@ VAR c : Counter; got : INT; END_VAR
 got := c.Bump(step := 2);`,
         steps: [{ expect: { got: 2 } }, { expect: { got: 4 } }],
         oracle: { editionReject: OOP_EDITION },
+      },
+    ],
+  },
+  {
+    // LINT, ULINT and LWORD. A value past 2^53 is written here as its decimal digits, which is how a surface outside
+    // the engine reads one (types.ts TagValue): a number holds a whole number exactly only that far. Every golden is
+    // two's-complement arithmetic worked out by hand.
+    title: '64-bit integers: LINT, ULINT and LWORD are exact past what a number holds',
+    cases: [
+      {
+        // 2^53 + 1 is the first whole number a double cannot hold: as doubles, b would be 2^53 + 2 and d would be 0
+        name: 'LINT arithmetic is exact past 2^53',
+        src: `VAR a : LINT := 9007199254740993; b : LINT; c : LINT; d : LINT; END_VAR
+b := a + 2; c := a * 3; d := a - 9007199254740992;`,
+        steps: [{ expect: { a: '9007199254740993', b: '9007199254740995', c: '27021597764222979', d: 1 } }],
+      },
+      {
+        // the 64-bit case of 'overflow wraps two's-complement at each width'. (2^64 - 1)^2 = 2^128 - 2^65 + 1,
+        // which is 1 modulo 2^64.
+        name: 'overflow wraps two\'s-complement at 64 bits',
+        src: `VAR hi : LINT := 9223372036854775807; lo : LINT := -9223372036854775808; u : ULINT := 18446744073709551615;
+up : LINT; down : LINT; over : ULINT; sq : ULINT; END_VAR
+up := hi + 1; down := lo - 1; over := u + 1; sq := u * u;`,
+        steps: [{ expect: { up: '-9223372036854775808', down: '9223372036854775807', over: 0, sq: 1 } }],
+      },
+      {
+        // -(2^53 + 1) / 2 is -2^52 with -1 left over; (2^64 - 1) / 10 is 1844674407370955161 with 5 left over
+        name: '64-bit division truncates toward zero; MOD follows the dividend sign',
+        src: `VAR a : LINT := -9007199254740993; u : ULINT := 18446744073709551615; q : LINT; m : LINT; uq : ULINT; um : ULINT; END_VAR
+q := a / 2; m := a MOD 2; uq := u / 10; um := u MOD 10;`,
+        steps: [{ expect: { q: -4503599627370496, m: -1, uq: '1844674407370955161', um: 5 } }],
+      },
+      {
+        name: 'the least LINT divided by -1 wraps to itself',
+        src: `VAR lo : LINT := -9223372036854775808; minus : LINT := -1; q : LINT := 5; m : LINT := 5; END_VAR
+q := lo / minus; m := lo MOD minus;`,
+        steps: [{ expect: { q: '-9223372036854775808', m: 0 } }],
+        divergence:
+          'the quotient is 2^63, one more than a LINT holds. IEC leaves an overflow open; here it wraps, as every other overflow does, so the quotient is the least LINT again and the remainder 0',
+        oracle: { skip: 'the generated C divides the least 64-bit integer by -1, which is undefined behaviour in C and traps on x86: there is no image to compare' },
+      },
+      {
+        name: '64-bit division by zero faults the scan',
+        src: 'VAR n : LINT; q : LINT; END_VAR\nq := 100 / n;',
+        steps: [{ throws: /division by zero/ }],
+        oracle: { skip: 'same as integer division by zero - the fault is not observable in the generated C' },
+      },
+      {
+        // as doubles a and b are the same number
+        name: 'LINT comparisons are exact past 2^53',
+        src: `VAR a : LINT := 9007199254740993; b : LINT := 9007199254740992; more : BOOL; same : BOOL; notMore : BOOL; END_VAR
+more := a > b; same := a = b; notMore := a <= b;`,
+        steps: [{ expect: { more: true, same: false, notMore: false } }],
+      },
+      {
+        // -1 and 2^64 - 1 are the same 64 bits, and compare as the numbers they are
+        name: 'a LINT and a ULINT compare by their values, not their bits',
+        src: `VAR neg : LINT := -1; u : ULINT := 18446744073709551615; lt : BOOL; eq : BOOL; END_VAR
+lt := neg < u; eq := neg = u;`,
+        steps: [{ expect: { lt: true, eq: false } }],
+        divergence:
+          'IEC does not define a comparison across the signed and unsigned families. Here two whole numbers compare by their exact values, as the narrower ones do (docs/st-conformance.md, "64-bit integers")',
+        oracle: { skip: WIDE_MIX_UNCHECKED },
+      },
+      {
+        // the ULINT quotient of 100 by a DINT -1: the divisor becomes 2^64 - 1, so the quotient is 0
+        name: 'a 64-bit operation converts both operands to its result type first',
+        src: `VAR u : ULINT := 100; n : DINT := -1; q : ULINT; s : ULINT; END_VAR
+q := u / n; s := u + n;`,
+        steps: [{ expect: { q: 0, s: 99 } }],
+        divergence:
+          'IEC does not define an operation across the signed and unsigned families. Here the wider type is the result type, and both operands are converted to it before the operation, as C converts them (docs/st-conformance.md, "64-bit integers")',
+        oracle: { skip: WIDE_MIX_UNCHECKED },
+      },
+      {
+        // a rounds to 2^53 as a double, which is what r is
+        name: 'a LINT beside an LREAL compares as a number',
+        src: `VAR a : LINT := 9007199254740993; r : LREAL := 9007199254740992.0; same : BOOL; END_VAR
+same := a = r;`,
+        steps: [{ expect: { same: true } }],
+        divergence:
+          'IEC does not define a comparison of an integer with a real. Here the integer is converted to a number first, as a narrower one is, and a 64-bit one rounds to the nearest a double holds',
+        oracle: { skip: WIDE_MIX_UNCHECKED },
+      },
+      {
+        // w = 16#F0F0_F0F0_F0F0_F0F0, m = 16#0000_FFFF_0000_FFFF:
+        //   AND 16#0000_F0F0_0000_F0F0, OR 16#F0F0_FFFF_F0F0_FFFF, XOR 16#F0F0_0F0F_F0F0_0F0F, NOT 16#0F0F_0F0F_0F0F_0F0F
+        name: 'LWORD bit operations work over all 64 bits',
+        src: `VAR w : LWORD := 16#F0F0_F0F0_F0F0_F0F0; m : LWORD := 16#0000_FFFF_0000_FFFF; a : LWORD; o : LWORD; x : LWORD; n : LWORD; END_VAR
+a := w AND m; o := w OR m; x := w XOR m; n := NOT w;`,
+        steps: [{ expect: { a: 264913582878960, o: '17361658038237331455', x: '17361393124654452495', n: '1085102592571150095' } }],
+      },
+      {
+        // SHL by 4 drops the top digit: 16#0F0F_0F0F_0F0F_0F00. SHR by 60 leaves the top digit: 16#F. ROL by 4 brings
+        // it round: 16#0F0F_0F0F_0F0F_0F0F. ROR of 1 by 1 is the top bit, 2^63.
+        name: 'LWORD shifts and rotates work over all 64 bits',
+        src: `VAR w : LWORD := 16#F0F0_F0F0_F0F0_F0F0; one : LWORD := 1; l : LWORD; r : LWORD; rl : LWORD; rr : LWORD; END_VAR
+l := SHL(w, 4); r := SHR(w, 60); rl := ROL(w, 4); rr := ROR(one, 1);`,
+        steps: [{ expect: { l: '1085102592571150080', r: 15, rl: '1085102592571150095', rr: '9223372036854775808' } }],
+      },
+      {
+        // the 64-bit case of 'SHL/SHR are logical and width-bounded': shifting the whole width out leaves 0
+        name: 'an LWORD shifted by its whole width is 0',
+        src: 'VAR w : LWORD := 16#F0F0_F0F0_F0F0_F0F0; l : LWORD := 1; r : LWORD := 1; END_VAR\nl := SHL(w, 64); r := SHR(w, 64);',
+        steps: [{ expect: { l: 0, r: 0 } }],
+        oracle: {
+          skip: 'MATIEC writes the shift as a C shift, and a 64-bit value shifted by 64 is undefined behaviour in C: built for x86 it leaves the word unchanged (measured: SHL(w, 64) answers w). A narrower word is promoted to int first, so its whole-width shift is defined and is replayed above',
+        },
+      },
+      {
+        // the low 32 bits of 2^53 + 1 are 1; -1 as a UDINT is 2^32 - 1, and as a ULINT 2^64 - 1
+        name: 'conversions between 64-bit and narrower integers keep the low bits',
+        src: `VAR big : LINT := 9007199254740993; neg : LINT := -1; d : DINT; u : UDINT; i : INT; up : LINT; wide : ULINT; back : LINT; END_VAR
+d := LINT_TO_DINT(big); u := LINT_TO_UDINT(neg); i := LINT_TO_INT(big); up := DINT_TO_LINT(-7);
+wide := LINT_TO_ULINT(neg); back := ULINT_TO_LINT(wide);`,
+        steps: [{ expect: { d: 1, u: 4294967295, i: 1, up: -7, wide: '18446744073709551615', back: -1 } }],
+      },
+      {
+        name: 'a LINT converts to and from a STRING exactly',
+        src: `VAR big : LINT := 9007199254740993; digits : STRING := '9007199254740993'; s : STRING; back : LINT; END_VAR
+s := LINT_TO_STRING(big); back := STRING_TO_LINT(digits);`,
+        steps: [{ expect: { s: '9007199254740993', back: '9007199254740993' } }],
+      },
+      {
+        // the labels are past 32 bits, where a narrower selector's stop
+        name: 'CASE selects on a LINT',
+        src: `VAR which : LINT := 5000000000; hit : INT; END_VAR
+CASE which OF
+  1: hit := 1;
+  4999999999..5000000001: hit := 2;
+ELSE hit := 3;
+END_CASE;`,
+        steps: [{ expect: { hit: 2 } }],
+      },
+      {
+        // four terms from 2^53: 4 * 2^53 + 6. As doubles the bounds are 2^53 and 2^53 + 4.
+        name: 'FOR counts in a LINT past 2^53',
+        src: `VAR first : LINT := 9007199254740992; last : LINT := 9007199254740995; i : LINT; sum : LINT; END_VAR
+sum := 0;
+FOR i := first TO last DO sum := sum + i; END_FOR;`,
+        steps: [{ expect: { sum: '36028797018963974' } }],
+      },
+      {
+        // the same four terms, the bounds written out
+        name: 'FOR bounds written as literals past 2^53 are exact',
+        src: `VAR i : LINT; sum : LINT; END_VAR
+sum := 0;
+FOR i := 9007199254740992 TO 9007199254740995 DO sum := sum + i; END_FOR;`,
+        steps: [{ expect: { sum: '36028797018963974' } }],
+      },
+      {
+        name: 'rejects a LINT stored into a DINT without a conversion',
+        src: 'VAR d : DINT; l : LINT; END_VAR\nd := l;',
+        steps: [],
+        rejects: /cannot assign LINT to 'd' of type DINT \(write LINT_TO_DINT/,
+      },
+      {
+        name: 'rejects arithmetic on an LWORD',
+        src: 'VAR w : LWORD := 1; r : LWORD; END_VAR\nr := w + 1;',
+        steps: [],
+        rejects: /\+ is arithmetic; 'LWORD' is a bit string/,
+      },
+      {
+        // 2^64: one more than a ULINT holds
+        name: 'rejects a literal no integer type holds',
+        src: 'VAR u : ULINT := 18446744073709551616; END_VAR',
+        steps: [],
+        rejects: /does not fit in any integer type/,
+      },
+    ],
+  },
+  {
+    title: 'typed counters and edge-detecting inputs',
+    cases: [
+      {
+        // loaded with 40000, past what the plain CTUD's INT holds, then one count up
+        name: 'CTUD_DINT counts past what an INT holds',
+        src: `VAR c : CTUD_DINT; up : BOOL; load : BOOL; pv : DINT; n : DINT; qu : BOOL; END_VAR
+c(CU := up, CD := FALSE, R := FALSE, LD := load, PV := pv);
+n := c.CV; qu := c.QU;`,
+        steps: [
+          { in: { load: true, pv: 40000 }, expect: { n: 40000, qu: true } },
+          { in: { load: false, pv: 50000, up: true }, expect: { n: 40001, qu: false } },
+          { in: { up: false }, expect: { n: 40001 } },
+          { in: { up: true }, expect: { n: 40002 } },
+        ],
+      },
+      {
+        // loaded with 2^53 on the first scan, then one count up: 2^53 + 1, which a double does not hold
+        name: 'CTUD_LINT counts exactly past 2^53',
+        src: `VAR c : CTUD_LINT; up : BOOL; first : BOOL := TRUE; pv : LINT := 9007199254740992; n : LINT; END_VAR
+c(CU := up, CD := FALSE, R := FALSE, LD := first, PV := pv);
+first := FALSE; pv := 9007199254740999;
+n := c.CV;`,
+        steps: [{ expect: { n: '9007199254740992' } }, { in: { up: true }, expect: { n: '9007199254740993' } }],
+      },
+      {
+        // the input is TRUE inside the block only on the call where the argument rose: the first call compares
+        // with FALSE, so a TRUE there is a rise
+        name: 'an R_EDGE input reads TRUE on the call its argument rose',
+        src: `FUNCTION_BLOCK Rises
+VAR_INPUT go : BOOL R_EDGE; END_VAR
+VAR_OUTPUT n : INT; END_VAR
+IF go THEN n := n + 1; END_IF;
+END_FUNCTION_BLOCK
+VAR c : Rises; sig : BOOL; total : INT; END_VAR
+c(go := sig);
+total := c.n;`,
+        steps: [
+          { in: { sig: true }, expect: { total: 1 } },
+          { in: { sig: true }, expect: { total: 1 } },
+          { in: { sig: false }, expect: { total: 1 } },
+          { in: { sig: true }, expect: { total: 2 } },
+        ],
+        oracle: {
+          skip: 'MATIEC reads the R_EDGE declaration and then does not know the variable: every use of it in the block reports "Variable not declared in this scope" (measured on this case). The qualifier is IEC 2nd edition, so this is a limit of that compiler, and the case is held in-process, through both engines',
+        },
+      },
+      {
+        name: 'rejects R_EDGE on anything but a BOOL input of a function block',
+        src: 'FUNCTION_BLOCK B VAR_INPUT n : INT R_EDGE; END_VAR END_FUNCTION_BLOCK\nVAR b : B; END_VAR\nb();',
+        steps: [],
+        rejects: /R_EDGE marks a BOOL in VAR_INPUT of a FUNCTION_BLOCK/,
       },
     ],
   },

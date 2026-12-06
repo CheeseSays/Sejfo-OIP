@@ -5,7 +5,7 @@ import { DEFAULT_ROTATE_SNAP_DEG } from '../../core/types'
 import { defaultTranslateSnap, toStored, unitView } from '../../core/units'
 import { sceneDisplayUnits } from '../../core/scene/sceneUnits'
 import type { EditorController } from '../controller'
-import { keyHint, withKey } from '../keyHint'
+import { IS_MAC, keyHint, withKey } from '../keyHint'
 import type { EditorState, EditorStore, ToolMode } from '../store/store'
 import { useDismiss } from './popover'
 import { defineMessages, t, type MessageId } from '../../core/i18n'
@@ -25,7 +25,7 @@ const M = defineMessages('viewportToolbar', {
   useLocalSpace: 'Use Local Space',
   spaceLocal: 'Local',
   spaceGlobal: 'Global',
-  gridSnapTitle: '{label}: hold Ctrl during a drag to invert',
+  gridSnapTitle: '{label}: hold {ctrl} during a drag to invert',
   useGridSnap: 'Use grid snap',
   liveSnapTitle: '{label}: hold Alt to escape for one drag. {faceKey} toggles just face snap (tiling parts flushing onto neighbor faces).',
   liveSnap: 'Toggle live (part) snap',
@@ -329,7 +329,7 @@ export function ViewportToolbar({ store, state, controller }: ViewportToolbarPro
         {/* Orientation: Local Space. No Perspective/Orthogonal toggle: the orthographic view anyone wants
             is an axis view, which clicking an orbit-gizmo axis ball switches to (and reverts once you orbit
             off). The explicit toggle keeps O / Numpad 5 and is in the command palette (commands.ts
-            view.projection). "Use Trackball" is in Settings > Preferences > Editing and keeps U: it is a
+            view.projection). "Use Trackball" is in Settings > Navigation > Editing and keeps U: it is a
             persisted, default-off preference for how one gizmo region answers a drag (the rotate rings'
             interior sphere, gizmo.ts `rotTrackball`), set once, and it does nothing on conveyors, which set
             `rotateYawOnly` and lock the tilt rings. */}
@@ -350,7 +350,10 @@ export function ViewportToolbar({ store, state, controller }: ViewportToolbarPro
             and Snap-to-Floor - all the snapping controls in one place. */}
         <button
           className={`viewport-tool${gridSnap.enabled ? ' active' : ''}`}
-          title={t(M.gridSnapTitle, { label: withKey(t(M.useGridSnap), 'snap.grid') })}
+          title={t(M.gridSnapTitle, {
+            label: withKey(t(M.useGridSnap), 'snap.grid'),
+            ctrl: IS_MAC ? '⌘' : 'Ctrl', // i18n-ok: modifier key name
+          })}
           onClick={() => store.toggleGridSnap()}
         >
           <GridSnapIcon />
@@ -403,7 +406,7 @@ export function ViewportToolbar({ store, state, controller }: ViewportToolbarPro
         >
           <JointGizmoIcon />
         </button>
-        {/* Shadow-map resolution and the performance read-out are in Settings > Preferences (Graphics), not
+        {/* Shadow-map resolution and the performance read-out are in Settings > Graphics, not
             here. Every button in this cluster changes the viewport on click, but shadow resolution applies
             only on the next load (a live shadow-map resize blacks out the WebGPU bundled pass; see
             src/render/quality.ts). The read-out is an instrument, not something drawn on the scene, and sits

@@ -6,7 +6,7 @@
 // and each label, default and status line the page quotes is looked up on the page first.
 //
 //   step 2  the parts' Comms fields set through the Inspector, to the page's addresses
-//   step 4  PLC Controllers... from the palette; "S7 PUT/GET"; the CPU, port, rack and slot defaults; the PUT/GET reminder;
+//   step 4  Controller Properties... from the palette; "S7 PUT/GET"; the CPU, port, rack and slot defaults; the PUT/GET reminder;
 //           the two points it lists; the consent prompt's wording, read from the shell's source
 //   step 5  Play with nothing listening waits and says so; a wrong slot is refused with the page's advice; PUT/GET off
 //           names the checkbox and holds the belt; ticking it (the stand-in allowing PUT/GET) mid-run lets the belt
@@ -197,7 +197,7 @@ async function main() {
     const main = readFileSync(join(DESKTOP_DIR, 'main.cjs'), 'utf8')
     const plcIo = readFileSync(join(DESKTOP_DIR, 'plcIo.cjs'), 'utf8')
     const prompt = says('Allow Open Industry Project to connect to a PLC at 192.168.0.1:102?')
-    expect(main.includes('message: `Allow Open Industry Project to ${what}?`') && plcIo.includes('const what = `connect to a PLC at ${host}:${port}`'), `the shell's consent prompt reads "${prompt}"`)
+    expect(main.includes('message: `Allow Open Industry Project to ${what}?`') && plcIo.includes("const what = `connect to ${link === MQTT_LINK ? 'an MQTT broker' : 'a PLC'} at ${host}:${port}`"), `the shell's consent prompt reads "${prompt}"`)
 
     // the run's CPU is the stand-in on this machine
     const setField = async (loc, value) => {

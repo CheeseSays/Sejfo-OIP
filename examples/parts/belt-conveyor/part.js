@@ -8,12 +8,13 @@
 // This is the part's source. `npm run build-parts` writes behavior.ts (this script as the app ships it, with the
 // _shared/ modules it imports joined in and `manifest` left out) and rig.json (the manifest).
 
-import { commandedSpeed, conveyorDrive, driveFeedbackParams, driveRampParams, publishDrive, rampedSpeed } from '../_shared/conveyorDrive.js'
+import { commandedSpeed, conveyorDrive, driveAgain, driveFeedbackParams, driveRampParams, publishDrive, rampedSpeed } from '../_shared/conveyorDrive.js'
 import { frictionParam } from '../_shared/conveyorFriction.js'
 import { METRIC_ONLY, reportSpeed, speedFpmTagParam, speedUnitParams } from '../_shared/conveyorUnits.js'
 import { HOLE_PANEL, holePanel } from '../_shared/guardHolePanel.js'
 import { guardMitresParam, mitreLookup, railCutLookup, railCutsParam, railEndBands } from '../_shared/guardMitre.js'
 import { LEG_CLEARANCE, LEG_END_INSET, LEG_SPACING, legPieces } from '../_shared/legs.js'
+import { EYE_CLEAR, guardHeightOf, guardHeightParam } from '../_shared/guardHeight.js'
 
 const drive = conveyorDrive() // the ramp, the pulse and the encoder, remembered between steps
 
@@ -77,6 +78,7 @@ definePart({
     frameRails: { type: 'boolean', default: true, label: 'Frame rails', group: 'Guards', desc: 'Structural rails down both sides of the bed. Cosmetic - the running surface and its collision are unaffected.' },
     leftGuard: { type: 'boolean', default: true, label: 'Left guard', group: 'Guards', desc: 'Guard wall down the left side, looking along travel. This is a real barrier, so turning it off lets cargo leave the belt sideways.' },
     rightGuard: { type: 'boolean', default: true, label: 'Right guard', group: 'Guards', desc: 'Guard wall down the right side, looking along travel. This is a real barrier, so turning it off lets cargo leave the belt sideways.' },
+    ...guardHeightParam('Guards'),
     // side-guard openings as [start m, end m, side] rows — arc-length from the tail; side −1 = left, +1 =
     // right, 0 = both. Cuts a gap in the guard wall's render AND collision (a sensor, a transfer).
     // Neighbour-auto openings (a guard opening itself where another conveyor butts) stay a host concern.
@@ -292,14 +294,15 @@ definePart({
       flushBend(poly.length - 1)
       return { runs: runs, bends: bends, cum: cum }
     })(framePath)
-    // unit rail template: wall + flange swept 1 m along +X, cross-section z-local (0 = belt edge, +0.03 = flange tip)
+    // unit rail template: wall + flange swept 1 m along +X, cross-section z-local (0 = belt edge, +0.03 = flange tip);
+    // the flange covers the wall's top too (z 0..0.03): a flange that began at the wall's outer face shared that plane with the guard sheet standing in it, and the two flickered seen from the bed
     var UNIT_X = [[0, 0, 0], [1, 0, 0]]
     // CAPS: every piece's ends are closed. A straight piece that continues into a bend hides its cap inside the
     // joint; one that stops (a drum end, an opening edge, a retracted junction) would otherwise show a hollow tube.
     var CAPS = { caps: true }
     var railTemplate = g.merge(
       g.sweep([[FB, 0], [FB, 0.01], [-0.005, 0.01], [-0.005, 0]], UNIT_X, CAPS),
-      g.sweep([[-0.005, 0.01], [-0.005, 0.03], [0, 0.03], [0, 0.01]], UNIT_X, CAPS),
+      g.sweep([[-0.005, 0], [-0.005, 0.03], [0, 0.03], [0, 0]], UNIT_X, CAPS),
     )
     // a straight piece from (ax,ay)..(bx,by) at side 'sign': scale.x = length, tilt = Z-rotation. The −Z side
     // is the same prism RUN BACKWARDS (anchored at the far end, yawed 180° so local +z lands on −z), NOT a
@@ -370,7 +373,7 @@ definePart({
           if (bpoly.length < 2) continue
           var z0 = bsg * hw, z1 = bsg * (hw + 0.01), z2 = bsg * (hw + 0.03)
           bendRails.push(g.sweep([[FB, z0], [FB, z1], [-0.005, z1], [-0.005, z0]], bpoly, CAPS))
-          bendRails.push(g.sweep([[-0.005, z1], [-0.005, z2], [0, z2], [0, z1]], bpoly, CAPS))
+          bendRails.push(g.sweep([[-0.005, z0], [-0.005, z2], [0, z2], [0, z0]], bpoly, CAPS))
         }
       }
       if (bendRails.length) frameBends = { desc: g.merge.apply(g, bendRails), finish: 'frame' }
@@ -416,10 +419,10 @@ definePart({
     // intersected with the run/bend arc-ranges and each overlap emitted through its own channel.
     // the guard section, z measured outward from the guard's inner face: sheet 0..0.005, then the top return
     // out to LIP. Concave (an L), which the capped sweep triangulates properly.
-    var LIP = 0.025, LIP_T = 0.005
+    var LIP = 0.025, LIP_T = 0.005, GH = guardHeightOf(p)
     function guardSection(zIn, sign) {
       var z1 = zIn + sign * 0.005, z2 = zIn + sign * LIP
-      return [[-0.005, zIn], [-0.005, z1], [0.15 - LIP_T, z1], [0.15 - LIP_T, z2], [0.15, z2], [0.15, zIn]]
+      return [[-0.005, zIn], [-0.005, z1], [GH - LIP_T, z1], [GH - LIP_T, z2], [GH, z2], [GH, zIn]]
     }
     var guardTemplate = g.sweep(guardSection(0, 1), UNIT_X, CAPS)
     // point at arc-length s within a straight run (collinear, so linear interpolation is exact)
@@ -438,8 +441,8 @@ definePart({
     function mitreFill(xe, hiEnd, c) {
       var into = hiEnd ? -1 : 1, xs = xe + into * c * LIP, xt = xe + into * c * 0.005
       return g.merge(
-        g.extrude([[xe, 0], [xt, 0.005], [xs, 0.005], [xs, 0]], -0.005, 0.15, { axis: 'y' }),
-        g.extrude([[xt, 0.005], [xs, LIP], [xs, 0.005]], 0.15 - LIP_T, 0.15, { axis: 'y' }),
+        g.extrude([[xe, 0], [xt, 0.005], [xs, 0.005], [xs, 0]], -0.005, GH, { axis: 'y' }),
+        g.extrude([[xt, 0.005], [xs, LIP], [xs, 0.005]], GH - LIP_T, GH, { axis: 'y' }),
       )
     }
     var ops = Array.isArray(p.guardOpenings) ? p.guardOpenings : []
@@ -519,7 +522,7 @@ definePart({
     var guardMitreFill = mitreFills.length ? { desc: g.merge.apply(g, mitreFills), finish: 'guard' } : null
     // the hole panels: one part per hole height, its instances every panel cut at it. VISUAL ONLY (no collision):
     // the host builds the guard's collider without the holes, so cargo still meets a whole wall.
-    var holeParts = Object.keys(holePanels).sort().map(function (k) { return { desc: holePanel(g, holePanels[k].y, true), finish: 'guard', instances: holePanels[k].insts } })
+    var holeParts = Object.keys(holePanels).sort().map(function (k) { return { desc: holePanel(g, holePanels[k].y, !(GH < EYE_CLEAR), GH), finish: 'guard', instances: holePanels[k].insts } })
 
     // deck Y at a plan-X station, interpolated between the bracketing path points: a straight incline run is
     // just its 2 endpoints, so nearest-point would snap a mid-run leg to a run end — out by its whole rise.
@@ -675,10 +678,10 @@ definePart({
     if (railFills.length) parts.push({ desc: g.merge.apply(g, railFills), finish: 'frame' })
     return parts
   },
-  step(ctx) {
+  react(ctx) {
     // Tag precedence: speedTag (REAL in) replaces the speed param as the commanded speed; runTag (BOOL)
     // gates it to 0, but ONLY while a controller actually drives the tag (ctx.tagDriven, output ownership) —
-    // undriven, the authored speed rules; runningTag (BOOL out) = effective speed ≠ 0, written every step.
+    // undriven, the authored speed rules; runningTag (BOOL out) = effective speed ≠ 0, written on every call.
     // the unit the conveyor is set up in: everything below this line is m/s
     const cmd = commandedSpeed(ctx)
     const fpm = cmd.fpm, commanded = cmd.commanded
@@ -693,5 +696,7 @@ definePart({
     // flow axis = the part's local +X in world space; the host redistributes this speed along each segment's
     // own tangent, so cargo is carried up/over an incline too.
     ctx.setSurfaceVelocity({ x: ctx.forward.x * s, y: 0, z: ctx.forward.z * s })
+    // the next tick is needed only while the drive ramps or counts travel (conveyorDrive.js)
+    driveAgain(ctx, drive, running ? commanded : 0)
   },
 })

@@ -164,7 +164,7 @@ const ROW_LENGTH = 2 * CASE.length
  * it, so a turned row does not come to rest where it formed. Measured off the running cell
  * (e2e/verify-layer-palletizer.mjs prints where every case sits when the layer completes).
  */
-const PLOW_DRIFT_Z = 0.23
+const PLOW_DRIFT_Z = 0.34
 /**
  * How far a roller conveyor's side guard stands proud of its deck: the rig seats a guard's centre at
  * `width/2 + 0.0125` and it is 0.005 thick, so its inner face - the surface cargo actually touches - is half a bed
@@ -957,7 +957,7 @@ const AGV_REVERSE_RANGE = 3.5
  * leading face at x 6.224 against a beam at 6.200. One number for the lane, since it is the same lane speed,
  * load and eye, and the only measured quantity left in the trucks' geometry.
  *
- * If it drifts, e2e/verify-agv-lane-pick.mjs is what says so: it prints how far the blade ends up through the
+ * If it drifts, e2e/verify-agv-rack-putaway.mjs is what says so: it prints how far the blade ends up through the
  * pallet, and fails outright once a truck is lining up short enough to be reaching for the load rather than
  * carrying it. Re-measure by reading that number rather than by eye.
  */
@@ -1331,7 +1331,7 @@ VAR_OUTPUT
   Exec : BOOL;
   Fork : BOOL;
   Want : BOOL;
-  Step : INT;
+  TripStep : INT;
   Slot : INT;
   Done : BOOL;
 END_VAR
@@ -1351,47 +1351,47 @@ IF Moving THEN
   IF Started AND Idle THEN Moving := FALSE; END_IF;
 END_IF;
 
-Lift(IN := Enable AND (Step = 20) AND NOT Moving, PT := T#600ms);
-Drop(IN := Enable AND (Step = 30) AND NOT Moving, PT := T#600ms);
+Lift(IN := Enable AND (TripStep = 20) AND NOT Moving, PT := T#600ms);
+Drop(IN := Enable AND (TripStep = 30) AND NOT Moving, PT := T#600ms);
 
 (* this trip's pick: PickStride 0 picks from the same rows every trip; above 0, each trip's pick starts that many
    rows further on *)
 pk :=PickBase + PickStride * Slot;
 Send := -1;
 IF Enable THEN
-  CASE Step OF
-    0:  IF Request AND Idle AND NOT Done THEN Want := TRUE;         Step := 5;  END_IF;
-    5:  IF Grant THEN wi := 0;                                      Step := 6;  END_IF;
+  CASE TripStep OF
+    0:  IF Request AND Idle AND NOT Done THEN Want := TRUE;         TripStep := 5;  END_IF;
+    5:  IF Grant THEN wi := 0;                                      TripStep := 6;  END_IF;
     6:  IF NOT Moving THEN
           IF wi < WayOut THEN  Send := WayBase + wi; wi := wi + 1;
-          ELSE                 Send := pk;                    Step := 12; END_IF;
+          ELSE                 Send := pk;                    TripStep := 12; END_IF;
         END_IF;
-    12: IF NOT Moving THEN     Send := pk + 1;                Step := 14; END_IF;
-    14: IF NOT Moving THEN     Send := pk + 2;                Step := 16; END_IF;
-    16: IF NOT Moving THEN     Send := pk + 3;                Step := 20; END_IF;
+    12: IF NOT Moving THEN     Send := pk + 1;                TripStep := 14; END_IF;
+    14: IF NOT Moving THEN     Send := pk + 2;                TripStep := 16; END_IF;
+    16: IF NOT Moving THEN     Send := pk + 3;                TripStep := 20; END_IF;
     20: IF NOT Moving THEN
           Fork := TRUE;
-          IF Lift.Q THEN       Send := pk + 4; wi := 0;       Step := 22; END_IF;
+          IF Lift.Q THEN       Send := pk + 4; wi := 0;       TripStep := 22; END_IF;
         END_IF;
     22: IF NOT Moving THEN
           IF wi < WayMid THEN  Send := WayBase + WayOut + wi; wi := wi + 1;
-          ELSE                 Send := DropBase + 4 * Slot;         Step := 24; END_IF;
+          ELSE                 Send := DropBase + 4 * Slot;         TripStep := 24; END_IF;
         END_IF;
-    24: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 1;     Step := 25; END_IF;
-    25: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 2;     Step := 30; END_IF;
+    24: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 1;     TripStep := 25; END_IF;
+    25: IF NOT Moving THEN     Send := DropBase + 4 * Slot + 2;     TripStep := 30; END_IF;
     30: IF NOT Moving THEN
           Fork := FALSE;
-          IF Drop.Q THEN       Send := DropBase + 4 * Slot + 3; wi := 0; Step := 32; END_IF;
+          IF Drop.Q THEN       Send := DropBase + 4 * Slot + 3; wi := 0; TripStep := 32; END_IF;
         END_IF;
     32: IF NOT Moving THEN
           IF wi < WayIn THEN   Send := WayBase + WayOut + WayMid + wi; wi := wi + 1;
           ELSE
             Slot := Slot + 1;
             IF Slot > Slots - 1 THEN Slot := Slots - 1; Done := TRUE; END_IF;
-            Send := 0;                                             Step := 40;
+            Send := 0;                                             TripStep := 40;
           END_IF;
         END_IF;
-    40: IF NOT Moving THEN      Want := FALSE;                      Step := 0;  END_IF;
+    40: IF NOT Moving THEN      Want := FALSE;                      TripStep := 0;  END_IF;
   END_CASE;
 END_IF;
 IF Send >= 0 THEN
@@ -1427,7 +1427,7 @@ END_VAR
 VAR
   State   : INT; (* 0 idle, 1 the outer eye blocked, 2 muted, 9 expired *)
   Broken  : BOOL; (* the load has reached the curtain in this muting *)
-  Limit   : TON;
+  MuteTimer : TON;
 END_VAR
 
 IF NOT Enable THEN
@@ -1441,8 +1441,8 @@ ELSE
     9: IF NOT (A1 OR A2) THEN State := 0; END_IF;
   END_CASE;
 END_IF;
-Limit(IN := State = 2, PT := MaxTime);
-IF Limit.Q THEN State := 9; END_IF;
+MuteTimer(IN := State = 2, PT := MaxTime);
+IF MuteTimer.Q THEN State := 9; END_IF;
 Muted := State = 2;
 Expired := State = 9;
 Clear := Ossd OR Muted;
@@ -1477,7 +1477,7 @@ VAR
   Shifted    : R_TRIG;
   layerDone  : BOOL;
 
-  Step       : INT;
+  ArmStep    : INT;
   OutStep    : INT := 100;
   Moving     : BOOL;
   Started    : BOOL;
@@ -1530,6 +1530,77 @@ VAR
   tripped    : BOOL;
   (* every emergency stop on the line released: their normally-closed contacts in series, as on a safety relay *)
   eStopOk    : BOOL;
+END_VAR
+VAR_EXTERNAL
+  EStop      : BOOL;
+  EStopDock  : BOOL;
+  EStopGate  : BOOL;
+  EStopSupply : BOOL;
+  EStopOutfeed : BOOL;
+  FlexRun    : BOOL;
+  CaseCurtain : BOOL;
+  CaseMuteA1 : BOOL;
+  CaseMuteA2 : BOOL;
+  CaseMuted  : BOOL;
+  FeedCurtain : BOOL;
+  FeedMuteA1 : BOOL;
+  FeedMuteA2 : BOOL;
+  FeedMuted  : BOOL;
+  OutCurtain : BOOL;
+  OutMuteA1  : BOOL;
+  OutMuteA2  : BOOL;
+  OutMuted   : BOOL;
+  Start      : BOOL;
+  Stop       : BOOL;
+  Guard      : BOOL;
+  ArmEnable  : BOOL;
+  CycleEnable : BOOL;
+  BoxAtEye   : BOOL;
+  Cases      : DINT;
+  RowReady   : BOOL;
+  LayerReady : BOOL;
+  ArmIdle    : BOOL;
+  ArmExec    : BOOL;
+  PalletIn   : BOOL;
+  LoadOut    : BOOL;
+  ArmCmd     : INT;
+  LaneFull   : BOOL;
+  TurnCmd    : REAL;
+  Pallets    : DINT;
+  TurnDone   : BOOL;
+  WrapInPos  : BOOL;
+  WrapStart  : BOOL;
+  WrapDone   : BOOL;
+  TurnEye    : BOOL;
+  RackIdle   : BOOL;
+  RackCmd    : INT;
+  RackFork   : BOOL;
+  RackExec   : BOOL;
+  MagLevel   : INT;
+  PalletReady : BOOL;
+  SupplyIdle : BOOL;
+  SupplyCmd  : INT;
+  SupplyFork : BOOL;
+  SupplyExec : BOOL;
+  Infeed     : REAL;
+  RowForm    : REAL;
+  ShiftSpeed : REAL;
+  SpawnRun   : BOOL;
+  LoadFlex   : BOOL;
+  FlexFull   : BOOL;
+  PalletOut  : REAL;
+  DeckRun    : REAL;
+  TurnRun    : REAL;
+  Lane       : REAL;
+  PalletLift : BOOL;
+  DispBusy   : BOOL;
+  PalletInfeed : REAL;
+  PalletXfer : REAL;
+  PalletDispense : BOOL;
+  Turn       : BOOL;
+  Shift      : BOOL;
+  Tower      : INT;
+  StartLamp  : BOOL;
 END_VAR
 LADDER
   (* the emergency stops: the operator station's, the trailer's, the cell gate's, the pallet supply's and the
@@ -1584,18 +1655,18 @@ LADDER
   |LoadOut| LoadLeft(CLK);
   (* the arm's cycle: every step tests the step as the scan found it. The robot runs its own jobs (its Inspector):
      job 1 picks the layer and lifts it clear, job 2 + n places it as course n and goes home *)
-  MOVE(IN := Step, OUT => armNow);
+  MOVE(IN := ArmStep, OUT => armNow);
   GE(IN1 := placeIdx, IN2 := ${COURSES - 1}, OUT) (lastLayer);
   EQ(IN1 := OutStep, IN2 := 0, OUT) (outIdle);
   (* 0: a layer is ready and the pallet has room: pick it *)
   EQ(IN1 := armNow, IN2 := 0, OUT) |safe| (R picking);
-  EQ(IN1 := armNow, IN2 := 0, OUT) |safe| |layerDone| |/palletFull| MOVE(IN := layerIdx, OUT => placeIdx) MOVE(IN := 1, OUT => ArmCmd) MOVE(IN := 10, OUT => Step) (S ArmExec) (S Moving) (R Started) (S picking);
+  EQ(IN1 := armNow, IN2 := 0, OUT) |safe| |layerDone| |/palletFull| MOVE(IN := layerIdx, OUT => placeIdx) MOVE(IN := 1, OUT => ArmCmd) MOVE(IN := 10, OUT => ArmStep) (S ArmExec) (S Moving) (R Started) (S picking);
   (* 10: the layer is up off the deck, so the deck is clear for the next one; place this one *)
-  EQ(IN1 := armNow, IN2 := 10, OUT) |safe| |/Moving| MOVE(IN := 0, OUT => rowPhase) MOVE(IN := 0, OUT => rowSent) MOVE(IN := 0, OUT => rowsPushed) ADD(IN1 := layerIdx, IN2 := 1, OUT => layerIdx) ADD(IN1 := placeIdx, IN2 := 2, OUT => ArmCmd) MOVE(IN := 20, OUT => Step) (R picking) (S ArmExec) (S Moving) (R Started) (layerStep);
+  EQ(IN1 := armNow, IN2 := 10, OUT) |safe| |/Moving| MOVE(IN := 0, OUT => rowPhase) MOVE(IN := 0, OUT => rowSent) MOVE(IN := 0, OUT => rowsPushed) ADD(IN1 := layerIdx, IN2 := 1, OUT => layerIdx) ADD(IN1 := placeIdx, IN2 := 2, OUT => ArmCmd) MOVE(IN := 20, OUT => ArmStep) (R picking) (S ArmExec) (S Moving) (R Started) (layerStep);
   GE(IN1 := layerIdx, IN2 := ${COURSES}, OUT) |layerStep| MOVE(IN := 0, OUT => layerIdx);
   (* 20: placed and home; after the last layer the pallet goes out, once the outfeed is free *)
-  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |lastLayer| |outIdle| MOVE(IN := 100, OUT => OutStep) MOVE(IN := 0, OUT => Step) (S palletFull);
-  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |/lastLayer| MOVE(IN := 0, OUT => Step);
+  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |lastLayer| |outIdle| MOVE(IN := 100, OUT => OutStep) MOVE(IN := 0, OUT => ArmStep) (S palletFull);
+  EQ(IN1 := armNow, IN2 := 20, OUT) |safe| |/Moving| |/lastLayer| MOVE(IN := 0, OUT => ArmStep);
   (* the outfeed: its steps test the step as the scan found it, after the arm may have started it *)
   MOVE(IN := OutStep, OUT => outNow);
   (* 100: the load may leave once the staging lane is clear: square the turntable to receive it. A load leaving the
@@ -1623,12 +1694,12 @@ LADDER
   (* the rack truck fetches the load once the lane is full, and not while it is still filling. A truck box's power
      flow in is its Enable and out is its Exec, which is what the coil after it carries to the truck *)
   |LaneFull| |/laneRun| (request);
-  |safe| Truck(Enable, Idle := RackIdle, Grant := TRUE, Request := request, PickBase := ${AGV_PICK_BASE}, WayBase := ${AGV_WAY_BASE}, WayOut := ${RACK_WAYS.out}, WayMid := ${RACK_WAYS.mid}, WayIn := ${RACK_WAYS.in}, DropBase := ${RACK_BAY_BASE}, Slots := ${RACK_SLOTS}, Cmd => RackCmd, Fork => RackFork, Step => TruckStep, Slot => TruckSlot, Done => TruckDone) (RackExec);
+  |safe| Truck(Enable, Idle := RackIdle, Grant := TRUE, Request := request, PickBase := ${AGV_PICK_BASE}, WayBase := ${AGV_WAY_BASE}, WayOut := ${RACK_WAYS.out}, WayMid := ${RACK_WAYS.mid}, WayIn := ${RACK_WAYS.in}, DropBase := ${RACK_BAY_BASE}, Slots := ${RACK_SLOTS}, Cmd => RackCmd, Fork => RackFork, TripStep => TruckStep, Slot => TruckSlot, Done => TruckDone) (RackExec);
   (* the supply truck loads the dispenser once its magazine is empty and nothing is waiting in its bay - held a second,
      because the magazine reads empty the moment its last pallet is set down, a moment before the bay eye sees it *)
   EQ(IN1 := MagLevel, IN2 := 0, OUT) |/PalletReady| MagEmpty(IN, PT := T#1000ms);
   |MagEmpty.Q| (resupply);
-  |safe| Supply(Enable, Idle := SupplyIdle, Grant := TRUE, Request := resupply, PickBase := ${SUPPLY.pickBase}, PickStride := ${SUPPLY.pickStride}, WayBase := 0, WayOut := 0, WayMid := 0, WayIn := 0, DropBase := ${SUPPLY.dropBase}, Slots := ${SUPPLY.slots}, Cmd => SupplyCmd, Fork => SupplyFork, Step => S3Step, Slot => S3Slot, Done => S3Done) (SupplyExec);
+  |safe| Supply(Enable, Idle := SupplyIdle, Grant := TRUE, Request := resupply, PickBase := ${SUPPLY.pickBase}, PickStride := ${SUPPLY.pickStride}, WayBase := 0, WayOut := 0, WayMid := 0, WayIn := 0, DropBase := ${SUPPLY.dropBase}, Slots := ${SUPPLY.slots}, Cmd => SupplyCmd, Fork => SupplyFork, TripStep => S3Step, Slot => S3Slot, Done => S3Done) (SupplyExec);
   (* the drives: at their speed, or stopped *)
   |safe| |/picking| (feeding);
   SEL(G := feeding, IN0 := 0.0, IN1 := InfeedSpeed, OUT => Infeed);
@@ -1944,11 +2015,26 @@ export function createPlcDemoScene(): SceneJSON {
   // Infeed roller conveyor: cases ride +x on powered rollers at a low surface (y = 1.0) so the pilot character
   // can reach them. The PLC commands it with a REAL speed setpoint and reads back its shaft encoder, which
   // the bump turner's distance tracking runs on. That is speed-independent, so retuning RunSpeed needs no program
-  // change. The -z guard is kept: it is the rail a bumped case turns against, and the stop that leaves it square.
-  // The +z guard is dropped so the turner's blade can reach in across the lane.
-  const infeed = placeSdk('oip.roller-conveyor', [-0.1, C.surface, C.bedZ], 0, 'Infeed', {
-    length: 4.2, width: C.bedWidth, standHeight: C.surface, leftGuard: true, rightGuard: true,
+  // change. Both guards stay up: the plow's blade reaches in over the +z one.
+  //
+  // It ends at SQUARING_TAIL_X, where the squaring bed takes over.
+  const INFEED_TAIL_X = -2.2
+  const SQUARING_TAIL_X = 0.4
+  const infeed = placeSdk('oip.roller-conveyor', [(INFEED_TAIL_X + SQUARING_TAIL_X) / 2, C.surface, C.bedZ], 0, 'Infeed', {
+    length: SQUARING_TAIL_X - INFEED_TAIL_X, width: C.bedWidth, standHeight: C.surface, leftGuard: true, rightGuard: true,
     speedTag: 'Infeed',
+  })
+  // Squaring bed: the last 1.6 m before the row former, its rollers skewed so cargo tracks toward the far (-z) rail.
+  // The plow leaves a case about 80 degrees round, because the case stops turning once its trailing corner clears
+  // the blade. This bed carries it onto the far rail, which squares it: measured at 18 degrees, a turned case is at
+  // 90 by x 1.5, half a metre before the seam. At 15 degrees it is square only at x 1.9. A straight case drifts
+  // 0.46 m toward the rail without reaching it and rides about 4 degrees off square; the row stop squares it. Where
+  // a row forms across the bed does not matter, since the layer former pushes every row against the near rail.
+  //
+  // It runs on the infeed's speed tag: one drive to the program.
+  const squaringBed = placeSdk('oip.roller-conveyor', [(SQUARING_TAIL_X + CELL_FENCE_WEST_X) / 2, C.surface, C.bedZ], 0, 'Squaring bed', {
+    length: CELL_FENCE_WEST_X - SQUARING_TAIL_X, width: C.bedWidth, standHeight: C.surface, leftGuard: true, rightGuard: true,
+    skew: 18, speedTag: 'Infeed',
   })
   // The cases come off the trailer (see "Trailer unloading" below), down a flex conveyor that runs straight onto the
   // infeed tail, on the forming lane. The layer is assembled on that lane, so this fixes where every row
@@ -1966,11 +2052,11 @@ export function createPlcDemoScene(): SceneJSON {
   //
   // No station labels: a note is added only when it says something the scene cannot show by itself.
   //
-  // Parented to the conveyor, so it follows the conveyor when the cell is rearranged.
+  // Parented to the conveyor under it, so it follows the conveyor when the cell is rearranged.
   const infeedNote = place('annotation', [0.8, C.surface + 1.15, C.bedZ], 0, 'Case count', {
     text: 'Cases', icon: 'count', tag: 'Cases', unit: '', decimals: 0,
   })
-  under(infeed, infeedNote)
+  under(squaringBed, infeedNote)
   // --- Trailer unloading ---
   // The trailer in the receiving door is unloaded onto a flex conveyor that runs out of it, across the dock apron and
   // straight onto the infeed tail, on the forming lane. The flex and the scan arch over it are the only things on the
@@ -2082,22 +2168,23 @@ export function createPlcDemoScene(): SceneJSON {
   // is not pulsed: the program extends it and holds it out for the whole turned row, so it stands in the lane as a
   // fixed obstruction. Each passing case catches it on one corner, pivots 90 degrees as the rollers keep driving,
   // and carries on past. A plow rather than a kick makes the turn repeatable without timing anything.
-  // The stroke reaches just far enough to catch a case's near edge (see divertDistance); the far rail takes the
-  // turn to square. It retracts for the straight row.
+  // The stroke reaches just far enough to catch a case's near edge (see divertDistance); the squaring bed downstream
+  // takes the turn to square. It retracts for the straight row.
   /**
-   * Where along the lane the plow stands, and so where its own stand's feet go, between the infeed's leg
-   * stations.
+   * Where along the lane the plow stands: on the infeed, just upstream of the squaring bed, so a turned case has
+   * the whole of that bed to square on.
    *
-   * The turn does not care where on the run it happens; the infeed's legs do. Its stations put foot plates over
-   * x -0.23 .. 0.23 and 1.32 .. 1.78 (LEG_TAIL_OFFSET / LEG_SPACING / FOOT_PLATE_HALF_LEN in
-   * render/parts/common.ts, on this 4.2 m bed), and the plow's feet stand 0.27 m either side of its centreline on
-   * 0.06 m plates (examples/parts/diverter), so centred in the window between those stations they clear both by
-   * about 0.2 m. That leaves the turn 1.225 m to finish before the row former at 2.0, and 2.675 m of settling from
-   * the spawner drop at -1.9, twice what a case needs.
+   * Its place is fixed from both sides. Downstream, the infeed's head legs stand 0.15 m in from its end
+   * (LEG_TAIL_OFFSET in render/parts/common.ts), at x 0.25, and the plow's feet stand 0.27 m either side of its
+   * centreline (examples/parts/diverter), so its downstream feet are 0.38 m short of them. Upstream, its guard's
+   * west flank stands 0.06 m clear of the operator station's last button. The spawner drop at -1.9 is 1.5 m back.
    */
-  const PLOW_X = (0.23 + 1.32) / 2
+  const PLOW_X = -0.4
   const PLOW_Z = 1.875
-  const PLOW_STROKE = 0.65
+  // The deeper the blade stands in the lane, the further a case turns before it clears the tip: 0.65 turns it 77
+  // degrees, 0.70 turns it 80 to 81. The row stop squares what is left. At 0.75 the tip is past the lane centreline
+  // and a case stops dead against it.
+  const PLOW_STROKE = 0.7
   const bumpTurner = placeSdk('oip.diverter', [PLOW_X, C.surface - 0.2, PLOW_Z], 0, 'Turning plow', {
     // The stroke is fast because it is a changeover: it has to be standing in the lane before the
     // first case of a turned row reaches it, and the row behind it is already moving when the phase flips.
@@ -2106,14 +2193,13 @@ export function createPlcDemoScene(): SceneJSON {
     standHeight: C.surface - 0.2 - FLOOR_SURFACE_Y,
   })
   // Plow guard. The plow stands outside the cell, on open floor a couple of metres from the operator station, and
-  // throws its paddle 0.65 m in 0.12 s, so it gets a fixed guard that returns to the infeed's near rail the way the
+  // throws its paddle 0.7 m in 0.12 s, so it gets a fixed guard that returns to the infeed's near rail the way the
   // cell's returns do. Three runs: the south one has both corner posts, the two flanks end at the rail. No interlock, since
   // nothing in it needs reaching in normal running. Full height: the plow's hood tops out near 1.46 m, so a panel
   // lower than the cell's 2 m would leave it reachable over the top.
   //
   // Spaced off the plow's footprint (examples/parts/diverter/rig.json bounds: 0.73 m long, z from local -1.103 to
-  // divertDistance - 0.501) by a post half-width plus a 50 mm reveal. Both flanks clear the infeed's foot plates
-  // (x 0.23 and 1.32, see PLOW_X) by 40 mm.
+  // divertDistance - 0.501) by a post half-width plus a 50 mm reveal.
   const PLOW_GUARD_REVEAL = FENCE_POST_HALF + 0.05
   const plowGuardWestX = PLOW_X - 0.73 / 2 - PLOW_GUARD_REVEAL
   const plowGuardEastX = PLOW_X + 0.73 / 2 + PLOW_GUARD_REVEAL
@@ -2260,7 +2346,7 @@ export function createPlcDemoScene(): SceneJSON {
   // rectangle round it doubles the cell's own lines.
   // The plow's guard is placed from the plow's stroke and blade, so it is the plow's child.
   under(bumpTurner, plowGuardSouth, plowGuardWest, plowGuardEast)
-  under(lineG, infeed, sortEye, bumpTurner, rowFormer, rowStop, chainTransfer, rowEye, layerEye)
+  under(lineG, infeed, squaringBed, sortEye, bumpTurner, rowFormer, rowStop, chainTransfer, rowEye, layerEye)
 
   // operator station: Start/Stop/E-stop on the infeed's +z frame near its -x end, and the status tower
   // The Start cap is a green illuminated pushbutton (buttonColor tints the cap unlit + lit). Its light block is

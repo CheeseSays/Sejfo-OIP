@@ -41,8 +41,9 @@ import { promisify } from 'node:util'
 
 import { CONFORMANCE_CASES } from '../src/plc/conformanceCases.ts'
 import { renderIecText } from '../src/plc/exchange/exportText.ts'
-import { parseStrucppHeader, renderStrucppHarness } from '../src/plc/oracleStrucpp.ts'
-import { diffCase, watchedVars } from './oracle-matiec.mjs'
+import { pathSteps } from '../src/plc/oracleShape.ts'
+import { parseStrucppHeader, renderStrucppHarness, strucppPlace } from '../src/plc/oracleStrucpp.ts'
+import { diffCase, diffImage, engineImages, watchedVars } from './oracle-matiec.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const WORK = join(ROOT, '.oracle-ed3')
@@ -226,12 +227,27 @@ const RUN_GAPS = [
     why: "DATE_TO_STRING, TOD_TO_STRING and DT_TO_STRING print the raw count (19782 days, nanoseconds) instead of the literal (D#2024-02-29).",
   },
   {
+    id: 'for-bound-literal-past-2-53',
+    kind: 'semantics',
+    cases: ['FOR bounds written as literals past 2^53 are exact'],
+    why: 'A FOR over a LINT whose bound is written as a literal past 2^53 runs one pass too many: FOR i := 9007199254740992 TO 9007199254740995 sums five terms, which is what the bound rounded to a double (2^53 + 4) gives. With the same bounds in LINT variables it sums the four it should (the case "FOR counts in a LINT past 2^53" agrees), and this engine and MATIEC give four either way.',
+  },
+  {
+    id: 'lint-literal-assigned-past-2-53',
+    kind: 'semantics',
+    cases: ['CTUD_LINT counts exactly past 2^53'],
+    why: 'A LINT assigned a literal past 2^53 holds the literal rounded to a double: pv := 9007199254740999 leaves 9007199254741000. Found in a variable no golden names; the count the goldens name agrees. MATIEC holds the literal exactly, as this engine does.',
+  },
+  {
     id: 'taskless-program-on-first-task',
     kind: 'semantics',
     cases: ['a PROGRAM instance with no task runs on every tick, after the periodic tasks'],
     why: "A PROGRAM line with no WITH is put on the configuration's FIRST task by the generated code, so it runs with that task, before a lower-priority task due on the same tick. This engine runs it after the periodic tasks.",
   },
 ]
+
+/** The fewest values outside the goldens a full run compares (measured: 659). */
+const IMAGE_FLOOR = 580
 
 const gapOf = (c) => RUN_GAPS.find((g) => g.cases.includes(c.name))
 
@@ -298,16 +314,36 @@ function runtimeInclude(strucpp) {
 
 const run = promisify(execFile)
 
-/** Build one compiled case against the runtime, run it, and diff its image with the goldens. */
-async function replay(c, outDir, include) {
+/** The image's values the generated program holds too, each with the C++ that reads it and its declared type: the
+ *  ones no golden names are compared as well (oracle-matiec.mjs `diffImage`). */
+function unlisted(image, facts) {
+  if (!image?.types) return []
+  const out = []
+  for (const k of Object.keys(image.types)) {
+    const steps = pathSteps(k)
+    const place = steps && strucppPlace(steps, facts)
+    if (place) out.push({ name: k, lvalue: place.lvalue, type: place.type })
+  }
+  return out
+}
+
+/** Build one compiled case against the runtime, run it, and diff its image with the goldens, then with what this
+ *  engine holds in the variables no golden names. Answers the problems and how many such variables were printed. */
+async function replay(c, outDir, include, image) {
+  if (image?.error) throw new Error(`this engine did not run the case for its image: ${image.error}`)
   const facts = parseStrucppHeader(readFileSync(join(outDir, 'out.hpp'), 'utf8'))
-  writeFileSync(join(outDir, 'harness.cpp'), renderStrucppHarness(c, watchedVars(c), facts), 'utf8')
+  const more = unlisted(image, facts)
+  writeFileSync(join(outDir, 'harness.cpp'), renderStrucppHarness(c, watchedVars(c, more), facts), 'utf8')
   const bin = join(outDir, 'replay')
   // C++17, not 20: under 20 iec_types.hpp includes <concepts> from inside `namespace strucpp`, which no
   // generated file builds through (0.6.2; "strucpp::std::size_t has not been declared")
   await run('g++', ['-std=c++17', '-w', '-O0', '-I', include, '-I', outDir, join(outDir, 'out.cpp'), join(outDir, 'harness.cpp'), '-o', bin], { maxBuffer: 1 << 24 })
   const { stdout } = await run(bin, [], { timeout: 30_000 })
-  return diffCase(c, stdout.split('\n').map((l) => l.trim()).filter(Boolean))
+  const lines = stdout.split('\n').map((l) => l.trim()).filter(Boolean)
+  const problems = diffCase(c, lines)
+  // a case whose goldens already differ is a documented divergence or a known gap, reported as that alone
+  const declared = new Map(more.map((w) => [w.name.toUpperCase(), w.type.replace(/^IEC_/, '')]))
+  return { problems: problems.length ? problems : diffImage(c, lines, image, declared), more: more.length }
 }
 
 /** Run `jobs` with at most `width` in flight, keeping their order in the result. */
@@ -420,19 +456,22 @@ async function main() {
   // ---- the run tier: does the code STruC++ generates compute the same answers? ----
   const diverged = []
   const runGapsSeen = new Set()
+  let compared = 0
   if (execute) {
     console.log(`\n  building and running ${runnable.length} cases (g++, ${availableParallelism()} at a time)\n`)
+    const images = engineImages()
     const results = await pool(
       runnable.map(([c, outDir]) => async () => {
         try {
-          return { c, problems: await replay(c, outDir, include) }
+          return { c, ...(await replay(c, outDir, include, images[c.name])) }
         } catch (e) {
           return { c, harness: String(e.stderr || e.message).trim().split('\n').slice(0, 8).join('\n      ') }
         }
       }),
       availableParallelism(),
     )
-    for (const { c, problems, harness } of results) {
+    for (const { c, problems, harness, more } of results) {
+      compared += more ?? 0
       const gap = gapOf(c)
       const kind = harness ? 'build' : problems.length ? 'semantics' : null
       if (kind && gap?.kind === kind) {
@@ -448,6 +487,9 @@ async function main() {
         console.log(`  agrees    ${c.name}`)
       }
     }
+    // The image is the only check on a variable no golden names. A run that compared few of them is not checking
+    // what it says: the image was empty, or the header's shape moved and no variable resolved.
+    if (compared < IMAGE_FLOOR) failures.push({ name: 'variables no golden names', detail: `only ${compared} were compared, under the floor of ${IMAGE_FLOOR}` })
     const unseenRun = RUN_GAPS.filter((g) => !runGapsSeen.has(g.id))
     if (unseenRun.length) {
       console.log('\n  run-tier gaps no longer observed - retire these entries (or a case was renamed):')
@@ -478,7 +520,7 @@ async function main() {
     for (const f of failures) console.log(`  - ${f.name}\n      ${f.detail}`)
     process.exit(1)
   }
-  console.log(execute ? `\nno disagreements with a 3rd-edition compiler: ${runnable.length} cases built, run and compared.` : '\nno disagreements with a 3rd-edition compiler.')
+  console.log(execute ? `\nno disagreements with a 3rd-edition compiler: ${runnable.length} cases built, run and compared, on their goldens and on ${compared} values no golden names.` : '\nno disagreements with a 3rd-edition compiler.')
 }
 
 await main()

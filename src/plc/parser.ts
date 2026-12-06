@@ -4,10 +4,11 @@
 // decides logical-vs-bitwise by operand type, and the interpreter emits the rest.
 
 import type { Access, AliasDef, Ast, ConfigurationDef, DataType, Decl, Diagnostic, EnumDef, FbDef, FuncDef, InterfaceDef, MethodDef, ProgramDef, ProgramInstanceDef, ResourceDef, ScalarType, SourcePos, StructDef, Stmt, SubrangeDef, TaskDef, Token } from './types'
-import { SCALAR_TYPES, StError } from './types'
+import { SCALAR_TYPES, StError, isStringType } from './types'
 import { lex } from './lexer'
 import { MOTION_LIBRARY_NAMES, MOTION_LIBRARY_SOURCE } from './motionPrelude'
 import { NOT_IEC, VAR_SECTIONS } from './parserBase'
+import { lowerEdgeInputs, refuseDerivedEdgeInputs, refuseEdgeInputs } from './edgeInputs'
 import { DeclParser } from './parserDecl'
 
 /** The words a METHOD or a FUNCTION_BLOCK may carry between its keyword and its name. */
@@ -75,6 +76,10 @@ class Parser extends DeclParser {
       this.note(stray)
     }
     enumDefs.push(...this.inlineEnums)
+    for (const f of funcDefs) refuseEdgeInputs(f.decls, 'a FUNCTION')
+    for (const p of programDefs) refuseEdgeInputs(p.decls, 'a PROGRAM')
+    refuseEdgeInputs(decls, 'a program')
+    refuseDerivedEdgeInputs(fbDefs)
     return { typeDefs, enumDefs, subrangeDefs, aliasDefs, fbDefs, interfaceDefs, funcDefs, globals, programDefs, configuration, decls, body, bodyStart, ladder: this.ladder, bitRefs: this.bitRefs, usesBits: this.usesBits, ...(this.capacities.length ? { capacities: this.capacities, capacitySpans: this.capacitySpans } : {}) }
   }
 
@@ -253,6 +258,8 @@ class Parser extends DeclParser {
     }
     const end = this.eatKw('END_FUNCTION_BLOCK').pos.offset
     if (this.isOp(';')) this.next()
+    for (const m of methods) refuseEdgeInputs(m.decls, 'a METHOD')
+    lowerEdgeInputs(decls, body, methods)
     return {
       name: nameTok.value,
       decls,
@@ -399,7 +406,7 @@ class Parser extends DeclParser {
     } else if (retTok.kind === 'kw' && (SCALAR_TYPES as readonly string[]).includes(retTok.value)) {
       this.next()
       ret = retTok.value as ScalarType
-      if (retTok.value === 'STRING') retMaxLen = this.stringLen()
+      if (isStringType(retTok.value)) retMaxLen = this.stringLen()
     } else if (retTok.kind === 'ident') {
       ret = { fb: this.typeName().value }
     } else {

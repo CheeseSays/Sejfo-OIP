@@ -6,11 +6,12 @@
 // This is the part's source. `npm run build-parts` writes behavior.ts (this script as the app ships it, with the
 // _shared/ modules it imports joined in and `manifest` left out) and rig.json (the manifest).
 
-import { commandedSpeed, conveyorDrive, driveFeedbackParams, driveRampParams, publishDrive, rampedSpeed } from '../_shared/conveyorDrive.js'
+import { commandedSpeed, conveyorDrive, driveAgain, driveFeedbackParams, driveRampParams, publishDrive, rampedSpeed } from '../_shared/conveyorDrive.js'
 import { frictionParam } from '../_shared/conveyorFriction.js'
 import { METRIC_ONLY, reportSpeed, speedFpmTagParam, speedUnitParams } from '../_shared/conveyorUnits.js'
 import { arcGuard, arcHolePanels } from '../_shared/guardArc.js'
 import { LEG_CLEARANCE, LEG_END_INSET, LEG_SPACING, legPieces } from '../_shared/legs.js'
+import { guardHeightOf, guardHeightParam, guardLipUnder } from '../_shared/guardHeight.js'
 
 // the baked footprint of the default 90° / innerRadius 0.825 / width 1.524 arc: innerRadius + width + stub
 const OUTER = 0.825 + 1.524 + 0.085
@@ -55,6 +56,7 @@ definePart({
     },
     innerGuard: { type: 'boolean', default: true, label: 'Inner guard', group: 'Guards', desc: 'Guard wall along the INNER edge of the curve. A real barrier, so turning it off lets cargo cut the corner and leave the bed.' },
     outerGuard: { type: 'boolean', default: true, label: 'Outer guard', group: 'Guards', desc: 'Guard wall along the OUTER edge, which is the one centrifugal drift pushes product against. A real barrier - turning it off is how you let product leave on the outside of a turn.' },
+    ...guardHeightParam('Guards'),
     // sensor-beam holes as [θ rad, y m, side ±1] rows: arc angle from the inlet, height above the deck, side −1 the
     // inner guard / +1 the outer. HOST-FED (core/guardHoles.ts works them out from the scene's beams), so hidden.
     guardHoles: { type: 'numberList', arity: 3, default: [], hidden: true, label: 'Guard holes [θ rad, y m, side ±1]', group: 'Guards', desc: 'Where sensor beams cross the side guards. Worked out by the host from the scene; not for editing.' },
@@ -126,7 +128,8 @@ definePart({
     function sideRail(sign) {
       var z0 = sign * hw, z1 = sign * (hw + 0.01), z2 = sign * (hw + 0.03)
       var wall = g.sweep([[FB, z0], [FB, z1], [-0.005, z1], [-0.005, z0]], path, { caps: true })
-      var flange = g.sweep([[-0.005, z1], [-0.005, z2], [0, z2], [0, z1]], path, { caps: true })
+      // from the wall's inner face out, over its top: the guard sheet stands inside the flange, sharing no face with it
+      var flange = g.sweep([[-0.005, z0], [-0.005, z2], [0, z2], [0, z0]], path, { caps: true })
       return g.merge(wall, flange)
     }
     var frame = { desc: g.merge(sideRail(-1), sideRail(1)), finish: 'frame' }
@@ -138,9 +141,10 @@ definePart({
     // turned OUTWARD (away from the bed) into a 20 mm return so it reads as formed sheet steel. Concave (an L);
     // the capped sweep triangulates it. Visual only: the host builds the arc guard colliders from the shared
     // guard constants (core/curvedGuards.ts), never from this profile.
+    var GH = guardHeightOf(p), GHU = guardLipUnder(GH) // the guard's top, and the underside of its return
     function guardSection(zIn, sign) {
       var z1 = zIn + sign * 0.005, z2 = zIn + sign * 0.025
-      return [[-0.005, zIn], [-0.005, z1], [0.145, z1], [0.145, z2], [0.15, z2], [0.15, zIn]]
+      return [[-0.005, zIn], [-0.005, z1], [GHU, z1], [GHU, z2], [GH, z2], [GH, zIn]]
     }
     // each guard is swept along the centreline arc (its section offset by hw + 0.01), broken around its sensor-beam
     // holes (host-fed 'guardHoles' rows; the panels that fill the gaps are appended last, below)
@@ -210,13 +214,13 @@ definePart({
     if (guards) parts.push(guards)
     parts.push(legs, bolts)
     // hole panels LAST (they come and go with the sensors in the scene); VISUAL ONLY, no collision
-    parts.push.apply(parts, arcHolePanels(g, holePanels))
+    parts.push.apply(parts, arcHolePanels(g, holePanels, GH))
     return parts
   },
-  step(ctx) {
+  react(ctx) {
     // Tag precedence: 1. speedTag (REAL in) replaces the speed param; 2. runTag (BOOL) gates it to 0, but
     // ONLY while a controller drives the tag (ctx.tagDriven = output ownership) — undriven, the authored
-    // speed rules; 3. runningTag (BOOL out) is written every step.
+    // speed rules; 3. runningTag (BOOL out) is written on every call.
     // the unit the conveyor is set up in: everything below this line is m/s
     const cmd = commandedSpeed(ctx)
     const fpm = cmd.fpm, commanded = cmd.commanded
@@ -235,5 +239,7 @@ definePart({
     const rc = (ctx.params.innerRadius > 0 ? ctx.params.innerRadius : 0.825) + (ctx.params.width > 0 ? ctx.params.width : 1.524) / 2
     const omega = speed / Math.max(rc, 1e-3)
     ctx.setArcSurfaceVelocity({ center: { x: ctx.position.x, z: ctx.position.z }, omega })
+    // the next tick is needed only while the drive ramps or counts travel (conveyorDrive.js)
+    driveAgain(ctx, drive, running ? commanded : 0)
   },
 })

@@ -9,6 +9,8 @@
 //      layer, units and up axis), each material is one mesh, the texture is embedded once, and the part, which is
 //      just the model, is fitted to it
 //   E) Import part takes a model file and makes a new part of it, named after the file and fitted to it
+//   F) with Merge by material off, the folder imports as its prim tree: a node per prim, named by it, the crate's
+//      body and its lid apart, so the lid can be split out and jointed
 //
 // The model is written here, first-party, so nothing third-party is checked in: a 60 x 40 x 30 cm crate in
 // centimetres, Z up, whose body is a payload, whose lid is a reference placed by an override, and whose sides and
@@ -346,6 +348,31 @@ try {
     JSON.stringify(fit),
   )
   check('D  the Inspector says the part was fitted', /The part now fits the model/.test(text), text)
+  await page.waitForFunction(() => window.__oip.assetsBusy?.() === false, null, { timeout: 60000 })
+
+  // F: the same folder with Merge by material off keeps its prim tree
+  await page.getByTestId('usd-folder-input').setInputFiles(model)
+  await options.waitFor({ timeout: 5000 })
+  const merge = options.locator('label.field', { hasText: 'Merge by material' }).locator('input[type=checkbox]')
+  check('F  the USD options offer Merge by material, on by default', (await merge.count()) === 1 && (await merge.isChecked()))
+  await merge.uncheck()
+  await page.getByTestId('usd-convert').click()
+  const treeDone = page.locator('.inspector-hint', { hasText: /^Imported crate\.usda|^Could not import|^Nothing to import/ })
+  await treeDone.waitFor({ timeout: 60000 })
+  const t = await shape()
+  if (t.gltf) {
+    const g = t.gltf
+    const named = (i) => g.nodes[i]?.name
+    const node = (name) => g.nodes.find((n) => n.name === name)
+    const tree = (i) => (g.nodes[i].children ? `${named(i)}(${g.nodes[i].children.map(tree).join(',')})` : named(i))
+    const shown = g.scenes[0].nodes.map(tree).join(',')
+    // the root prim, its mesh with two subsets, and the referenced lid's Xform over its own mesh
+    check('F  the prim tree is kept: Crate(Box, Lid(Slab))', shown === 'Crate(Box,Lid(Slab))', shown)
+    const box = node('Box')
+    check('F  a mesh prim is one mesh, a primitive per material in it', box?.mesh !== undefined && g.meshes[box.mesh].primitives.length === 2 && g.meshes.length === 2, `${g.meshes.length} meshes`)
+    check('F  the prims above the meshes carry no transform and no mesh', ['Crate', 'Lid'].every((n) => node(n) && node(n).mesh === undefined && !node(n).translation && !node(n).matrix))
+    check('F  each material is still written once', g.materials.map((m) => m.name).sort().join() === 'Painted,Red,Rubber', g.materials.map((m) => m.name).join(', '))
+  } else check('F  the node is a mesh of an embedded GLB', false, JSON.stringify(t))
   await page.waitForFunction(() => window.__oip.assetsBusy?.() === false, null, { timeout: 60000 })
 
   // E: Import part takes a model file and makes a new part of it, named after the file, opened at its options

@@ -3,7 +3,6 @@ import type { BoxFrame } from '../core/frame'
 import { subscribePartDiagnostics } from '../core/parts/partDiagnostics'
 import { getPackage, onPackagesChanged } from '../core/parts/partRegistry'
 import type { AuthorableShapeKind } from './rigTree'
-import type { RigShape } from '../core/parts/partPackage'
 import { IdleUseSession } from '../sim/idlePose'
 import type { PartDiagnostic } from '../sim/validatePart'
 import { moveViewportState, persistViewportState } from './store/storePrefs'
@@ -23,6 +22,10 @@ import { desktopAdsHost, desktopEipHost, desktopOpcUaHost, desktopPlcIoHost } fr
 import type { AdsHost, EipHost, ExternalPlcLink, ExternalPlcStatus, OpcUaHost, PlcIoHost, PlcTagList } from './links/externalPlcStatus'
 import { desktopOpcUaServerHost, OPC_UA_SERVER_OFF } from './links/opcUaServer'
 import type { OpcUaServerHost, OpcUaServerStatus, PublishedProgram } from './links/opcUaServer'
+import type { MqttPublisherStatus } from './links/mqttPublisherStatus'
+import type { LiveChanges, LiveSource } from './links/liveLink'
+import { liveChanges } from './controller/liveChanges'
+import { LiveSourceState } from './controller/liveSource'
 import { programOutOfDate, type ReloadBlocker } from './program/programReload'
 import { coverSceneSwapIfArriving } from './sceneSwapCover'
 import type { EditorState, EditorStore, LiveCargoPose, ToolMode, TransformSpace } from './store/store'
@@ -51,8 +54,10 @@ import * as repositionOps from './controller/reposition'
 import * as vertexSnapOps from './controller/vertexSnap'
 import * as pointerOps from './controller/pointer'
 import * as keyboardOps from './controller/keyboard'
+import { watchAppOnScreen } from './dialogHost'
 import * as catalogOps from './controller/catalogPlace'
 import { LiveView } from './controller/liveView'
+import { selectionSet } from './store/selectionSet'
 
 /** {@link EditorController.plcAliases} with no program attached */
 const NO_PLC_ALIASES: ReadonlyMap<string, string> = new Map()
@@ -96,7 +101,8 @@ export class EditorController {
   /** file the camera on screen under the slot it belongs to (pagehide: a project switch reloads the page) */
   private readonly flushCamera = (): void => {
     if (!this.camera.key || this.store.getState().focusedPartId !== null) return
-    persistViewportState(this.camera.key, { pose: this.view.cameraPose(), projection: this.view.projectionMode(), auto: this.view.projectionAuto() })
+    // the resting pose: a page left while the camera eases back from a part would file that part's close-up
+    persistViewportState(this.camera.key, { pose: this.view.restingPose(), projection: this.view.projectionMode(), auto: this.view.projectionAuto() })
   }
   // author mode: re-apply placed visuals when a part package's geometry changes in the registry (live edit / hot-reload)
   private unsubscribePackages: () => void = () => {}
@@ -186,6 +192,7 @@ export class EditorController {
   lastFrame: BoxFrame | null = null
   // the attached ST program: what is attached and running, its status and faults, who it drives (controller/program.ts)
   private readonly program = new programOps.ProgramState()
+  private readonly liveSources = new LiveSourceState()
   /** The socket an external PLC connects through: the desktop shell's, or null in a browser tab (where the
    *  mode is not offered). Public so a test can hand in its own. */
   plcIoHost: PlcIoHost | null = desktopPlcIoHost()
@@ -206,6 +213,7 @@ export class EditorController {
   // the static idle actuation preview's memo and the devices a stopped-scene Use is operating (controller/useSessions.ts)
   private readonly uses = new useOps.UseSessions()
   private readonly live = new LiveView(this) // following another connection's shared run (controller/liveView.ts)
+  private readonly unwatchAppOnScreen: () => void // stops onAppOnScreen
 
   constructor(store: EditorStore, view: IRenderView, sim: SimClient, container: HTMLElement) {
     this.store = store
@@ -226,6 +234,8 @@ export class EditorController {
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
     document.addEventListener('visibilitychange', this.onVisibilityChange)
+    this.unwatchAppOnScreen = watchAppOnScreen(this.onAppOnScreen)
+    window.addEventListener('blur', this.onWindowBlur)
 
     sim.onFrame = (frame) => {
       this.lastFrame = frame
@@ -468,6 +478,22 @@ export class EditorController {
     linkOps.syncOpcUaServer(this.links, this.program, this)
   }
 
+  /** The simulated PLC's MQTT publisher's state, for Controller Properties. Changes notify through {@link onExternalPlcStatus}. */
+  get mqttStatus(): Readonly<MqttPublisherStatus> {
+    return linkOps.mqttStatus(this.links)
+  }
+
+  /** The broker's password, as typed in Controller Properties: kept until the app closes, never saved. */
+  get mqttPassword(): string {
+    return this.links.mqttPassword
+  }
+
+  set mqttPassword(text: string) {
+    if (text === this.links.mqttPassword) return
+    this.links.mqttPassword = text
+    linkOps.syncMqtt(this.links, this.program, this)
+  }
+
   /** internal - for controller/program.ts: the default controller's program (null when it runs on an external PLC), and
    *  each simulated controller's own on its own server */
   publishToUaServer(program: PublishedProgram | null): void {
@@ -549,7 +575,10 @@ export class EditorController {
     if (pe) this.store.exitPartFocus() // switch sessions: close the current one (drops its scene) first
     if (!this.store.enterPackageEdit(packageId)) return false
     const partId = this.store.getState().packageEdit?.partId
-    if (partId) this.store.selectRigNode(partId, 'body')
+    // a product base or a fixture opens on the part itself, where its assembly is edited (inspector/assembly.tsx);
+    // any other part opens on its root node, where its geometry is
+    if (partId && getPackage(packageId)?.assembly) this.store.select(partId)
+    else if (partId) this.store.selectRigNode(partId, 'body')
     return true
   }
 
@@ -777,8 +806,32 @@ export class EditorController {
    *  against a 100 ms one and needs a grace on both sides. Without it, a gate like
    *  verify-no-spawn-before-attach reports correct spawns as births on a shut gate. */
   get plcWatch(): Readonly<Record<string, TagValue>> | null {
-    if (!this.program.plcAttached) return this.live.watch() // a shared run's while following one (controller/liveView.ts)
-    return this.sim.plcState?.watch ?? this.program.seedWatch
+    return linkOps.plcImage(this.links, this.ownPlcWatch, this.lastFrame) ?? this.live.watch() // else a followed run's (liveView.ts)
+  }
+
+  /** What the simulator runs now, for the live link (links/liveLink.ts). */
+  liveSource(): LiveSource {
+    return this.liveSources.read(this.program, this)
+  }
+
+  /** Whether a force on `key` is held through the scans (controller/program.ts forceHolds). */
+  forceHolds(key: string): boolean {
+    return programOps.forceHolds(this.program, key)
+  }
+
+  /** What a client of the live link may change, when the person allows it (links/liveLink.ts). */
+  liveChanges(): LiveChanges {
+    return liveChanges(this)
+  }
+
+  /** The image of the program a write or force can reach: this app's program, else a followed run's. Unlike
+   *  {@link plcWatch} it leaves out an external PLC's tags, which a force here would never reach. */
+  get plcProgramWatch(): Readonly<Record<string, TagValue>> | null {
+    return this.ownPlcWatch ?? this.live.watch()
+  }
+
+  private get ownPlcWatch(): Readonly<Record<string, TagValue>> | null {
+    return this.program.plcAttached ? (this.sim.plcState?.watch ?? this.program.seedWatch) : null
   }
 
   /** Per-part effective param values the running behaviors reported this frame (`ctx.report`), keyed by
@@ -896,6 +949,8 @@ export class EditorController {
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    this.unwatchAppOnScreen()
+    window.removeEventListener('blur', this.onWindowBlur)
     this.unsubscribe()
     this.unsubscribeDocument()
     this.unsubscribePackages()
@@ -917,7 +972,7 @@ export class EditorController {
   editRigLink(
     packageId: string,
     linkName: string,
-    patch: { offset?: [number, number, number]; rotation?: [number, number, number]; shape?: RigShape },
+    patch: Parameters<typeof authoringOps.editRigLink>[3],
   ): void {
     authoringOps.editRigLink(this, packageId, linkName, patch)
   }
@@ -972,8 +1027,8 @@ export class EditorController {
    * pushes the project doc over localStorage, so an oversized model is called out at the moment it's
    * picked rather than only via the autosave banner later. See LARGE_EMBED_B64 and projectFile.SaveResult.
    */
-  setLinkMesh(packageId: string, linkName: string, glb: Uint8Array): { warning: string | null; fitted: boolean } {
-    return authoringOps.setLinkMesh(this, packageId, linkName, glb)
+  setLinkMesh(packageId: string, linkName: string, glb: Uint8Array): { warning: string | null; fitted: boolean; unreadable?: true } {
+    return authoringOps.importLinkMesh(this, packageId, linkName, glb)
   }
 
   /**
@@ -1024,6 +1079,7 @@ export class EditorController {
 
   /** Author mode: the Part Editor's rig edits (split, pivot, merge back, parent, PLC control), in controller/partAuthoring.ts. */
   readonly rig = authoringOps.rigEdits(this)
+  private readonly gripAreaOf = authoringOps.gripAreaSelector()
 
   /**
    * Author mode (in-browser behavior editor): validate a candidate behavior script against the part's own
@@ -1089,8 +1145,8 @@ export class EditorController {
    * the scene. Returns the new package id (null on a view-only link or in a shared room, where the Part
    * Editor is refused).
    */
-  createBlankPart(): string | null {
-    return authoringOps.createBlankPart(this)
+  createBlankPart(from?: Parameters<typeof authoringOps.createBlankPart>[1]): string | null {
+    return authoringOps.createBlankPart(this, from)
   }
 
   /** A part's own name and catalog category (the definition's, not a placed copy's). Returns '' or why not. */
@@ -1099,34 +1155,41 @@ export class EditorController {
   }
 
   /**
-   * Freeze the worker while the tab is hidden (other tab / minimized / phone locked), and restore the
-   * user's pause state when it returns. The physics worker runs on its own setInterval clock that keeps
-   * ticking (throttled) in a background tab. The PLC scan interleaves with the physics steps inside
+   * This window is back on screen. Drop the stale render frame so the first rAF dt is a fresh ~16ms frame rather
+   * than the whole hidden gap clamped to 0.1s - this dt still drives the camera, DRS, and (while
+   * stopped) manual motions. Not gated on `running`: frame-clock hygiene isn't sim-specific.
+   */
+  private readonly onVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible') this.view.resetFrameClock()
+  }
+
+  /**
+   * Freeze the worker while no window of the app is on screen (other tab / minimized / phone locked), and
+   * restore the user's pause state when one returns. The physics worker runs on its own setInterval clock that
+   * keeps ticking (throttled) in a background tab. The PLC scan interleaves with the physics steps inside
    * that worker (sim/plcHost.ts), so control logic and physics share one clock and a hidden tab can't
    * desync them - but pausing the worker is still worth it to stop physics advancing a sim no one can
    * see (spawners spewing boxes offscreen) and to save CPU. Gated on `running`: a stopped sim has
    * nothing to freeze. We leave store.paused untouched so the Play/Pause button stays as
    * the user left it - this is an invisible background optimization, not a user pause. Visibility (not
    * window blur) is the signal: a side-by-side window the user can still see should keep running.
+   * It is asked of every window (dialogHost.ts appOnScreen), not this document: a popped-out PLC panel that
+   * covers this window hides this document, and the run must go on under the panel showing its values.
    */
-  private readonly onVisibilityChange = (): void => {
+  private readonly onAppOnScreen = (onScreen: boolean): void => {
     const s = this.store.getState()
-    if (document.visibilityState === 'hidden') {
-      if (s.running) this.sim.setPaused(true)
-      return
-    }
-    // Back on screen. Drop the stale render frame so the first rAF dt is a fresh ~16ms frame rather
-    // than the whole hidden gap clamped to 0.1s - this dt still drives the camera, DRS, and (while
-    // stopped) manual motions. Not gated on `running`: frame-clock hygiene isn't sim-specific.
-    this.view.resetFrameClock()
     if (!s.running) return
-    // Resume the worker. It resyncs its step clock on unpause (worker.ts) so no hidden-gap backlog
-    // bursts physics forward, and the in-worker scan runs between the steps, so nothing to resync here.
-    // See docs/sim-clock.md.
-    this.sim.setPaused(s.paused) // restore the user's intent (normally resume)
+    // On resume the worker resyncs its step clock (worker.ts) so no hidden-gap backlog bursts physics forward,
+    // and the in-worker scan runs between the steps, so nothing to resync here. See docs/sim-clock.md.
+    this.sim.setPaused(onScreen ? s.paused : true) // back on screen: the user's intent (normally resume)
   }
 
-  private onStoreChange = (): void => {
+  private onStoreChange = (transient = false): void => {
+    // A scene that arrives during an open drag or reposition from anything but the gesture's own moves (a project
+    // load, a folder reload, an agent's edit). Each move rebuilds the scene from the one the gesture started on, so
+    // the next move would write that old scene over the new one and the release would commit it. A gesture's own
+    // moves are transient and its release closes it before committing, so a lasting scene change here is not its own.
+    if (!transient && this.store.getState().scene !== this.prevScene) dragOps.dropOvertakenGesture(this)
     const s = this.store.getState()
     // a part removed out from under an in-flight reposition: drop the gesture
     const repos = this.repo.active
@@ -1170,7 +1233,10 @@ export class EditorController {
     if (demoRetired) {
       // A demo peek just ended, and the store says how (EditorStore.demoForkedSlot). The two endings
       // want opposite things from the camera and are the same flag flip from here.
-      if (this.store.demoForkedSlot !== null) {
+      // Shared (roomEntry.ts): the tab took the demo into a room in place. The address names the room before the
+      // session ends, and it is the same scene on screen, so the camera carries over as it does for a fork. A room
+      // has no camera filed yet, and a restore would jump the sharer to the default view mid-share.
+      if (this.store.demoForkedSlot !== null || this.viewportKey().startsWith('@room:')) {
         // Forked (stashDemoSession): the document did not change (the same scene continues under a new
         // identity), so the camera carries over to the new slot instead of being swapped. Without this the
         // demo's opening frame is recorded under a key nothing reads again, and the next reload opens the
@@ -1228,8 +1294,9 @@ export class EditorController {
       const exitingPart = s.focusedPartId === null && this.prevFocus !== null
       this.prevFocus = s.focusedPartId
       if (enteringPart) {
-        // remember the factory view so we can restore it exactly when the user returns
-        this.camera.preFocusPose = this.view.cameraPose()
+        // Remember the factory view so we can restore it exactly when the user returns. The resting pose, because
+        // a part opened while the camera is still easing back from the last one would remember that part's close-up.
+        this.camera.preFocusPose = this.view.restingPose()
         this.view.focusOn([s.focusedPartId as string])
       } else if (exitingPart && this.camera.preFocusPose) {
         // back to the main scene: return the viewport to how it was before opening the part
@@ -1243,6 +1310,8 @@ export class EditorController {
     this.view.setSelection(s.selectedIds)
     // author mode: mirror the read-only rig-node selection (tree- or viewport-driven) as a link outline
     this.view.setRigNodeHighlight(s.selectedRigNode)
+    // and its grip area, where it has one, as the volume it takes cargo from
+    this.view.setGripArea(this.gripAreaOf(s))
     // F-follow: a selection change ends the consecutive-press run, or retargets an active follow
     cameraOps.syncFocusSelection(this.camera, this.view, s)
     // collab: stream the parts being dragged so peers see the motion live (no-op in solo mode)
@@ -1393,7 +1462,7 @@ export class EditorController {
 
   /** internal - for controller/ modules */
   selectedParts(s: EditorState): PartInstance[] {
-    return s.scene.parts.filter((p) => s.selectedIds.includes(p.id))
+    return s.scene.parts.filter((p) => selectionSet(s.selectedIds).has(p.id))
   }
 
   /**
@@ -1844,8 +1913,8 @@ export class EditorController {
     repositionOps.commitReposition(this.repo, this)
   }
 
-  cancelReposition(): void {
-    repositionOps.cancelReposition(this.repo, this)
+  cancelReposition(revert = true): void {
+    repositionOps.cancelReposition(this.repo, this, revert)
   }
 
   // --- pointer -------------------------------------------------------------
@@ -1894,6 +1963,8 @@ export class EditorController {
   private onPointerUp = (e: PointerEvent): void => pointerOps.onPointerUp(this.press, this, e)
 
   private onPointerCancel = (e: PointerEvent): void => pointerOps.onPointerCancel(this.press, this, e)
+  // focus leaving mid-drag (Alt-Tab) may take the release with it: cancel the drag, as Escape does
+  private readonly onWindowBlur = (): void => dragOps.cancelActiveDrag(this)
 
   resolveTap(clientX: number, clientY: number, shift: boolean): void {
     pointerOps.resolveTap(this, clientX, clientY, shift)

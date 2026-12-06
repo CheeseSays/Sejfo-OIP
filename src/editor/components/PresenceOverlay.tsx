@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import type { IRenderView } from '../../render/api'
 import type { PilotPose } from '../../collab/session'
 import { getPeers, presenceColor, setLocalCursor, setLocalPilot } from '../../collab/session'
+import type { EditorStore } from '../store/store'
 
 /** the avatar marker tracks the head; pilot poses are feet positions (eye height above) */
 const PILOT_EYE = 1.6 // render/viewport/pilot.ts PILOT_EYE_HEIGHT
@@ -32,7 +33,7 @@ function cursorMoved(a: Cursor, b: Cursor): boolean {
  * awareness. Reading peers and publishing local presence are coalesced into one rAF loop (so a
  * fast pointer doesn't flood awareness, and remote markers track a moving camera every frame).
  */
-export function PresenceOverlay({ view }: { view: IRenderView }): React.ReactElement {
+export function PresenceOverlay({ view, store }: { view: IRenderView; store: Pick<EditorStore, 'getState'> }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -141,6 +142,12 @@ export function PresenceOverlay({ view }: { view: IRenderView }): React.ReactEle
         }
       }
 
+      // The peer whose camera this client's camera follows (the same test as LiveCamera.wanted). Their avatar and
+      // name are left out: the followed camera eases toward their 10 Hz view, so it trails their pilot pose, and a
+      // peer walking forward would otherwise have their own capsule in front of the follower's lens.
+      const s = store.getState()
+      const lens = s.liveTarget && !s.liveViewDetached && s.mode !== 'pilot' && !view.isVRPresenting() ? s.liveTarget.who : null
+
       const live = new Set<string>()
       // peer pilot poses to reconcile into in-world 3D capsule avatars (collected this frame)
       const avatars: { id: number; color: string; position: [number, number, number]; yaw: number }[] = []
@@ -197,7 +204,7 @@ export function PresenceOverlay({ view }: { view: IRenderView }): React.ReactEle
         // the peer's first-person presence while piloting: an in-world 3D capsule avatar (added
         // below via setPilotAvatars, so it's occluded by real geometry) plus a DOM name billboard
         // floating above their head for crisp, depth-independent legibility
-        if (peer.pilot) {
+        if (peer.pilot && peer.clientId !== lens) {
           avatars.push({
             id: peer.clientId,
             color,
@@ -255,7 +262,7 @@ export function PresenceOverlay({ view }: { view: IRenderView }): React.ReactEle
       setLocalCursor(null)
       setLocalPilot(null)
     }
-  }, [view])
+  }, [view, store])
 
   return <div ref={hostRef} className="presence-overlay" />
 }

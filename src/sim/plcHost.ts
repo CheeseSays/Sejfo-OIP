@@ -12,14 +12,19 @@
 // proportionally more scans). A main-thread driver would sample inputs at whatever cadence rAF managed;
 // this samples at the sim's own rate, the true information rate of the world. See src/plc/DEVICE-IO.md.
 
-import { LocalPlcLink, SimController, TaskScheduler } from '../plc'
+import { LocalPlcLink, NO_WIRED_BINDINGS, SimController, TaskScheduler } from '../plc'
+import type { RecordPatch } from './frameWire'
 import type { Schedulable, TaskInfo, WiredBindings } from '../plc'
 import type { TagValue } from '../plc'
+import type { WatchLayout } from '../core/watchTable'
+import type { CompiledProgram, WatchPlan } from '../plc/types'
 
 /** The slice of SimWorld the host needs - narrow so tests can drive it with a stub. */
 export interface PlcWorldPort {
   /** part→PLC: the tags behaviors wrote on the last step, flattened across parts (last wins) */
   behaviorTagWrites(): Record<string, number | boolean>
+  /** the same writes one at a time and in the same order, where the world can give them without building the table */
+  eachBehaviorTagWrite?(put: (name: string, value: number | boolean) => void): void
   /** PLC→part: hold the scan's output tags for behaviors to read on their next step */
   setBehaviorInputTags(tags: Record<string, number | boolean>): void
   /** physics steps taken so far: 0 means no part has published a tag yet (see {@link PlcHost.interleave}) */
@@ -51,7 +56,7 @@ export interface ScanTime {
   /** the task's name; '' for a program with no tasks, which scans on the scan-time field */
   task: string
   kind: TaskInfo['kind']
-  /** the task's interval in seconds; a continuous task runs once per physics step instead */
+  /** the task's interval in seconds; a step task runs once per physics step instead */
   periodSec: number
   /** scans timed since the program started, or since the last reset */
   scans: number
@@ -76,7 +81,7 @@ const emptyTally = (): ScanTally => ({ scans: 0, totalMs: 0, lastMs: 0, maxMs: 0
  * the one boundary) keeps the simulation side numeric instead of threading `string` through
  * every behaviour that reads a tag.
  */
-function driveable(tags: Record<string, TagValue>): Record<string, number | boolean> {
+function driveable(tags: Readonly<Record<string, TagValue>>): Record<string, number | boolean> {
   // nearly always nothing to drop: then the image itself goes on (a scan's output image is built fresh and never
   // written after, and the world holds what it is handed by reference, read-only), instead of a copy per scan
   let strings = false
@@ -107,20 +112,45 @@ export function shortestHeldIntervalSec(stepHz: number): number {
 export const WATCH_HZ = 10
 
 /** {@link PlcFrameState} as a frame carries it: the variable table only on the frames that bring a new one. */
-export type PlcFrameWire = Omit<PlcFrameState, 'watch'> & { watch?: PlcFrameState['watch'] }
+/** {@link PlcFrameWire} as a frame carries it: `inputs` and `outputs` only as far as they changed since the last
+ *  frame (frameWire.ts RecordEncoder). One of the record, a patch on the last one, or its name in `ioKept`. */
+export type PlcFrameSent = Omit<PlcFrameWire, 'inputs' | 'outputs'> & {
+  inputs?: PlcFrameState['inputs']
+  outputs?: PlcFrameState['outputs']
+  ioKept?: ('inputs' | 'outputs')[]
+  ioPatches?: Partial<Record<'inputs' | 'outputs', RecordPatch>>
+}
+
+export type PlcFrameWire = Omit<PlcFrameState, 'watch'> & {
+  watch?: PlcFrameState['watch']
+  /** in place of `watch`: a copy of the controller's memory, read through the layout its program sent (core/watchTable.ts) */
+  watchBytes?: ArrayBuffer
+  /** where the watch values are in `watchBytes`: sent once per program, with its first copy */
+  watchLayout?: WatchLayout
+  /** which attached program the table is of: the same number means the same keys (core/watchKeys.ts) */
+  watchKeys?: number
+}
 
 export class PlcHost {
-  readonly #link: LocalPlcLink
-  readonly #ctl: SimController
-  readonly #engine: TaskScheduler
+  // (the three are made again by a restart)
+  #link!: LocalPlcLink
+  #ctl!: SimController
+  #engine!: TaskScheduler
   // one tally per task, or one for a program with no tasks; indexed as the scheduler numbers them
   #tallies: ScanTally[] = []
+  /** the output image last handed on, and what the world was given of it ({@link driveable}) */
+  #drivenFrom: Readonly<Record<string, TagValue>> | null = null
+  #driven: Record<string, number | boolean> = {}
 
   /** Compile + attach a program. Throws StError on a compile error (the main thread validated
    *  the same source before shipping it, so a throw here is only a defensive backstop). */
-  constructor(source: string, periodSec?: number, wired?: WiredBindings) {
+  constructor(source: string | CompiledProgram, periodSec?: number, wired?: WiredBindings) {
     // the scene's bindings by wiring, computed where the scene is (editor/controller.ts runProgram)
-    const link = new LocalPlcLink(source, wired)
+    this.#attach(new LocalPlcLink(source, wired), periodSec)
+  }
+
+  /** The controller and the scheduler around a link, as a new host has them. */
+  #attach(link: LocalPlcLink, periodSec: number | undefined): void {
     this.#link = link
     const ctl = new SimController(link)
     this.#ctl = ctl
@@ -138,11 +168,33 @@ export class PlcHost {
       tickTask: (index, dt) => {
         const t0 = performance.now()
         const out = ctl.tickTask(index, dt)
-        this.#record(index, performance.now() - t0)
+        if (ctl.taskRan(index)) this.#record(index, performance.now() - t0)
         return out
       },
+      taskRan: (index) => ctl.taskRan(index),
     }
     this.#engine = new TaskScheduler(timed, { ...(periodSec !== undefined ? { periodSec } : {}), maxCatchUp: MAX_SCANS_PER_STEP })
+  }
+
+  /**
+   * The host as a new one over the same program: the program as it was when compiled (CompiledProgram.restart), and
+   * the link, the controller, the scheduler and every count made again, on `periodSec` and `wired`. For a second run
+   * of a program, which then needs no compile and scans on code the first run left optimised. False when the program
+   * cannot restart ({@link restartable}: the walker engine), and then nothing has changed.
+   */
+  get restartable(): boolean {
+    return this.#link.restartable
+  }
+  restart(periodSec?: number, wired?: WiredBindings): boolean {
+    const link = this.#link.restarted(wired ?? NO_WIRED_BINDINGS)
+    if (!link) return false
+    this.#attach(link, periodSec)
+    this.#tallies = []
+    this.#drivenFrom = null
+    this.#driven = {}
+    const p = this.perf
+    p.inputsMs = p.scanMs = p.imageMs = p.scans = 0
+    return true
   }
 
   #record(index: number, ms: number): void {
@@ -235,13 +287,27 @@ export class PlcHost {
     // of values for a large one). Rebuilt after every scan, it measured five times the scan's own cost on a large
     // line, and 38% of the demo's IEC program's PLC time. The table is for the watch views, and is built when a
     // frame carries one (snapshot()).
-    world.setBehaviorInputTags(driveable(this.#ctl.processImage.outputs))
+    // The link hands back the same table until an output changes (LocalPlcLink), so what the world is given of it
+    // is worked out once per table. Looking through 675 outputs for a STRING on every step cost as much as
+    // building the table had.
+    const image = this.#ctl.processImage.outputs
+    if (image !== this.#drivenFrom) {
+      this.#drivenFrom = image
+      this.#driven = driveable(image)
+    }
+    world.setBehaviorInputTags(this.#driven)
     p.imageMs += performance.now() - t2
   }
 
   /** cumulative split of interleave()'s cost (ms): latching the parts' tag writes in, the scans themselves, and
    *  handing the resulting image back to the world. Shipped as StepStats.plcSplit; window-diff like the rest. */
   readonly perf = { inputsMs: 0, scanMs: 0, imageMs: 0, scans: 0 }
+
+  /** Where the watch table's values are in the controller's memory, when it is one buffer: a frame then carries a
+   *  copy of the bytes and not the table (core/watchTable.ts). Null on the walker engine. */
+  watchPlan(): WatchPlan | null {
+    return this.#link.watchPlan()
+  }
 
   /**
    * current PLC state for the frame payload (fresh objects - safe to structured-clone).

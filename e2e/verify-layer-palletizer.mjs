@@ -205,7 +205,7 @@ async function main() {
         }
         const w = Object.fromEntries(Object.entries(window.__oip.controller.plcWatch ?? {}).map(([k, v]) => [k.replace(/^Main\./, ''), v]))
         if (w) {
-          s.watch = { running: w.running, rowPhase: w.rowPhase, rowSent: w.rowSent, layerIdx: w.layerIdx, Step: w.Step, Turn: w.Turn, Shift: w.Shift, layerDone: w.layerDone }
+          s.watch = { running: w.running, rowPhase: w.rowPhase, rowSent: w.rowSent, layerIdx: w.layerIdx, ArmStep: w.ArmStep, Turn: w.Turn, Shift: w.Shift, layerDone: w.layerDone }
           if (w.Turn === true) s.turnHeld = true
           if (w.Shift === true) s.shiftFired = true
           if ((w.rowPhase ?? 0) >= 1) s.rowPushed = true

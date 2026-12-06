@@ -13,7 +13,6 @@ time, not the part in isolation. Every case has the same shape:
 | Roller pitch grid | [`core/conveyor/rollerGrid.ts`](../src/core/conveyor/rollerGrid.ts) `resolveRollerGrids` | `{anchor, nudgeLo, nudgeHi}`: roller phase and edge nudges from butted neighbours and curves |
 | Belt guard openings | [`core/guards/guardOpenings.ts`](../src/core/guards/guardOpenings.ts) | rectangular side-guard cutouts where a neighbour snaps in (guards only; the frame never opens) |
 | Rail/guard snap extents | [`core/guards/guardExtents.ts`](../src/core/guards/guardExtents.ts) | per-end rail and guard overrides onto the host's outer wall plane. A spur extends its rails out to the host it joins. A flush-butting straight or belt retracts its rails back to it (retraction only: a gapped mover never grows). Rig movers consume it directly (`rig.ts`/`rigBuild.ts` span remap). Function movers get it through the `guardExtents` param fold (`withSnapExtents`) |
-| Belt deck-merge cluster | [`core/deckClusters.ts`](../src/core/deckClusters.ts) `computeDeckClusters` | the end-to-end butted-belt group whose decks merge into one physics body |
 | Deck-edge structure cut | [`core/structureConnections.ts`](../src/core/structureConnections.ts) → [`core/structureCuts.ts`](../src/core/structureCuts.ts) | a platform's railing gap and deck notch, and a lifted guest's rise flush to the deck, wherever a part whose `edgeMount` declares `opens` / `notch` / `lift` meets a deck edge ([part-snap-cuts.md](part-snap-cuts.md)). The resolver rewrites the rig link list, which both the `world.ts` colliders and the `rig.ts` visual apply ([part-snap-stairs.md](part-snap-stairs.md)) |
 | Per-leg footing | [`core/legRests.ts`](../src/core/legRests.ts) `computeSceneLegRests` | `[x0, x1, dy]` rows (part-local X) where the surface under a legged bed differs from its own floor plane: a platform deck crossing under it (feet stand on the deck), or the warehouse floor past the deck it stands on (overhanging feet reach the ground). Render only, because legs have no colliders. Function belts get it through the `legRests` param fold (`withLegRests`), rig beds directly in `rig.ts`'s leg-station layout. Straight beds only: a curved bed's legs get no footing rows |
 | Butted guard runs | [`core/guards/guardRuns.ts`](../src/core/guards/guardRuns.ts) `computeGuardRuns` | merged side-guard span overrides for butted collinear guards. Sim only: the merge is a collision concern, and two butted guards already draw as one continuous wall |
@@ -40,9 +39,9 @@ effect means adding a field, a resolver and a key contribution. Threading each e
 five files, and missing one ships a fully implemented effect wired to nothing.
 
 **The `consumer` argument is a performance contract.** Render reads grid, openings, extents, structConn,
-legRests, holes and mountedOn. Sim reads openings, extents, cluster, structConn, guardRun and mounts. Under *streamed* motion (a gizmo
+legRests, holes and mountedOn. Sim reads openings, extents, structConn, guardRun and mounts. Under *streamed* motion (a gizmo
 drag, a collab peer's drag, an Inspector scrub) every frame is a change, so every resolver wired to a consumer runs
-60 times a second. Running the other side's resolvers would spend most of render's frame on deck clusters and
+60 times a second. Running the other side's resolvers would spend most of render's frame on
 guard runs it never reads, which slows a peer's drag on every other client. Pinned by
 [`sceneResolve.test.ts`](../src/core/scene/sceneResolve.test.ts) (the contract) and
 [`verify-collab-presence-cost.mjs`](../e2e/verify-collab-presence-cost.mjs) (an observing client's per-frame cost
@@ -87,8 +86,8 @@ recompute at *every* step.
 to learn what changed: an identity scan of two WeakMap hits and a Map lookup per part. Going below that needs the
 caller to pass a change set, which is a scene-graph question, not a resolver one.
 
-**Still on the whole-scene memo:** `deckClusters`, which is also **O(n²)**, and `guardRuns`. Both are sim-only, so
-they are off the render drag path, but they set the sim's scene-edit cost.
+**Still on the whole-scene memo:** `guardRuns`. It is sim-only, so it is off the render drag path, but it sets the
+sim's scene-edit cost.
 
 ## The roller grid
 
@@ -130,9 +129,12 @@ neighbours, so `resolveRollerGrids` produces the per-instance `anchor` and nudge
 - A rig with a `worldPhase` array-link is a straight roller node (`isWorldPhaseRollerBed` + `gridNode`), so its
   phase inherits a butted curve's anchor and propagates down a collinear chain.
 - A curved roller bed is an **anchor source** (`isCurveAnchor`: a curved bed whose snap `endExt` is below the
-  belt half-pulley is a roller curve; a curved *belt* has no rollers and is excluded). A butted straight phases
-  its rollers onto the curve seam, and `worldPhaseDeltas` drops the copy the anchoring curve owns, so the seam
-  doesn't double a roller.
+  belt half-pulley is a roller curve; a curved *belt* has no rollers and is excluded). The anchor is the curve's
+  end axle, and a butted straight's first roller is one pitch on from it. A curve that declares
+  `conveyor.endRollerInset` has that axle the inset in from its end (`oip.curved-roller-conveyor`: half a pitch), so
+  every tube is inside its own bed and the spacing across the joint is one pitch, between two such curves too.
+  A curve that declares none has the axle on its end face: the straight phases its rollers onto the seam and
+  `worldPhaseDeltas` drops the copy the curve owns, so the seam doesn't double a roller.
 - `worldPhase` is a straight bed's distribution only. The spur (`oip.spur-conveyor`) is a *belt* spur with no
   roller array, and a curve has angular rollers, not a linear pitch grid, so it only *anchors* neighbours.
 
@@ -145,8 +147,8 @@ render every roller on one pitch lattice.
 A part's `geometry()` takes a third argument, `GeometryContext` (`{ deltas, pitch, butt }`), carrying the same
 resolved grid plus whether each end abuts a collinear neighbour. `sdkPart.ts` forwards the whole resolved
 `RollerGrid`, not just `grid.anchor`, because `nudgeLo`/`nudgeHi` answer whether there is anything at that end to
-meet, which end-of-bed geometry needs. The skewed roller bed's transfer plate uses it to finish where a roller
-would have at a butt. Why it needs placement, and the re-emit-key trap, are in
+meet, which end-of-bed geometry needs. The skewed roller bed's seam strip uses it to reach the neighbour's first
+roller at a butt. Why it needs placement, and the re-emit-key trap, are in
 [sdk-geometry-flexibility.md](sdk-geometry-flexibility.md#geometrycontext-the-placement-seam-geometry-needs).
 Gated by `verify-skew-transfer-seam.mjs`.
 

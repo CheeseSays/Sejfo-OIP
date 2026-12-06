@@ -62,9 +62,9 @@ describe('a program across controllers', () => {
 
   it('reads the controller a task names, and an instance on no task, and refuses the rest', () => {
     expect(validateController(TABLE)).toEqual({ ok: true, controller: TABLE })
-    const continuous = { tasks: [], programs: [{ name: 'LineB', type: 'Line', plc: 'Cell2' }] }
-    expect(validateController(continuous)).toEqual({ ok: true, controller: continuous })
-    expect(controllerRuns(SOURCE, continuous, 10, { simulated: ['Cell2'] }).map((r) => r.controller)).toEqual([null, 'Cell2'])
+    const untasked = { tasks: [], programs: [{ name: 'LineB', type: 'Line', plc: 'Cell2' }] }
+    expect(validateController(untasked)).toEqual({ ok: true, controller: untasked })
+    expect(controllerRuns(SOURCE, untasked, 10, { simulated: ['Cell2'] }).map((r) => r.controller)).toEqual([null, 'Cell2'])
     // the code outside every PROGRAM is the default controller's; an instance on a task runs on the task's controller
     const bad = validateController({ tasks: [{ name: 'T', intervalMs: 10, priority: 1, plc: '2x' }], programs: [{ name: 'Main', plc: 'Cell2' }, { name: 'X', type: 'Line', task: 'T', plc: 'Cell2' }] })
     expect(!bad.ok && bad.errors).toHaveLength(3)

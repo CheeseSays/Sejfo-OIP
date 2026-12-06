@@ -58,6 +58,24 @@ describe('agent tools: the Part SDK', () => {
     expect(await ok(c, 'get_part_sdk', { symbol: 'definePart' })).toMatch(/definePart/)
     expect(await refused(c, 'get_part_sdk', { section: 'no such heading at all' })).toMatch(/no section matching/)
   })
+
+  it('a declaration too long to send answers with its members, and one member reads whole', async () => {
+    const c = ctx()
+    const list = (await ok(c, 'get_part_sdk', { symbol: 'PartContext' })) as string
+    expect(list).toMatch(/so this is its member list/)
+    expect(list).toMatch(/\n {2}sense: /)
+    expect(list).toMatch(/\n {2}conveyorRunning/)
+    expect(list.length).toBeLessThan(12000)
+    const sense = (await ok(c, 'get_part_sdk', { symbol: 'PartContext.sense' })) as string
+    expect(sense).toMatch(/An unknown beam reads as clear/)
+    expect(sense).toMatch(/sense\(beam: string\): \{[\s\S]*hit: boolean[\s\S]*\};$/)
+    expect(sense).not.toMatch(/weight\(link/)
+    expect(await ok(c, 'get_part_sdk', { symbol: 'zoneAge' })).toMatch(/PartContext\.zoneAge\n[\s\S]*zoneAge\(zone: string/)
+    expect(await refused(c, 'get_part_sdk', { symbol: 'PartContext.nope' })).toMatch(/PartContext has no member 'nope' \(it has: dt, simTime, /)
+    expect(await refused(c, 'get_part_sdk', { symbol: 'NoSuchThing' })).toMatch(/no declaration or member/)
+    const toc = (await ok(c, 'get_part_sdk')) as { large: Record<string, number> }
+    expect(toc.large['Geometry, tier by tier']).toBeGreaterThan(15000)
+  })
 })
 
 describe('agent tools: part definitions', () => {
@@ -70,6 +88,54 @@ describe('agent tools: part definitions', () => {
     expect(src.footprint).toMatchObject({ length: 1, width: 1, top: 0.4 })
   })
 
+  it('get_part_source reads one piece, and outlines a definition too large to send whole', async () => {
+    const c = ctx()
+    expect(await ok(c, 'get_part_source', { id: 'agent.lift', part: 'behavior' })).toBe(LIFT_BEHAVIOR)
+    expect(await ok(c, 'get_part_source', { id: 'agent.lift', part: 'behavior', lines: [2, 3] })).toBe(LIFT_BEHAVIOR.split('\n').slice(1, 3).join('\n'))
+    expect(await ok(c, 'get_part_source', { id: 'agent.lift', part: 'manifest' })).toMatchObject({ id: 'agent.lift', geometry: { kind: 'rig' } })
+    expect(await ok(c, 'get_part_source', { id: 'agent.lift', part: 'outline' })).toMatchObject({
+      manifest: { name: 'Agent Lift', geometry: { kind: 'rig', links: ['body (box)'], joints: [] } },
+      behavior: { lines: 5, characters: LIFT_BEHAVIOR.length },
+    })
+    expect(await refused(c, 'get_part_source', { id: 'agent.lift', lines: [1, 2] })).toMatch(/goes with part: 'behavior'/)
+    // a script past the limit: the default answer is the outline, and 'all' still sends it whole
+    const long = LIFT_BEHAVIOR + `// ${'x'.repeat(30000)}\n`
+    await ok(c, 'edit_part_definition', { id: 'agent.lift', behavior: long })
+    const big = (await ok(c, 'get_part_source', { id: 'agent.lift' })) as { outline?: string; behavior: unknown }
+    expect(big.outline).toMatch(/part: 'behavior' reads the script/)
+    expect(big.behavior).toEqual({ lines: 6, characters: long.length })
+    expect(((await ok(c, 'get_part_source', { id: 'agent.lift', part: 'all' })) as { behavior: string }).behavior).toBe(long)
+  })
+
+  it('edit_part_definition changes a script by the text that differs and a rig by the link that differs', async () => {
+    const c = ctx()
+    const r = (await ok(c, 'edit_part_definition', {
+      id: 'agent.lift',
+      behaviorEdits: [
+        { old: 'max: 2 }', new: 'max: 3 }' },
+        { old: 'step(ctx) {}', new: 'step(ctx) { ctx.clamp(0, 0, 1) }' },
+      ],
+      links: [
+        { name: 'body', offset: [0, 0.5, 0] },
+        { name: 'post', shape: { kind: 'box', size: [0.1, 1, 0.1] }, offset: [0, 0.5, 0] },
+      ],
+    })) as { params: string[] }
+    expect(r.params).toEqual(['height'])
+    expect(getPackage('agent.lift')?.params.height).toMatchObject({ max: 3 })
+    const now = getPackage('agent.lift')!
+    expect(now.behavior).toBe(LIFT_BEHAVIOR.replace('max: 2 }', 'max: 3 }').replace('step(ctx) {}', 'step(ctx) { ctx.clamp(0, 0, 1) }'))
+    expect(now.geometry).toMatchObject({ links: [{ name: 'body', shape: { kind: 'box', size: [1, 0.4, 1] }, offset: [0, 0.5, 0] }, { name: 'post' }] })
+    expect(c.store.getEditHistory().events).toHaveLength(1)
+    expect(await refused(c, 'edit_part_definition', { id: 'agent.lift', behaviorEdits: [{ old: 'no such text', new: '' }] })).toMatch(/behaviorEdits\[0\].old is not in the script/)
+    expect(await refused(c, 'edit_part_definition', { id: 'agent.lift', behaviorEdits: [{ old: 'e', new: '' }] })).toMatch(/occurs \d+ times/)
+    expect(await refused(c, 'edit_part_definition', { id: 'agent.lift', links: [{ name: 'bdy', offset: [0, 0, 0] }] })).toMatch(/the rig has no link 'bdy' \(it has: body, post\)/)
+    expect(await refused(c, 'edit_part_definition', { id: 'agent.lift', behavior: 'x', behaviorEdits: [{ old: 'a', new: 'b' }] })).toMatch(/not both/)
+    // check_part takes the same pieces and keeps nothing
+    const draft = (await ok(c, 'check_part', { id: 'agent.lift', links: [{ name: 'post', shape: null }] })) as { ok: boolean }
+    expect(draft.ok).toBe(false)
+    expect(getPackage('agent.lift')).toBe(now)
+  })
+
   it('check_part reports a misspelt manifest field and a script error, and keeps nothing', async () => {
     const c = ctx()
     const typo = (await ok(c, 'check_part', { id: 'agent.lift', manifest: { categry: 'Equipment' } })) as { ok: boolean; schema?: { path: string; message: string }[] }
@@ -80,7 +146,7 @@ describe('agent tools: part definitions', () => {
     expect(broken.diagnostics?.[0]?.kind).toBe('determinism')
     const fine = (await ok(c, 'check_part', { id: 'agent.lift' })) as { ok: boolean; params: Record<string, unknown> }
     expect(fine.ok).toBe(true)
-    expect(Object.keys(fine.params)).toEqual(['height'])
+    expect(fine.params).toEqual(['height'])
     expect(c.store.getEditHistory().events).toHaveLength(0)
   })
 
@@ -101,7 +167,7 @@ describe('agent tools: part definitions', () => {
     const c = ctx()
     const behavior = LIFT_BEHAVIOR.replace("height: { type: 'number', default: 0.5, min: 0, max: 2 }", "height: { type: 'number', default: 0.5, min: 0, max: 2 }, speed: { type: 'number', default: 1 }")
     const r = (await ok(c, 'edit_part_definition', { id: 'agent.lift', behavior, manifest: { name: 'Lift 2' } })) as { params: Record<string, unknown>; note?: string }
-    expect(Object.keys(r.params)).toEqual(['height', 'speed'])
+    expect(r.params).toEqual(['height', 'speed'])
     expect(r.note).toMatch(/its own version/)
     expect(getPackage('agent.lift')?.name).toBe('Lift 2')
     expect(c.store.getState().userPackages.some((p) => p.id === 'agent.lift')).toBe(true)
@@ -109,7 +175,7 @@ describe('agent tools: part definitions', () => {
     c.store.undo()
     expect(getPackage('agent.lift')?.behavior).toBe(LIFT_BEHAVIOR)
     expect(await refused(c, 'edit_part_definition', { id: 'agent.lift', behavior: 'definePart(' })).toMatch(/was not kept/)
-    expect(await refused(c, 'edit_part_definition', { id: 'agent.lift' })).toMatch(/give 'behavior', 'manifest' or both/)
+    expect(await refused(c, 'edit_part_definition', { id: 'agent.lift' })).toMatch(/give a change/)
   })
 
   it('import_model fits a part that is just the model, and measures any other against its footprint', async () => {
@@ -165,6 +231,16 @@ describe('agent tools: part definitions', () => {
     const shell = { readModel: async () => ({ error: 'unused' }) }
     expect(await refused({ ...c, shell }, 'import_model', { id: 'agent.lift', link: 'deck', path: 'C:/m.glb' })).toMatch(/no link 'deck' \(it has: body\)/)
     expect(await refused({ ...c, shell }, 'import_model', { id: 'agent.lift', link: 'body', path: 'C:/m.glb' })).toBe('unused')
+  })
+
+  it('import_model refuses a .glb that is not a model, and changes nothing', async () => {
+    const shell = { readModel: async () => ({ name: 'm.glb', bytes: new TextEncoder().encode('a text file renamed to .glb') }) }
+    const c = { ...ctx(), shell }
+    const before = getPackage('agent.lift')
+    const steps = c.store.getEditHistory().events.length
+    expect(await refused(c, 'import_model', { id: 'agent.lift', link: 'body', path: 'C:/m.glb' })).toMatch(/m\.glb is not a model this importer can read/)
+    expect(getPackage('agent.lift')).toBe(before)
+    expect(c.store.getEditHistory().events.length).toBe(steps)
   })
 })
 

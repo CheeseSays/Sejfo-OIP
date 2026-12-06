@@ -11,16 +11,23 @@ import { linter } from '@codemirror/lint'
 import type { Diagnostic as CmDiagnostic } from '@codemirror/lint'
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
 import { EditorState, StateEffect, StateField, type Extension, type Text } from '@codemirror/state'
-import { Decoration, drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers, WidgetType } from '@codemirror/view'
+import { Decoration, drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers, ViewPlugin, WidgetType } from '@codemirror/view'
+import type { DecorationSet, ViewUpdate } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
-import { BUILTIN_FUNCTIONS, controllerDiagnostics, KEYWORDS as ST_KEYWORDS, SCALAR_TYPES, USER_FB_TYPES, valueRefs, watchScopes } from '../../plc'
+import { BUILTIN_FUNCTIONS, KEYWORDS as ST_KEYWORDS, SCALAR_TYPES, USER_FB_TYPES, valueRefs, watchScopes } from '../../plc'
 import type { Controller } from '../../core/controller'
+import { keySetOf } from '../../core/watchKeys'
+import { watchElementKey, watchIsEmpty, watchKeysOf } from '../../core/watchTable'
 import type { MonitoredProgram, TagValue, WatchInstance } from '../../plc'
+import { parseStructure } from '../../plc/structure'
 // `t` is the highlighter's tags here; the i18n lookup is `msg`
 import { defineMessages, t as msg } from '../../core/i18n'
 import { declaredTypes, formatPlcValue, refType } from './plcValueText'
+import { branchPlan, untakenSpans, type BranchPlan } from './stBranches'
 import { stFolding } from './stFolding'
 import { stSearchPanel } from './stSearchPanel'
+import { checkFor } from './programWorkerClient'
+import { DEFAULT_SCAN_MS } from './stProgram'
 
 // Keyword classes, derived from the lexer's own reserved-word set rather than re-listed
 // here. A hand-copy goes stale when the language gains a keyword, and then the
@@ -41,6 +48,9 @@ interface StState {
 /** Stream tokenizer. Token names are resolved to highlight tags by `tokenTable` below. */
 const stLanguage = StreamLanguage.define<StState>({
   name: 'structured-text',
+  // CodeMirror's Mod-/ (toggleComment, in defaultKeymap) reads these; without them it does nothing.
+  // `//` for lines, `(* *)` for blocks, the two forms the tokenizer below reads.
+  languageData: { commentTokens: { line: '//', block: { open: '(*', close: '*)' } } },
   startState: () => ({ inComment: false }),
   token(stream, state) {
     // inside a (* ... *) block comment, possibly spanning lines
@@ -72,10 +82,11 @@ const stLanguage = StreamLanguage.define<StState>({
       return 'comment'
     }
 
-    // STRING literal. A literal never spans a line (the lexer rejects that), so an
+    // A STRING ('...') or WSTRING ("...") literal. A literal never spans a line (the lexer rejects that), so an
     // unterminated one colours to end of line instead of miscolouring the rest of the
     // file. `$'` is an escaped quote and must not close the literal.
-    if (stream.peek() === "'") {
+    const quote = stream.peek()
+    if (quote === "'" || quote === '"') {
       stream.next()
       while (!stream.eol()) {
         const ch = stream.next()
@@ -83,7 +94,7 @@ const stLanguage = StreamLanguage.define<StState>({
           stream.next() // whatever follows is escaped, including a quote
           continue
         }
-        if (ch === "'") break
+        if (ch === quote) break
       }
       return 'string'
     }
@@ -206,6 +217,8 @@ const stTheme = EditorView.theme(
     '.cm-st-value': { display: 'inline-block', margin: '0 1px 0 5px', padding: '0 5px', borderRadius: '3px', background: 'rgba(86,182,194,0.12)', border: '1px solid var(--line-soft)', color: 'light-dark(#1b74a4, #9cdcfe)', fontSize: '11px', lineHeight: '1.3', verticalAlign: 'baseline' },
     '.cm-st-monitor': { margin: '0 0 0 10px', padding: '0 6px', borderRadius: '3px', border: '1px solid var(--line-soft)', background: 'rgba(86,182,194,0.12)', color: 'light-dark(#1b74a4, #9cdcfe)', font: 'inherit', fontSize: '11px', lineHeight: '1.3', cursor: 'pointer', verticalAlign: 'baseline' },
     '.cm-st-value-true': { color: 'light-dark(#1d8135, #3fd463)', borderColor: '#1f6f3a', background: 'rgba(63,212,99,0.12)' },
+    // an IF or CASE arm the running program is not taking (stBranches.ts)
+    '.cm-st-untaken': { opacity: '0.45' },
     '.cm-st-value-false': { color: 'light-dark(#52575d, #9aa0a6)', background: 'light-dark(rgba(0, 0, 0, 0.028), rgba(255,255,255,0.04))' },
   },
   { dark: true },
@@ -241,19 +254,23 @@ function stCompletions(getTags: () => string[]) {
 
 /**
  * Inline diagnostics from the ST front-end, mapped to CodeMirror lint markers. The program is checked
- * with the controller table it runs from (for this very text: plc/controller.ts `controllerFor`), so a
+ * with the controller table it runs from (for this very text: plc/controller.ts `controllerFor`, from the
+ * scene's table and scan time `getProgram` hands over), so a
  * program that runs PROGRAMs from a table is not flagged for declaring no CONFIGURATION. The table's own
  * problems stay out of the gutter: they have no place in this text, and the Problems panel lists them.
  */
-function stLinter(getController: (source: string) => Controller | null, lints: () => boolean, getDefaultPlc: () => string | undefined): Extension {
+function stLinter(getProgram: () => { controller: Controller | null; scanMs: number }, lints: () => boolean, getDefaultPlc: () => string | undefined): Extension {
   return linter(
-    (view) => {
+    async (view) => {
       // a program in a dialect this build does not read is not IEC, so the IEC check has nothing true to say about it
       if (!lints()) return []
       const src = view.state.doc.toString()
       const len = src.length
       const defaultName = getDefaultPlc()
-      return controllerDiagnostics(src, getController(src), defaultName !== undefined ? { defaultName } : {}).source.map((d): CmDiagnostic => {
+      // checked in a worker (programWorkerClient.ts): the check reads the whole program, and this runs at every pause
+      // in typing. The editor drops an answer for a text that has changed since.
+      const found = await checkFor({ source: src, ...getProgram(), ...(defaultName !== undefined ? { defaultName } : {}) })
+      return found.source.map((d): CmDiagnostic => {
         const from = Math.min(d.pos.offset, len)
         const to = Math.min(from + Math.max(1, d.length), len)
         return { from, to, severity: d.severity === 'warning' ? 'warning' : 'error', message: d.message }
@@ -311,28 +328,61 @@ function docValueRefs(doc: Text): ReturnType<typeof valueRefs> {
 }
 
 /** The watch key each reference stands for, in the POU it is written in (plc/watchScope.ts), aligned with
- *  {@link docValueRefs} (null where the controller publishes nothing for it), and the programs that run as several
- *  instances. Memoized like the references, and again when the instances or the picks change. */
-const keysByDoc = new WeakMap<Text, { scope: string; keys: (string | null)[]; shared: MonitoredProgram[] }>()
-function docWatchKeys(doc: Text, live: LiveImage): { keys: (string | null)[]; shared: MonitoredProgram[] } {
+ *  {@link docValueRefs} (null where the controller publishes nothing for it), the programs that run as several
+ *  instances, and the IF and CASE statements whose arms are marked (stBranches.ts). Memoized like the references, and
+ *  again when the instances or the picks change. */
+const keysByDoc = new WeakMap<Text, { scope: string; keys: (string | null)[]; shared: MonitoredProgram[]; branches: BranchPlan | null }>()
+function docWatchKeys(doc: Text, live: LiveImage): { keys: (string | null)[]; shared: MonitoredProgram[]; branches: BranchPlan | null } {
   const kept = keysByDoc.get(doc)
   if (kept && kept.scope === live.scopeKey) return kept
-  const scopes = watchScopes(doc.toString(), live.instances, live.picked)
-  const out = { scope: live.scopeKey, keys: docValueRefs(doc).map((ref) => scopes.keyAt(ref.from, ref.name)), shared: scopes.shared }
+  const source = doc.toString()
+  const scopes = watchScopes(source, live.instances, live.picked)
+  // (the parse is the one the scopes were read from: plc/structure.ts keeps it)
+  const ast = parseStructure(source).ast
+  const out = { scope: live.scopeKey, keys: docValueRefs(doc).map((ref) => scopes.keyAt(ref.from, ref.name)), shared: scopes.shared, branches: ast ? branchPlan(ast, scopes.keyAt) : null }
   keysByDoc.set(doc, out)
   return out
 }
 
 /** A watch image's keys by their upper-cased spelling: IEC names ignore case, and the text may spell one differently
- *  from its declaration. */
-const upperKeys = new WeakMap<Readonly<Record<string, TagValue>>, Map<string, string>>()
-function keysByUpper(values: Readonly<Record<string, TagValue>>): Map<string, string> {
-  let m = upperKeys.get(values)
+ *  from its declaration. One per key set (core/watchKeys.ts): a running program's image is a new object on every
+ *  send, with the same keys. */
+const upperKeys = new WeakMap<object, Map<string, string>>()
+/** @internal exported for watchKeySetReaders.test.ts */
+export function keysByUpper(values: Readonly<Record<string, TagValue>>): Map<string, string> {
+  const set = keySetOf(values)
+  let m = upperKeys.get(set)
   if (!m) {
-    m = new Map(Object.keys(values).map((k) => [k.toUpperCase(), k]))
-    upperKeys.set(values, m)
+    m = new Map(watchKeysOf(values).map((k) => [k.toUpperCase(), k]))
+    upperKeys.set(set, m)
   }
   return m
+}
+
+// per key set: the names asked of the table, upper-cased, and the keys it gave for them
+const askedKeys = new WeakMap<object, Map<string, string | null>>()
+/** The image's key for a name, in any case. One that is not among the keys (an element of an array too long to list, a
+ *  function block's input) is asked of the table, and taken only under the name as it is spelled.
+ *  @internal exported for watchKeySetReaders.test.ts */
+export function imageKey(values: Readonly<Record<string, TagValue>>, name: string): string | null {
+  const upper = name.toUpperCase()
+  const listed = keysByUpper(values).get(upper)
+  if (listed !== undefined) return listed
+  if (!/[.[]/.test(upper)) return null
+  const set = keySetOf(values)
+  let asked = askedKeys.get(set)
+  if (!asked) askedKeys.set(set, (asked = new Map()))
+  let key = asked.get(upper)
+  if (key === undefined) {
+    const found = watchElementKey(values, name)
+    asked.set(upper, (key = found !== null && found.toUpperCase() === upper ? found : null))
+  }
+  return key
+}
+
+/** has the image any value (without listing its keys) */
+function hasValues(values: Readonly<Record<string, TagValue>>): boolean {
+  return !watchIsEmpty(values)
 }
 
 /** The type each variable is declared with, folded name -> type as written (`TIME`, `DT`, `TON`), for showing a
@@ -365,7 +415,61 @@ const NO_IMAGE: LiveImage = { values: {}, instances: [], picked: {}, scopeKey: '
 const M = defineMessages('stLang', {
   monitoring: 'Showing {instance} ({at} of {count})',
   monitoringHint: "{type} runs as {list}. The values shown are {instance}'s. Click to show the next one, or pick an instance in the organizer.",
+  // CodeMirror's own words, shown or announced inside the ST editor (see stPhrases). `$` is
+  // CodeMirror's placeholder, filled with a line number or a count.
+  goToLine: 'Go to line',
+  go: 'Go',
+  close: 'Close',
+  replacedMatchOnLine: 'Replaced match on line $',
+  replacedMatches: 'Replaced $ matches',
+  currentMatch: 'Current match',
+  onLine: 'on line',
+  foldedLines: 'Folded lines',
+  unfoldedLines: 'Unfolded lines',
+  to: 'to',
+  foldedCode: 'Folded code',
+  unfold: 'Unfold',
+  foldLine: 'Fold line',
+  unfoldLine: 'Unfold line',
+  diagnostics: 'Diagnostics',
+  noDiagnostics: 'No diagnostics',
+  completions: 'Completions',
+  controlCharacter: 'Control character',
 })
+
+/**
+ * CodeMirror's built-in words (the Go To Line dialog, close buttons, fold markers, the lint panel,
+ * screen-reader announcements) through OIP's i18n. CodeMirror looks a phrase up by its English text,
+ * so the keys must match its source exactly. Built per editor, never at module scope: the locale
+ * installs at boot, after modules load.
+ */
+function stPhrases(): Extension {
+  return EditorState.phrases.of(stPhraseTable())
+}
+
+/** @internal exported for the test that checks each key against CodeMirror's source */
+export function stPhraseTable(): Record<string, string> {
+  return {
+    'Go to line': msg(M.goToLine), // i18n-ok: CodeMirror phrase key
+    go: msg(M.go), // i18n-ok: CodeMirror phrase key
+    close: msg(M.close), // i18n-ok: CodeMirror phrase key
+    'replaced match on line $': msg(M.replacedMatchOnLine), // i18n-ok: CodeMirror phrase key
+    'replaced $ matches': msg(M.replacedMatches), // i18n-ok: CodeMirror phrase key
+    'current match': msg(M.currentMatch), // i18n-ok: CodeMirror phrase key
+    'on line': msg(M.onLine), // i18n-ok: CodeMirror phrase key
+    'Folded lines': msg(M.foldedLines), // i18n-ok: CodeMirror phrase key
+    'Unfolded lines': msg(M.unfoldedLines), // i18n-ok: CodeMirror phrase key
+    to: msg(M.to), // i18n-ok: CodeMirror phrase key
+    'folded code': msg(M.foldedCode), // i18n-ok: CodeMirror phrase key
+    unfold: msg(M.unfold), // i18n-ok: CodeMirror phrase key
+    'Fold line': msg(M.foldLine), // i18n-ok: CodeMirror phrase key
+    'Unfold line': msg(M.unfoldLine), // i18n-ok: CodeMirror phrase key
+    Diagnostics: msg(M.diagnostics), // i18n-ok: CodeMirror phrase key
+    'No diagnostics': msg(M.noDiagnostics), // i18n-ok: CodeMirror phrase key
+    Completions: msg(M.completions), // i18n-ok: CodeMirror phrase key
+    'Control character': msg(M.controlCharacter), // i18n-ok: CodeMirror phrase key
+  }
+}
 
 /** On the header of a PROGRAM that runs as several instances: which one the values are, and a click to the next. */
 class MonitorWidget extends WidgetType {
@@ -397,6 +501,8 @@ class MonitorWidget extends WidgetType {
   }
 }
 
+const untakenMark = Decoration.mark({ class: 'cm-st-untaken' })
+
 /** Replace the monitored variable image; an empty map removes all inline values. */
 const setWatchEffect = StateEffect.define<LiveImage>()
 
@@ -413,16 +519,15 @@ const watchField = StateField.define<LiveImage>({
     EditorView.decorations.compute([f, 'doc'], (state) => {
       const live = state.field(f)
       const values = live.values
-      if (Object.keys(values).length === 0) return Decoration.none
+      if (!hasValues(values)) return Decoration.none
       const ranges = []
       const types = docTypes(state.doc)
       const refs = docValueRefs(state.doc)
       const { keys, shared } = docWatchKeys(state.doc, live)
-      const upper = keysByUpper(values)
       for (let i = 0; i < refs.length; i++) {
         const want = keys[i]
-        const key = want == null ? undefined : upper.get(want.toUpperCase())
-        if (key !== undefined) ranges.push(Decoration.widget({ widget: new ValueWidget(values[key]!, refType(types, refs[i]!.name)), side: 1 }).range(refs[i]!.to))
+        const key = want == null ? null : imageKey(values, want)
+        if (key !== null) ranges.push(Decoration.widget({ widget: new ValueWidget(values[key]!, refType(types, refs[i]!.name)), side: 1 }).range(refs[i]!.to))
       }
       for (const program of shared) {
         if (program.start > state.doc.length) continue
@@ -431,6 +536,36 @@ const watchField = StateField.define<LiveImage>({
       return Decoration.set(ranges, true)
     }),
 })
+
+/** A dimming mark over each IF or CASE arm the values say is not taken, for the part of the text on screen. */
+function untakenMarks(view: EditorView): DecorationSet {
+  const live = view.state.field(watchField)
+  const values = live.values
+  if (!hasValues(values)) return Decoration.none
+  const { branches } = docWatchKeys(view.state.doc, live)
+  if (!branches) return Decoration.none
+  const read = (name: string): TagValue | undefined => {
+    const key = imageKey(values, name)
+    return key === null ? undefined : values[key]
+  }
+  const length = view.state.doc.length
+  const spans = untakenSpans(branches, read, view.viewport.from, view.viewport.to).filter((span) => span.to <= length)
+  return Decoration.set(spans.map((span) => untakenMark.range(span.from, span.to)), true)
+}
+
+// Rebuilt on a value push, an edit and a scroll: the marks are worked out for the viewport only (stBranches.ts).
+const untakenPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet
+    constructor(view: EditorView) {
+      this.decorations = untakenMarks(view)
+    }
+    update(update: ViewUpdate): void {
+      if (update.docChanged || update.viewportChanged || update.state.field(watchField) !== update.startState.field(watchField)) this.decorations = untakenMarks(update.view)
+    }
+  },
+  { decorations: (plugin) => plugin.decorations },
+)
 
 /** Push the latest variable image into an editor's inline overlay (call each scan), with the program instances that
  *  run it and the instance picked for a PROGRAM that runs as several, which say whose variable each name in it is. */
@@ -455,7 +590,7 @@ export function pushWatchValues(
  */
 export function stExtensions(
   getTags: () => string[],
-  opts?: { history?: boolean; getController?: (source: string) => Controller | null; getDefaultPlc?: () => string | undefined; lints?: () => boolean },
+  opts?: { history?: boolean; getProgram?: () => { controller: Controller | null; scanMs: number }; getDefaultPlc?: () => string | undefined; lints?: () => boolean },
 ): Extension {
   const useHistory = opts?.history ?? true
   return [
@@ -479,8 +614,10 @@ export function stExtensions(
     stLanguage,
     syntaxHighlighting(stHighlight),
     autocompletion({ override: [stCompletions(getTags)] }),
-    stLinter(opts?.getController ?? (() => null), opts?.lints ?? (() => true), opts?.getDefaultPlc ?? (() => undefined)),
+    stLinter(opts?.getProgram ?? (() => ({ controller: null, scanMs: DEFAULT_SCAN_MS })), opts?.lints ?? (() => true), opts?.getDefaultPlc ?? (() => undefined)),
     watchField,
+    untakenPlugin,
     stTheme,
+    stPhrases(),
   ]
 }

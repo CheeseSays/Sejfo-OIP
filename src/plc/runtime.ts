@@ -1,5 +1,5 @@
-// Execution-time helpers shared by the interpreter and the ST->TS emitter, so the
-// IEC semantics live in exactly one place. Every scalar type is kept faithful on top of
+// Execution-time helpers: the IEC semantics of a value, in one place, for the walker and for
+// what a WebAssembly body calls out to. Every scalar type is kept faithful on top of
 // JS numbers by pushing results through `wrap` after each operation: integers wrap to the
 // declared bit width (two's complement), and REAL rounds to single precision.
 //
@@ -7,18 +7,79 @@
 // about implements it that way (MATIEC maps REAL to C `float`, IEEE 754 single precision).
 // Treating REAL as a JS double would silently drift
 // from the hardware on any accumulation or comparison - the exact class of divergence this
-// engine's portability promise cannot afford. `wrap` is the one place that happens, so the
-// interpreter and the emitter cannot disagree about it.
+// engine's portability promise cannot afford. `wrap` is the one place that happens.
 
-import type { FbType, ScalarType, TagValue } from './types'
+import { TYPED_COUNTERS } from './types'
+import type { FbType, ScalarType, TypedCounter, Value } from './types'
+import { wideValue } from '../core/watchTable'
 import { MotionChannel, type MotionOutputs } from './motionChannel'
 
 export function isInt(t: ScalarType): boolean {
   return (
     t === 'SINT' || t === 'INT' || t === 'DINT' ||
     t === 'USINT' || t === 'UINT' || t === 'UDINT' ||
-    t === 'BYTE' || t === 'WORD' || t === 'DWORD'
+    t === 'BYTE' || t === 'WORD' || t === 'DWORD' ||
+    t === 'LINT' || t === 'ULINT' || t === 'LWORD'
   )
+}
+
+// ---- the 64-bit integers ----
+//
+// LINT, ULINT and LWORD are whole numbers past what a JS number holds exactly, so a value of one is a bigint here
+// and an i64 in a WebAssembly body. Every operation on them is exact and wraps to 64 bits (two's complement). Where
+// IEC leaves a choice open the rule is this engine's own:
+//   - an operator whose result is 64 bits wide converts both operands to the result type first, then operates (so a
+//     division of a ULINT by a negative DINT divides by the large unsigned number that DINT becomes);
+//   - two whole numbers compare by their exact values, signed against unsigned included;
+//   - a 64-bit integer beside a REAL, an LREAL or a TIME is converted to a number first, rounding to the nearest
+//     one a double holds.
+
+/** A 64-bit integer type. */
+export function is64(t: ScalarType | undefined): boolean {
+  return t === 'LINT' || t === 'ULINT' || t === 'LWORD'
+}
+
+/** A 64-bit result held to its type: LINT signed, ULINT and LWORD unsigned. */
+export function wrap64(t: ScalarType, x: bigint): bigint {
+  return t === 'LINT' ? BigInt.asIntN(64, x) : BigInt.asUintN(64, x)
+}
+
+/** A whole number from a number: one that is no number (NaN, an infinity) is 0, and a fraction is cut off. */
+export function bigOf(x: number): bigint {
+  return Number.isFinite(x) ? BigInt(Math.trunc(x)) : 0n
+}
+
+/** The whole-number view of a value, exact: what an operand of a 64-bit operation is read as. */
+export function big(v: Value): bigint {
+  return typeof v === 'bigint' ? v : typeof v === 'number' ? bigOf(v) : typeof v === 'string' ? stringToBig(v) : v ? 1n : 0n
+}
+
+/** The low 32 bits of a 64-bit integer as a number, for a narrower integer type to wrap to its own width. */
+export function low32(v: bigint): number {
+  return Number(BigInt.asIntN(32, v))
+}
+
+/** A 64-bit integer as a surface outside the engine reads it (types.ts TagValue): the number when a number holds it
+ *  exactly, else its decimal digits. The rule is the watch table's, which reads the same bytes on its own. */
+export const tagOfBig = wideValue
+
+/** Text read as a whole number, exactly: decimal digits with an optional sign, or a based literal (`16#FF`). Text
+ *  with a fraction or an exponent is read as a number and rounded (ties to even). Anything else is 0. */
+export function stringToBig(s: string): bigint {
+  const text = s.trim().replace(/_/g, '')
+  const dec = /^[+-]?\d+$/.exec(text)
+  if (dec) return BigInt(text)
+  const based = /^([+-]?)(2|8|16)#([0-9a-fA-F]+)$/.exec(text)
+  if (based) {
+    const prefix = based[2] === '2' ? '0b' : based[2] === '8' ? '0o' : '0x'
+    try {
+      const v = BigInt(prefix + based[3]!)
+      return based[1] === '-' ? -v : v
+    } catch {
+      return 0n
+    }
+  }
+  return bigOf(roundEven(stringToNum('LREAL', s)))
 }
 
 export function isReal(t: ScalarType): boolean {
@@ -42,14 +103,19 @@ export function isTime(t: ScalarType): boolean {
  * simulator and could not build on any target.
  */
 export function isBitString(t: ScalarType): boolean {
-  return t === 'BYTE' || t === 'WORD' || t === 'DWORD'
+  return t === 'BYTE' || t === 'WORD' || t === 'DWORD' || t === 'LWORD'
 }
 
-/** STRING - character data. Ordered (so it compares) but not arithmetic: `+` on two
+/** STRING or WSTRING - character data. Ordered (so it compares) but not arithmetic: `+` on two
  *  STRINGs is a type error here because IEC has no string `+`, only CONCAT. Accepting it
  *  would compile in the simulator and fail to build on every target. */
 export function isString(t: ScalarType): boolean {
-  return t === 'STRING'
+  return t === 'STRING' || t === 'WSTRING'
+}
+
+/** What to write where a STRING meets a WSTRING: the two never mix, and each conversion is named. */
+export function stringMixFix(a: ScalarType, b: ScalarType): string {
+  return `a STRING and a WSTRING do not mix (convert one side: ${a}_TO_${b}(...) or ${b}_TO_${a}(...))`
 }
 
 /**
@@ -164,14 +230,15 @@ export function stringToCalendar(t: ScalarType, s: string): number {
   return typeof ms === 'number' ? ms : 0
 }
 
-/** Coerce a number into its IEC type: integers wrap to their bit width (two's complement),
- *  REAL rounds to single precision. LREAL / BOOL pass through. */
 /** The 32-bit integer types. Their product goes through Math.imul: a double product past 2^53 has lost the low bits
  *  the wrap keeps (16#FFFFFFFF * 16#FFFFFFFF is 1 as a UDINT, 0 as a wrapped double). */
 export function isInt32(t: ScalarType): boolean {
   return t === 'DINT' || t === 'UDINT' || t === 'DWORD'
 }
 
+/** Coerce a number into its IEC type: integers wrap to their bit width (two's complement),
+ *  REAL rounds to single precision. LREAL / BOOL pass through, and so does a 64-bit integer type, whose values are
+ *  bigints held by {@link wrap64}. */
 export function wrap(t: ScalarType, x: number): number {
   switch (t) {
     case 'SINT': return (x << 24) >> 24 // i8
@@ -194,12 +261,13 @@ const RANK: Record<ScalarType, number> = {
   SINT: 1, USINT: 1.25, BYTE: 1.5,
   INT: 2, UINT: 2.25, WORD: 2.5,
   DINT: 3, UDINT: 3.25, DWORD: 3.5,
+  LINT: 3.6, ULINT: 3.7, LWORD: 3.8,
   REAL: 4, LREAL: 5,
   // TIME, the calendar types and STRING never participate in a widening mix - the checker
   // rejects those operand pairs before widen() is reached. Present only so the table stays total.
   TIME: 6,
   DATE: 6.25, TOD: 6.5, DT: 6.75,
-  STRING: 7,
+  STRING: 7, WSTRING: 7.5,
 }
 
 /** The wider of two scalar types - the result type of a mixed binary expression. */
@@ -281,6 +349,21 @@ export function ror(t: ScalarType, x: number, n: number): number {
   const w = bitWidth(t)
   n = ((Math.trunc(n) % w) + w) % w
   return n === 0 ? wrap(t, x) : rol(t, x, w - n)
+}
+
+/** SHL, SHR, ROL and ROR on a 64-bit bit string: the rules of the narrower ones above, over 64 bits. */
+export function shift64(op: 'SHL' | 'SHR' | 'ROL' | 'ROR', t: ScalarType, x: bigint, by: number): bigint {
+  const u = BigInt.asUintN(64, x)
+  const n = Math.trunc(by)
+  if (op === 'SHL' || op === 'SHR') {
+    if (!(n > 0)) return wrap64(t, u)
+    if (n >= 64) return 0n
+    return wrap64(t, op === 'SHL' ? u << BigInt(n) : u >> BigInt(n))
+  }
+  if (!Number.isFinite(n)) return wrap64(t, u)
+  let k = ((n % 64) + 64) % 64
+  if (op === 'ROR') k = (64 - k) % 64
+  return k === 0 ? wrap64(t, u) : wrap64(t, (u << BigInt(k)) | (u >> BigInt(64 - k)))
 }
 
 // ---- BCD ----
@@ -449,12 +532,28 @@ function stringToNum(dst: ScalarType, s: string): number {
 /** IEC type conversion `<src>_TO_<dst>`: REAL->int rounds (ties to even); int->int reinterprets
  *  the low bits (two's-complement wrap); anything ->BOOL is `<> 0`. STRING converts by
  *  formatting and parsing (`INT_TO_STRING(42)` = '42', `STRING_TO_INT('42x')` = 42). */
-export function conv(src: ScalarType, dst: ScalarType, v: TagValue): TagValue {
-  if (dst === 'STRING') {
+export function conv(src: ScalarType, dst: ScalarType, v: Value): Value {
+  if (isString(dst)) {
     if (typeof v === 'string') return v
     if (src === 'BOOL' || typeof v === 'boolean') return bool(v) ? 'TRUE' : 'FALSE'
+    if (typeof v === 'bigint') return v.toString()
     if (isCalendar(src)) return calendarToString(src, v)
     return numToString(src, v)
+  }
+  // into a 64-bit integer: text read exactly, a real rounded (ties to even), a duration's fraction of a millisecond
+  // cut off as a 32-bit integer's is, another integer reinterpreted at 64 bits
+  if (is64(dst)) {
+    if (typeof v === 'bigint') return wrap64(dst, v)
+    if (typeof v === 'string') return wrap64(dst, stringToBig(v))
+    if (typeof v === 'boolean') return v ? 1n : 0n
+    return wrap64(dst, bigOf(isReal(src) ? roundEven(v) : v))
+  }
+  if (typeof v === 'bigint') {
+    // out of one: a truth, a number (the nearest a double holds), or the low bits a narrower integer keeps
+    if (dst === 'BOOL') return v !== 0n
+    if (isInt(dst)) return wrap(dst, low32(v))
+    if (isCalendar(dst)) return Number(v)
+    return wrap(dst, Number(v))
   }
   // the calendar conversions, which are the only ones the checker admits into a calendar type: a
   // STRING read as its literal, and a DT taken apart into its DATE and its TIME_OF_DAY
@@ -480,21 +579,12 @@ export function conv(src: ScalarType, dst: ScalarType, v: TagValue): TagValue {
 /** The numeric view of a value. A STRING never reaches here in a checked program - the
  *  checker rejects string operands everywhere arithmetic is possible - so the 0 is a
  *  total-function fallback, and no program should rely on it as a coercion. */
-export function num(v: TagValue): number {
-  return typeof v === 'number' ? v : typeof v === 'string' ? 0 : v ? 1 : 0
+export function num(v: Value): number {
+  return typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : typeof v === 'string' ? 0 : v ? 1 : 0
 }
 
-/** A store into a subrange place, checked the way the interpreter checks it (checkRange, applied
- *  after the width coercion, which is the only call site there is). MATIEC does not
- *  check a subrange, so this is a deliberate fault, not conformance - see docs/st-conformance.md. */
-export function inRange(v: number, name: string, lo: number, hi: number): number {
-  if (v < lo || v > hi) throw new Error(`${v} is outside ${name} (${lo}..${hi})`)
-  return v
-}
-
-/** Safety cap: a runaway WHILE/REPEAT or huge FOR throws instead of freezing the tab. Lives here,
- *  not in the interpreter, because the emitted module has to count to the same number - a JS
- *  `while` with no guard does not fault where the interpreter does, it hangs. */
+/** Safety cap: a runaway WHILE/REPEAT or huge FOR throws instead of freezing the tab. Both engines count to this
+ *  same number. */
 export const MAX_LOOP_ITERATIONS = 1_000_000
 
 /**
@@ -511,82 +601,12 @@ export function unboundMessage(kind: 'ref' | 'iface'): string {
   return kind === 'ref' ? 'a REF_TO that is NULL was dereferenced (give it a reference with REF() first)' : 'a method was called through an interface that refers to no instance (assign it one first)'
 }
 
-/** What a REF_TO holds in the emitted module: the record (or array) holding the place it refers to, and the key there
- *  - the interpreter's RefCell. 0 is NULL. */
-export interface RefCellJs {
-  o: Record<string | number, unknown>
-  k: string | number
-}
-/** The emitted module's read through a REF_TO, r^. */
-export function refGet(c: RefCellJs | 0): unknown {
-  if (c === 0) throw new Error(unboundMessage('ref'))
-  return c.o[c.k]
-}
-/** The emitted module's write through a REF_TO, r^ := v. */
-export function refSet(c: RefCellJs | 0, v: unknown): void {
-  if (c === 0) throw new Error(unboundMessage('ref'))
-  c.o[c.k] = v
-}
-/** An array element as a place a REF_TO refers to, REF(a[i]), its subscript checked as a read's is. */
-export function refElem(arr: unknown[], i: number, lo: number, hi: number): RefCellJs {
-  if (i < lo || i > hi) throw new Error(`array index ${i} out of bounds [${lo}..${hi}]`)
-  return { o: arr as unknown as Record<number, unknown>, k: i - lo }
-}
-/** The instance an interface refers to, for a method called through it in the emitted module. */
-export function itfGet<T>(x: T | 0): T {
-  if (x === 0) throw new Error(unboundMessage('iface'))
-  return x
-}
-
-/** One iteration of a loop in the emitted module. `kind` is FOR / WHILE / REPEAT, so the message
- *  matches the interpreter's word for word. */
-export function loopGuard(n: number, kind: string): void {
-  if (n > MAX_LOOP_ITERATIONS) throw new Error(`${kind} loop exceeded its iteration limit`)
-}
-
-/** A FOR loop's BY, checked at entry the way the interpreter checks it: a zero step never advances,
- *  so the emitted loop would spin forever on `from >= to` and silently skip otherwise. */
-export function forStep(by: number): number {
-  if (by === 0) throw new Error('FOR loop step is zero')
-  return by
-}
-
-/** Read one array element, bounds-checked. The emitted module cannot write `a[i - lo]` directly:
- *  JS would hand back `undefined` for an index the interpreter faults on, which is a silent
- *  disagreement between the two backends. Mirrors interpreter.ts evalExpr 'index', including its
- *  guard for a container that is not an array (a checked program never has one). */
-export function elemAt(arr: unknown, i: number, lo: number, hi: number): unknown {
-  if (!Array.isArray(arr)) return 0
-  if (i < lo || i > hi) throw new Error(`array index ${i} out of bounds [${lo}..${hi}]`)
-  return arr[i - lo] ?? 0
-}
-
-/** Write one array element, bounds-checked - the store half of at(). JS would grow the array on an
- *  out-of-range index; the interpreter faults (assignPlace), so this does too. */
-export function elemSet(arr: unknown, i: number, lo: number, hi: number, v: unknown): void {
-  if (!Array.isArray(arr)) return
-  if (i < lo || i > hi) throw new Error(`array index ${i} out of bounds [${lo}..${hi}]`)
-  arr[i - lo] = v
-}
-
-/** BOOL AND / OR for the emitted module. These are calls, not operators, so both operands are
- *  evaluated before they combine - JS `&&` / `||` would stop at a decided operand, and the
- *  interpreter does not (see docs/st-conformance.md). XOR needs both sides anyway,
- *  so the emitter still writes it as an operator. */
-export function andB(l: boolean, r: boolean): boolean {
-  return l && r
-}
-
-export function orB(l: boolean, r: boolean): boolean {
-  return l || r
-}
-
-export function bool(v: TagValue): boolean {
-  return typeof v === 'boolean' ? v : typeof v === 'string' ? v.length > 0 : v !== 0
+export function bool(v: Value): boolean {
+  return typeof v === 'boolean' ? v : typeof v === 'string' ? v.length > 0 : typeof v === 'bigint' ? v !== 0n : v !== 0
 }
 
 /** The string view of a value, for the string library's arguments (checker-guaranteed). */
-export function str(v: TagValue): string {
+export function str(v: Value): string {
   return typeof v === 'string' ? v : String(v)
 }
 
@@ -594,7 +614,7 @@ export function str(v: TagValue): string {
 
 // A user FUNCTION_BLOCK can take a STRING input, so this is TagValue-wide. The builtin
 // blocks below read their inputs through num()/bool(), which are total over TagValue.
-export type FbArgs = Record<string, TagValue | undefined>
+export type FbArgs = Record<string, Value | undefined>
 
 /** A stateful block. `now` is the controller's clock, in whole nanoseconds, at the scan making
  *  the call: the timers read it, and a user block passes it on to the blocks inside it. */
@@ -739,7 +759,12 @@ class Tp implements Fb {
       // together, not the scan after. Start and end must move together: a pulse one scan
       // late at both ends has the right width and passes the oracle for the wrong reason.
       this.Q = this.ET < pt
-      if (this.ET >= pt) this.#timing = false
+      if (this.ET >= pt) {
+        this.#timing = false
+        // a pulse that ends with IN already released clears ET on this call, not the next: IEC's body tests IN
+        // after it ends the pulse
+        if (!inn) this.ET = 0
+      }
       return
     }
     this.Q = false
@@ -845,6 +870,94 @@ class Ctud implements Fb {
   }
 }
 
+/** A typed counter's plain counter and the type it counts in (`CTUD_LINT`: CTUD, LINT); null for any other block. */
+export function typedCounter(fb: string): { kind: 'CTU' | 'CTD' | 'CTUD'; type: ScalarType } | null {
+  const m = /^(CTU|CTD|CTUD)_(DINT|LINT|UDINT|ULINT)$/.exec(fb)
+  return m ? { kind: m[1] as 'CTU' | 'CTD' | 'CTUD', type: m[2] as ScalarType } : null
+}
+
+/** One entry per typed counter, each made from its plain counter and its type. */
+export function forTypedCounters<T>(of: (kind: 'CTU' | 'CTD' | 'CTUD', type: ScalarType) => T): Record<TypedCounter, T> {
+  return Object.fromEntries(TYPED_COUNTERS.map((name) => {
+    const c = typedCounter(name)!
+    return [name, of(c.kind, c.type)]
+  })) as Record<TypedCounter, T>
+}
+
+/** The least and the greatest value a typed counter's type holds: where it stops counting. */
+export function counterRange(t: ScalarType): { min: bigint; max: bigint } {
+  switch (t) {
+    case 'DINT': return { min: -(2n ** 31n), max: 2n ** 31n - 1n }
+    case 'UDINT': return { min: 0n, max: 2n ** 32n - 1n }
+    case 'LINT': return { min: -(2n ** 63n), max: 2n ** 63n - 1n }
+    default: return { min: 0n, max: 2n ** 64n - 1n }
+  }
+}
+
+/**
+ * A typed counter (CTU_DINT, CTD_ULINT, CTUD_LINT, ...): its plain counter's rules above, with PV and CV of the type
+ * it names and the count stopping at that type's limits. It counts in whole numbers and holds CV in the type's own
+ * form, a number up to 32 bits and a bigint at 64, as a variable of the type is held.
+ */
+class WideCounter implements Fb {
+  declare CV: number | bigint
+  declare Q: boolean
+  declare QU: boolean
+  declare QD: boolean
+  readonly #kind: 'CTU' | 'CTD' | 'CTUD'
+  readonly #type: ScalarType
+  readonly #min: bigint
+  readonly #max: bigint
+  #pcu = false
+  #pcd = false
+  #r = false
+  #ld = false
+  #pv = 0n
+  constructor(kind: 'CTU' | 'CTD' | 'CTUD', type: ScalarType) {
+    this.#kind = kind
+    this.#type = type
+    const { min, max } = counterRange(type)
+    this.#min = min
+    this.#max = max
+    // the outputs, in the order the plain counter's object lists them (= the typed record's: layout.ts)
+    this.CV = this.#held(0n)
+    if (kind === 'CTUD') {
+      this.QU = false
+      this.QD = false
+    } else this.Q = false
+  }
+  #held(v: bigint): number | bigint {
+    return is64(this.#type) ? v : Number(v)
+  }
+  call(a: FbArgs): void {
+    const kind = this.#kind
+    const cu = kind === 'CTD' ? false : a.CU === undefined ? this.#pcu : bool(a.CU)
+    const cd = kind === 'CTU' ? false : a.CD === undefined ? this.#pcd : bool(a.CD)
+    const r = a.RESET ?? a.R
+    if (r !== undefined) this.#r = bool(r)
+    if (a.LD !== undefined) this.#ld = bool(a.LD)
+    if (a.PV !== undefined) this.#pv = is64(this.#type) ? wrap64(this.#type, big(a.PV)) : BigInt(wrap(this.#type, num(a.PV)))
+    const pv = this.#pv
+    let cv = big(this.CV)
+    if (kind !== 'CTD' && this.#r) cv = 0n
+    else if (kind !== 'CTU' && this.#ld) cv = pv
+    else {
+      if (cu && !this.#pcu && cv < this.#max) cv++
+      // (a CTD stops at 0, a CTUD at its type's least value, as the plain ones do)
+      if (cd && !this.#pcd && cv > (kind === 'CTD' ? 0n : this.#min)) cv--
+    }
+    this.#pcu = cu
+    this.#pcd = cd
+    this.CV = this.#held(cv)
+    if (kind === 'CTU') this.Q = cv >= pv
+    else if (kind === 'CTD') this.Q = cv <= 0n
+    else {
+      this.QU = cv >= pv
+      this.QD = cv <= 0n
+    }
+  }
+}
+
 /** The motion kernel's inputs, in declaration (= positional) order: the command, its numbers, and the axis's
  *  software limits, read on every call (motionChannel.ts). */
 const AXIS_KERNEL_INPUTS = ['CMD', 'P', 'V', 'A', 'D', 'BUF', 'LIMITS', 'LIMITPOS', 'LIMITNEG', 'LIMITDEC'] as const
@@ -857,6 +970,7 @@ export const AXIS_KERNEL_OUTPUTS: Readonly<Record<string, ScalarType>> = {
  *  (`INN := ...` would otherwise be silently ignored at runtime). `R` is the IEC
  *  spelling of the counter reset; `RESET` is kept as an alias. */
 export const FB_INPUTS: Record<FbType, readonly string[]> = {
+  ...forTypedCounters((kind) => ({ CTU: ['CU', 'R', 'RESET', 'PV'], CTD: ['CD', 'LD', 'PV'], CTUD: ['CU', 'CD', 'R', 'RESET', 'LD', 'PV'] })[kind]),
   AXIS_KERNEL: AXIS_KERNEL_INPUTS,
   TON: ['IN', 'PT'],
   TOF: ['IN', 'PT'],
@@ -880,6 +994,7 @@ export const FB_INPUTS: Record<FbType, readonly string[]> = {
  *  is the set of names accepted, aliases included, so it cannot double as an order - a
  *  positional argument must never land on `RESET` just because `R` has an alias. */
 export const FB_POSITIONAL: Record<FbType, readonly string[]> = {
+  ...forTypedCounters((kind) => ({ CTU: ['CU', 'R', 'PV'], CTD: ['CD', 'LD', 'PV'], CTUD: ['CU', 'CD', 'R', 'LD', 'PV'] })[kind]),
   AXIS_KERNEL: AXIS_KERNEL_INPUTS,
   TON: ['IN', 'PT'],
   TOF: ['IN', 'PT'],
@@ -897,6 +1012,8 @@ export const FB_POSITIONAL: Record<FbType, readonly string[]> = {
  *  anything - `PT := 5` would quietly mean 5 milliseconds where the author meant seconds,
  *  and on a real compiler it would not build at all. */
 export const FB_INPUT_TYPES: Record<FbType, Readonly<Record<string, ScalarType>>> = {
+  // a typed counter's inputs are its plain counter's, with PV of the type it names
+  ...forTypedCounters((kind, type): Record<string, ScalarType> => ({ ...(kind === 'CTD' ? { CD: 'BOOL', LD: 'BOOL' } : kind === 'CTU' ? { CU: 'BOOL', R: 'BOOL', RESET: 'BOOL' } : { CU: 'BOOL', CD: 'BOOL', R: 'BOOL', RESET: 'BOOL', LD: 'BOOL' }), PV: type })),
   AXIS_KERNEL: { CMD: 'INT', P: 'LREAL', V: 'LREAL', A: 'LREAL', D: 'LREAL', BUF: 'BOOL', LIMITS: 'BOOL', LIMITPOS: 'LREAL', LIMITNEG: 'LREAL', LIMITDEC: 'LREAL' },
   TON: { IN: 'BOOL', PT: 'TIME' },
   TOF: { IN: 'BOOL', PT: 'TIME' },
@@ -980,7 +1097,9 @@ class Rs implements Fb {
 }
 
 export function makeFb(type: FbType): Fb {
-  switch (type) {
+  const counter = typedCounter(type)
+  if (counter) return new WideCounter(counter.kind, counter.type)
+  switch (type as Exclude<FbType, TypedCounter>) {
     case 'AXIS_KERNEL': return new AxisKernel()
     case 'SR': return new Sr()
     case 'RS': return new Rs()
@@ -997,6 +1116,8 @@ export function makeFb(type: FbType): Fb {
 
 /** Type of a function-block output member, or null if the FB has no such output. */
 export function fbMemberType(fb: FbType, member: string): ScalarType | null {
+  const counter = typedCounter(fb)
+  if (counter) return member === 'CV' ? counter.type : fbMemberType(counter.kind, member)
   if (fb === 'AXIS_KERNEL') return AXIS_KERNEL_OUTPUTS[member] ?? null
   if (member === 'Q1' && (fb === 'SR' || fb === 'RS')) return 'BOOL'
   if (member === 'Q' && fb !== 'CTUD' && fb !== 'SR' && fb !== 'RS') return 'BOOL'
@@ -1016,7 +1137,6 @@ export function fbMemberType(fb: FbType, member: string): ScalarType | null {
  * array), and swapping in a fresh object would silently cut the alias, so the caller would never
  * see the copy. Nothing is coerced: the checker only lets a copy through between exactly equal
  * types, and never one holding a function-block instance, so every leaf already fits its slot.
- * Shared by the interpreter and the emitted TypeScript, so the two cannot copy differently.
  */
 export function copyData(dst: unknown, src: unknown): void {
   if (Array.isArray(dst) && Array.isArray(src)) {

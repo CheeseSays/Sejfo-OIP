@@ -8,6 +8,7 @@ import { EditorView, keymap, placeholder, runScopeHandlers } from '@codemirror/v
 import { unfoldAll } from '@codemirror/language'
 import { changedSpan } from '../../../core/textDiff'
 import type { TagValue, WatchInstance } from '../../../plc'
+import { docText } from '../../program/docText'
 import { pushWatchValues, stExtensions } from '../../program/stLang'
 import { foldDeclarations } from '../../program/stFolding'
 import { watchNameAt, watchNameOfSelection } from '../../program/plcWatchList'
@@ -94,8 +95,8 @@ interface StCodeEditorProps {
   onChange: (value: string) => void
   /** live scene comms tags, read lazily per completion request */
   getTags: () => string[]
-  /** the scene's controller table, read on each lint pass: the program is checked together with it */
-  getController?: (source: string) => Controller | null
+  /** the scene's controller table and scan time, read on each lint pass: the program is checked together with them */
+  getProgram?: () => { controller: Controller | null; scanMs: number }
   /** the default controller's name, which a task may spell (plc controllerDiagnostics) */
   getDefaultPlc?: () => string | undefined
   /** false while the program is in a dialect this build does not read: no lint pass then (default true) */
@@ -154,7 +155,7 @@ function readOnlyExtension(readOnly: boolean | undefined): Extension {
 }
 
 export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(function StCodeEditor(
-  { initialValue, onChange, getTags, getController, getDefaultPlc, lints = true, onRun, onUndo, onRedo, collabExtension, readOnly, onReadingPosition, onReady, style },
+  { initialValue, onChange, getTags, getProgram, getDefaultPlc, lints = true, onRun, onUndo, onRedo, collabExtension, readOnly, onReadingPosition, onReady, style },
   ref,
 ) {
   // captured once: the editor is built a single time in the mount effect
@@ -170,8 +171,8 @@ export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(fu
   onChangeRef.current = onChange
   const getTagsRef = useRef(getTags)
   getTagsRef.current = getTags
-  const getControllerRef = useRef(getController)
-  getControllerRef.current = getController
+  const getProgramRef = useRef(getProgram)
+  getProgramRef.current = getProgram
   const getDefaultPlcRef = useRef(getDefaultPlc)
   getDefaultPlcRef.current = getDefaultPlc
   const lintsRef = useRef(lints)
@@ -215,7 +216,7 @@ export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(fu
     const v = new EditorView({
       parent: host.current,
       state: EditorState.create({
-        doc: initialRef.current,
+        doc: docText(initialRef.current),
         extensions: [
           keymap.of([{ key: 'Mod-Enter', preventDefault: true, run: runKey }]),
           // undo and redo ask the panel first: a program edit newer than anything typed here is taken back whole by
@@ -230,7 +231,7 @@ export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(fu
           placeholder(ST_PLACEHOLDER),
           stExtensions(() => getTagsRef.current(), {
             ...(collab ? { history: false } : {}),
-            getController: (src) => getControllerRef.current?.(src) ?? null,
+            ...(getProgramRef.current ? { getProgram: () => getProgramRef.current!() } : {}),
             getDefaultPlc: () => getDefaultPlcRef.current?.(),
             lints: () => lintsRef.current,
           }),
@@ -272,7 +273,7 @@ export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(fu
     setValue: (value: string) => {
       const v = view.current
       if (!v || value === v.state.doc.toString()) return
-      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } })
+      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: docText(value) } })
     },
     applyEdit: (value: string) => {
       const v = view.current
@@ -281,7 +282,7 @@ export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(fu
       if (value === current) return
       const { from, removed, inserted } = changedSpan(current, value)
       v.dispatch({
-        changes: { from, to: from + removed, insert: inserted },
+        changes: { from, to: from + removed, insert: docText(inserted) },
         annotations: [Transaction.addToHistory.of(false), isolateHistory.of('full')],
       })
     },
@@ -291,7 +292,7 @@ export const StCodeEditor = forwardRef<StCodeEditorHandle, StCodeEditorProps>(fu
       const current = v.state.doc.toString()
       if (value === current) return
       const { from, removed, inserted } = changedSpan(current, value)
-      v.dispatch({ changes: { from, to: from + removed, insert: inserted }, annotations: [isolateHistory.of('full')], userEvent: 'input.ladder' })
+      v.dispatch({ changes: { from, to: from + removed, insert: docText(inserted) }, annotations: [isolateHistory.of('full')], userEvent: 'input.ladder' })
     },
     // through the editor's own key handling, so it is exactly what Ctrl+Z / Ctrl+Y there would do, in a room too
     undo: () => {

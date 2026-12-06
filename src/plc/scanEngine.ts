@@ -9,7 +9,7 @@
 //
 // A CONFIGURATION's tasks each get an accumulator (`TaskScheduler`). Scans one `advance` makes due run in release
 // order (furthest past due first), then priority (IEC: 0 is the highest), then declaration order. A scan takes no sim
-// time, so no task interrupts another mid-scan and the interleaving is fixed by the periods. The continuous task runs
+// time, so no task interrupts another mid-scan and the interleaving is fixed by the periods. The step task runs
 // once per advance, after every periodic scan, because IEC gives it the lowest priority.
 //
 // Phase: a periodic task's first scan comes due one full period after the start, not at it. IEC does not say which;
@@ -32,6 +32,8 @@ export interface Scannable {
 export interface Schedulable extends Scannable {
   readonly tasks: readonly TaskInfo[]
   tickTask(index: number, dt: number): unknown
+  /** whether the last `tickTask` of `index` ran it (CompiledProgram.taskRan); absent when each one does */
+  taskRan?(index: number): boolean
 }
 
 /** Default PLC cycle time: 100 Hz / 10 ms - a typical fast task interval, and short
@@ -82,6 +84,8 @@ export class TaskScheduler {
   #acc: number[] = [0]
   #period: number
   #maxCatchUp: number
+  // the tasks that have a turn each step, in the order they have it
+  #stepTasks: { of: readonly TaskInfo[]; order: number[] } | null = null
   // cumulative telemetry for a HUD / debugging
   #scansRun = 0
   #overruns = 0
@@ -183,13 +187,17 @@ export class TaskScheduler {
         shed = true
       }
     })
-    // the continuous task: once per step of time, with the whole step as its dt, after the periodic scans
+    // Once per step of time, with the whole step as its dt, after the periodic scans: an event task's look at its
+    // trigger, by priority, and then the step task, which has the lowest.
     if (realDtSec > 0) {
-      tasks.forEach((t, i) => {
-        if (t.kind !== 'continuous') return
+      if (!this.#stepTasks || this.#stepTasks.of !== tasks) {
+        const of = (kind: TaskInfo['kind']): number[] => tasks.flatMap((t, i) => (t.kind === kind ? [i] : []))
+        this.#stepTasks = { of: tasks, order: [...of('event').sort((a, b) => tasks[a]!.priority - tasks[b]!.priority), ...of('step')] }
+      }
+      for (const i of this.#stepTasks.order) {
         this.target.tickTask(i, realDtSec)
-        scans++
-      })
+        if (this.target.taskRan?.(i) !== false) scans++
+      }
     }
     return { scans, shed }
   }

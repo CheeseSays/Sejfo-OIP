@@ -31,10 +31,11 @@ PLCs) built in TypeScript / three.js / Jolt-physics. It also ships a native surf
 | Desktop package | `npm run desktop:pack` (→ `apps/desktop/release/win-unpacked`) · `npm run desktop:dist` (NSIS installer; refuses a dirty tree or a HEAD not on origin/main, because an installer's build stamp claims collab rooms) · `node scripts/desktop-smoke.mjs <executable>` (boots a packaged build over CDP; fuses block `--inspect`, so Playwright can't drive it). See [apps/desktop/README.md](apps/desktop/README.md). A release is the hand-started [desktop.yml](.github/workflows/desktop.yml) workflow with `upload` ticked |
 | Edge speed | `npm run edge-bench` ([docs/cdn-runbook.md](docs/cdn-runbook.md)) |
 | Eager-JS census | `npm run eager-census` (the first-frame JS graph by source module; `-- --no-build`, `-- --top 40`) |
+| Step profile | `npm run profile` (where the time goes on reload, after the cover lifts, opening the PLC dock, the ladder face, Problems, Play and Stop, on an 800-part reference line; `-- play dock`, `-- --stations 1000`, `-- --project line.oip`, `-- --no-build`) |
 | Dev on prod assets | `OIP_DEV_PROD_ASSETS=1 npm run dev` (serves `/models` + `/textures` from `dist/`) |
 | ST oracles | `npm run st-oracle` (MATIEC) · `st-oracle:ed3` (STruC++) · `st-oracle:xml` · `st-oracle:openplc` · `st-oracle:dry`; on Windows `wsl -u root -- bash scripts/oracle-wsl.sh all` |
 | PLC in the loop | `npm run openplc-loop` (OpenPLC over Modbus TCP) · `npm run openplc-loop:cells` (OpenPLC as a second controller beside the program) · `npm run s7-loop` (snap7 over S7) |
-| Headless CLIs | `catalog`, `check-part`, `add-part`, `edit-part`, `duplicate-parts`, `rename-tag`, `assign-io`, `snap-part`, `shot-part`, `inspect-glb`, `import-model`, `validate-project`, `check-st`, `check-wiring`, `check-layout`, `test-project`, `check-flow`, `bench-sim`, `capabilities`, `build-part-sdk`, `build-parts`, `build-library`, `sign-library`, `library-key`, `check-submission`, `library-corpus`, `bake-walls`, `sdk-usage`, `retired-kinds` |
+| Headless CLIs | `catalog`, `check-part`, `add-part`, `edit-part`, `duplicate-parts`, `rename-tag`, `assign-io`, `add-module`, `check-module`, `snap-part`, `shot-part`, `inspect-glb`, `import-model`, `validate-project`, `check-st`, `check-wiring`, `check-layout`, `test-project`, `check-flow`, `bench-sim`, `capabilities`, `build-part-sdk`, `build-parts`, `build-library`, `sign-library`, `library-key`, `check-submission`, `library-corpus`, `bake-walls`, `sdk-usage`, `retired-kinds` |
 
 The headless CLIs, the oracles and the PLC loops are documented in [docs/cli.md](docs/cli.md): no browser, real exit
 codes, the door an agent or a pre-commit hook uses. Never hand-edit a project's scene.json; use `add-part` /
@@ -86,10 +87,19 @@ a choice is unclear, take the conservative one. Concretely:
   or Ignition as an oracle, a test target, a source of fixtures or screenshots, or a side-by-side reference. The oracles
   are open source (MATIEC, STruC++, OpenPLC, snap7, libplctag's ab_server), kept outside the app by the GPL boundary
   (THIRD_PARTY_NOTICES.md).
+- **One exception, an interop check**: one of our protocol clients or servers may be run against a vendor runtime the
+  tester is licensed to run, to check that the connection works (it connects, finds the tags, values travel both ways
+  with the right types). The check tests our side of the wire only. It never decides what a PLC program means, and
+  nothing the vendor's software produced (output, exports, screenshots) enters the tree. It is never a benchmark:
+  no timing or capacity of the vendor's software is measured or published. Ask before starting a vendor service or
+  changing its run mode.
 - **No vendor-derived data or behaviour**: nothing captured from a vendor's software, and no behaviour fitted to its
   output. Where IEC leaves a choice open, the engine's rule is ours and documented as ours.
 - **Connecting is fine**: protocol clients talk to equipment the user owns (Modbus, OPC UA, S7, SLMP, ADS through the user's
   own TcAdsDll, EtherNet/IP through libplctag). Reading another tool's spellings on input and writing IEC is fine.
+- **No vendor's interface either**: a PLC or a compiler that is to run in the app conforms to the app's own interface
+  ([docs/controller-module.md](docs/controller-module.md)). What adapts one to it lives outside this repository: no
+  adapter, symbol format, runtime contract, build output or name of one goes in the tree. Gated by `vendorNeutral.test.ts`.
 - **Claims**: "a subset of IEC 61131-3 ... not certified"; never "compliant", "certified" or a logo. Vendor names only
   to identify a product (THIRD_PARTY_NOTICES.md lists the marks), never as our specification ("as CODESYS does").
 
@@ -124,8 +134,8 @@ or a new owner, not onto the class; a member is public only because something ou
 e2e script reads or patches by name stays reachable as a forwarding accessor marked `/** @internal test hook */`;
 keep those working, and don't add one for anything else. Fields many areas genuinely share (renderer, scene, store,
 sim handles) stay on the class. `RenderView` is built only in App.tsx (everything else uses `IRenderView`,
-render/api.ts), and `SimWorld` is imported only in `src/sim/` and the project-test runner (projectTestRunner.ts,
-projectTestsRun.ts); eslint enforces both.
+render/api.ts), and `SimWorld` is imported only in `src/sim/` and the project-test runner (projectTestRunner.ts);
+eslint enforces both.
 
 ## Where things live
 
@@ -144,6 +154,10 @@ projectTestsRun.ts); eslint enforces both.
   Settings > Agent connections allows it (Help > Agent Connections... opens it there), on in the dev shell. Agent edits go through the store's own paths, one
   "Agent: ..." undo step each; a new tool is one entry in `AGENT_TOOLS`. Read [docs/agent-tools.md](docs/agent-tools.md)
   first. Gated by `verify-agent-mcp-electron.mjs`.
+- **The live link: [apps/desktop/liveLink.cjs](apps/desktop/liveLink.cjs)** and [links/liveLink.ts](src/editor/links/liveLink.ts),
+  the running program's values for another program on this computer, on unless Settings > Live link turns it off, and a program connects only once the person allows it;
+  writing, forcing and run/stop are a permission each. [docs/live-link.md](docs/live-link.md) is the app's own interface: a client conforms to it, and nothing of any
+  client's is in the tree. Gated by `verify-live-link-electron.mjs` and `node --test apps/desktop/liveLink.test.cjs`.
 - **The PLC panel is [PlcPanel.tsx](src/editor/components/plc/PlcPanel.tsx)**: it owns the program file and the window
   (text editor, status lines, file menu, the organizer column with `PlcOrganizer` / `LadderView` / `LadderVariables`,
   and the controller's faults). It pops out only from the pop-out button in its header, and a dialog opened from the
@@ -162,25 +176,61 @@ projectTestsRun.ts); eslint enforces both.
 - **In a part folder with a `part.js`, `behavior.ts` and `rig.json` are output.** Edit the `part.js` (or the
   `examples/parts/_shared/` module it imports) and run `npm run build-parts -- <dir>`; `--check` fails CI on an edit
   to the output. They carry no header saying so, because the same text ships in every project's copy.
-- **After changing a first-party part, re-record it: `npm run parts:record`.** It runs
-  `scripts/shipped-behaviors.mjs` (older rooms recognise built-ins by their behavior copies), `scripts/part-corpus.mjs`
+- **A part runs on every step (`step`) or when its inputs change (`react`).** A reactive part is not called on a
+  step where nothing the host hands it differs from its last call and it did not ask with `ctx.again()`. What it last
+  commanded stands ([partSleep.ts](src/sim/partSleep.ts), the authoring guide's "`react`" section). An encoder is
+  counted by the host on the steps a part waits through (`ctx.countTravel`,
+  [travelCount.ts](src/sim/travelCount.ts)), with one advance a step whether or not the part was called. Anything new the
+  host hands a part must be compared in `inputsSame`, and must make `stillWaiting` (the test that leaves a waiting part
+  out before its input is put together) answer false, or a reactive part never hears it change. Only a part that was
+  called has its conveyor surfaces written to the physics table (`ConveyorFacets.syncPart`), so nothing else may write
+  a surface entry during a run. A first-party reactive part must give the same run with `wakeAllParts`. Gated by
+  `partReact.test.ts`.
+- **After changing a first-party part, re-record it: `npm run parts:record`.** It runs `scripts/part-corpus.mjs`
   (every shipped part version must still load and behave as recorded; `test-corpus/` is append-only) and, when a model
   or texture changed, `scripts/bake-part-assets.mjs` (`public/part-assets/<sha256>.<ext>`, append-only, never delete
   one). Their tests fail otherwise.
 - **Edit `scripts/optimize-assets.mjs` only when the optimizer itself changes.** Asset versions hash its bytes, so any
   edit, even a comment, re-versions every model and texture for every visitor and needs a part-asset re-bake.
 - **The PLC runs on the typed engine; the walker is its reference and fallback.** Read
-  [docs/plc-typed-storage.md](docs/plc-typed-storage.md) first. A new AST node is generated in
-  [scanCodegen.ts](src/plc/scanCodegen.ts) (there is no per-node fallback; an unsupported construct refuses the whole
-  program onto the walker). `typedRefusals` and `codegenFallbacks` must stay empty. Never name a free global (`Math`,
-  `Array`) in generated source: bind it in `helpersFor`. Program text from a room becomes code, so every name and
-  literal enters the source through `JSON.stringify`. Measure with `npm run bench-sim -- <project> [--engine walker]`
+  [docs/plc-typed-storage.md](docs/plc-typed-storage.md) first. A body is written as a WebAssembly module, so a
+  new AST node is written in [scanWasm.ts](src/plc/scanWasm.ts) (there is no per-node fallback; an unsupported
+  construct refuses the whole program onto the walker). `typedRefusals` and `codegenFallbacks` must stay empty.
+  Program text from a room is never evaluated: a name or a literal reaches a body through the constants its imports
+  read by index (`wk`), never as code. Measure with `npm run bench-sim -- <project> [--engine walker]`
   (fingerprint must not move), A/B in one process for anything under ~20%, and never lower a
-  [scanSpeed.test.ts](src/plc/scanSpeed.test.ts) floor to make it pass.
+  [scanSpeed.test.ts](src/plc/scanSpeed.test.ts) floor to make it pass. Anything a program remembers between scans
+  goes in the arena, or is put back in `rewind()` ([typed/pou.ts](src/plc/typed/pou.ts)): a second run of a program
+  restarts the controller it had, and state left out carries into that run. Gated by `restart.test.ts`.
+- **A reader of the open program asks the program worker; it does not check or compile on the page.** Checking costs
+  about 19 ms per thousand lines and compiling about 30, and readers run at every pause in typing and every scene
+  edit. [programWorkerClient.ts](src/editor/program/programWorkerClient.ts) answers three questions off the main
+  thread: `surfaceFor` (what the program declares, for the Inspector's tag fields), `checkFor` (its problems, for the
+  text editor's lint) and `factsFor` (all the Problems panel asks, [programFacts.ts](src/editor/program/programFacts.ts)).
+  Hand it the program as the store holds it (text, table, scan time): `controllerFor` reads the whole text too. A new
+  question is a function of the ask in [programWorkerAsk.ts](src/editor/program/programWorkerAsk.ts), which the worker
+  and the page's fallback both call. All three go to one worker ([programService.ts](src/editor/program/programService.ts)),
+  one at a time with the lint first, so the program is read once for all of them; a new kind of question joins that
+  queue. The worker runs the walker, so nothing from the program is evaluated there. Play
+  still compiles on the page, once per attach.
+- **A running program's value table (`plcWatch`) may be a Proxy over a copy of the controller's memory**
+  ([core/watchTable.ts](src/core/watchTable.ts), docs/plc-typed-storage.md "The watch table"). `table[key]` and
+  `key in table` are fine. Never `Object.keys`, `Object.entries`, spread or `for..in` one: a large program holds
+  half a million values. Use `watchKeysOf` / `forEachWatchValue` / `watchKeyCount` / `overlayTable`, and
+  `withWatchValue` to show a written value. A block's inputs and own variables are answered by name and not listed. Keep what you derive from the keys per key set (`keySetOf`,
+  core/watchKeys.ts), since the table is a new object on every send. Gated by `largeWatchBudget.test.ts` and
+  `watchPlan.test.ts`.
 - **Two I/O binding rules are ours, not IEC's** ([src/plc/DEVICE-IO.md](src/plc/DEVICE-IO.md)): the first PLC scan
   follows the parts' first step (so a normally-closed input reads TRUE on scan 1; changing this moves every bench-sim
   fingerprint), and a controller running one program instance also answers to its variables by bare name. Add any
   by-name surface through `LocalPlcLink` (`aliases` / `tagView`), never by matching `Inst.` prefixes yourself.
+- **Nothing after the parts phase of a step may write a part's tag.** The program scans on a worker of its own
+  ([sim/plcThread.ts](src/sim/plcThread.ts)): the scans for the next step are asked for when the parts have run and
+  made beside the physics. A tag written later in the step would reach that scan a step late, and on time on one
+  worker. A part's tags are written in `tickBehaviors` only, through `BehaviorBus.setPartTags`, which throws outside it. Anything new a scan needs from the world goes through
+  `PlcWorldPort` and across the shared buffers ([plcThreadWire.ts](src/sim/plcThreadWire.ts)): the sim worker cannot
+  take a message inside a step. [src/plc/DEVICE-IO.md](src/plc/DEVICE-IO.md) "The program scans on a worker of
+  its own". Gated by `plcThread.test.ts` and `verify-plc-thread.mjs`.
 - **App-level actions live in [src/editor/commands.ts](src/editor/commands.ts)**: label, enablement and behaviour, once.
   The toolbar, overflow, context menu, native menu and command palette all render that list. `core/keymap.ts` owns
   chords and joins by id. A command sets `accelerator` (the native menu binds it) or `keys` (the app binds it), never
@@ -239,8 +289,9 @@ projectTestsRun.ts); eslint enforces both.
 - **Flow facts are facts, never problems** (core/flow/flowFacts.ts, core/flow/flowFactLog.ts). They reach `get_problems`'
   `flowFacts`, the Tests overlay, `test-project` and `check-flow`, never the Problems dock, an error or warning count, or
   a test verdict, since an accumulating line stalls on purpose. Gated by `verify-flow-facts.mjs`.
-- **A CLI that starts vite in middleware mode passes `server: { middlewareMode: true, hmr: false, ws: false }`**, or it
-  binds the HMR port 24678 and prints a misleading "already in use".
+- **A CLI that starts vite in middleware mode passes `server: { middlewareMode: true, hmr: false, ws: false, watch: null }`**.
+  Without `hmr` and `ws` off it binds the HMR port 24678 and prints a misleading "already in use". Without
+  `watch: null` it watches the repository's files, which took about 8 s of an 11 s `test-project` run.
 - **`src/render/` edits force a full page reload in dev** (`oip-render-full-reload` in [vite.config.ts](vite.config.ts)):
   partial HMR on a live WebGL/WebGPU context corrupts it. Don't re-enable HMR for render.
 - **`/app/*` is cross-origin isolated (COOP/COEP), in dev and prod**, for SharedArrayBuffer (threaded Jolt). Anything

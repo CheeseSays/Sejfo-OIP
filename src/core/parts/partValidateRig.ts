@@ -450,7 +450,7 @@ export function validateRig(g: { links?: unknown; joints?: unknown; posable?: un
     for (const old of ['grabZone', 'grabRadius', 'grabParams'] as const) {
       if ((l as Record<string, unknown>)[old] !== undefined) add(`${at}.${old}`, `${old} moved into the link's \`grip\` block (package format 4): grip: { zone, radius, radiusParams }`)
     }
-    const grip = (l as { grip?: unknown }).grip as { zone?: { size?: unknown; offset?: unknown; sizeParams?: unknown }; radius?: unknown; radiusParams?: unknown; forks?: unknown } | undefined
+    const grip = (l as { grip?: unknown }).grip as { zone?: { size?: unknown; offset?: unknown; sizeParams?: unknown }; radius?: unknown; radiusParams?: unknown; forks?: unknown; takes?: unknown } | undefined
     if (grip !== undefined) {
       if (typeof grip !== 'object' || grip === null) add(`${at}.grip`, 'grip must be an object: { zone?, radius?, radiusParams? }')
       else {
@@ -461,6 +461,22 @@ export function validateRig(g: { links?: unknown; joints?: unknown; posable?: un
           if (!isVec3(zone.size) || zone.size.some((n) => n <= 0)) add(`${at}.grip.zone.size`, 'grip.zone.size must be 3 positive numbers')
           if (zone.offset !== undefined && !isVec3(zone.offset)) add(`${at}.grip.zone.offset`, 'grip.zone.offset must be 3 finite numbers (link-local metres)')
           validateSizeParams(zone.sizeParams, `${at}.grip.zone.sizeParams`, add)
+        }
+        const takes = grip.takes as { part?: unknown; at?: unknown; rotation?: unknown; reach?: unknown; maxTurn?: unknown; snap?: unknown } | undefined
+        if (takes !== undefined) {
+          if (typeof takes !== 'object' || takes === null) add(`${at}.grip.takes`, 'grip.takes must be an object: { part, at?, rotation?, reach?, maxTurn?, snap? }')
+          else {
+            if (typeof takes.part !== 'string' || takes.part === '') add(`${at}.grip.takes.part`, 'grip.takes.part must be the package id of a cargo part')
+            if (takes.at !== undefined && !isVec3(takes.at)) add(`${at}.grip.takes.at`, 'grip.takes.at must be 3 finite numbers (link-local metres)')
+            if (takes.rotation !== undefined && !isVec3(takes.rotation)) add(`${at}.grip.takes.rotation`, 'grip.takes.rotation must be 3 finite numbers (Euler XYZ, radians)')
+            if (takes.reach !== undefined && (!isFiniteNum(takes.reach) || takes.reach <= 0)) add(`${at}.grip.takes.reach`, 'grip.takes.reach must be a positive number (metres)')
+            const turnOk = (n: unknown): boolean => isFiniteNum(n) && (n as number) > 0 && (n as number) <= 180
+            if (takes.maxTurn !== undefined && !turnOk(takes.maxTurn) && !(isVec3(takes.maxTurn) && takes.maxTurn.every(turnOk))) {
+              add(`${at}.grip.takes.maxTurn`, 'grip.takes.maxTurn must be more than 0 and at most 180 (degrees): one number, or three for the turn about X, Y and Z')
+            }
+            if (takes.snap !== undefined && typeof takes.snap !== 'boolean') add(`${at}.grip.takes.snap`, 'grip.takes.snap must be true or false')
+            if (grip.forks !== undefined) add(`${at}.grip.takes`, 'grip.takes does not go with grip.forks: forks take a pallet as it stands')
+          }
         }
         const forks = grip.forks as { spread?: unknown; spreadParam?: unknown; bladeWidth?: unknown; bladeThickness?: unknown } | undefined
         if (forks !== undefined) {
@@ -567,7 +583,31 @@ export function validateRig(g: { links?: unknown; joints?: unknown; posable?: un
         }
       }
       if (j?.cosmetic === true) add(`${at}.servo`, 'a cosmetic joint cannot be a servo: a servo is commanded, cosmetic dressing is not')
+      if ((j as { mimic?: unknown }).mimic !== undefined) add(`${at}.servo`, 'a mimic joint cannot be a servo: it follows its leader and takes no commands')
     }
   })
   if (g.delta !== undefined) validateDelta(g.delta, joints as { name?: unknown; type?: unknown; cosmetic?: unknown }[], add)
+  // a follower names another joint of the rig, one that follows none (no chains, so the pose needs one lookup)
+  const byName = new Map<string, { mimic?: unknown }>()
+  for (const raw of joints) {
+    const j = raw as { name?: unknown; mimic?: unknown }
+    if (typeof j?.name === 'string') byName.set(j.name, j)
+  }
+  joints.forEach((raw, i) => {
+    const j = raw as { name?: unknown; mimic?: unknown }
+    if (j?.mimic === undefined) return
+    const at = `geometry.joints[${i}].mimic`
+    const m = j.mimic as { joint?: unknown; multiplier?: unknown; offset?: unknown } | null
+    if (typeof m !== 'object' || m === null || typeof m.joint !== 'string' || m.joint === '') {
+      add(at, 'mimic must be { joint, multiplier?, offset? } naming another joint')
+      return
+    }
+    if (m.multiplier !== undefined && !isFiniteNum(m.multiplier)) add(`${at}.multiplier`, 'mimic.multiplier must be a finite number')
+    if (m.offset !== undefined && !isFiniteNum(m.offset)) add(`${at}.offset`, 'mimic.offset must be a finite number')
+    const leader = byName.get(m.joint)
+    if (!leader || m.joint === j.name) add(`${at}.joint`, `mimic.joint must name another joint of this rig (got ${JSON.stringify(m.joint)})`)
+    else if (leader.mimic !== undefined) add(`${at}.joint`, `mimic.joint names "${m.joint}", which follows a joint itself: name the joint it follows`)
+  })
+  const tool = (g as { tool?: unknown }).tool
+  if (tool !== undefined && (typeof tool !== 'string' || !names.has(tool))) add('geometry.tool', `tool must name a link of this rig (got ${JSON.stringify(tool)})`)
 }

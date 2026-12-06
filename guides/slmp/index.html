@@ -14,6 +14,56 @@
     <meta name="keywords" content="SLMP, MC protocol, MELSEC, iQ-R, GX Works3, PLC, simulator, virtual commissioning" />
     <link rel="canonical" href="https://www.openindustryproject.org/guides/slmp/" />
 
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "TechArticle",
+          "@id": "https://www.openindustryproject.org/guides/slmp/#article",
+          "headline": "Connecting a MELSEC PLC over SLMP",
+          "description": "Step by step: connect the simulator to a Mitsubishi MELSEC CPU (Q, L, iQ-R, iQ-F) over SLMP, from the device addresses a part's tag uses to the SLMP connection the CPU's Ethernet settings need.",
+          "url": "https://www.openindustryproject.org/guides/slmp/",
+          "mainEntityOfPage": "https://www.openindustryproject.org/guides/slmp/",
+          "image": "https://www.openindustryproject.org/og-image.jpg",
+          "isPartOf": {
+            "@id": "https://www.openindustryproject.org/#website"
+          },
+          "author": {
+            "@id": "https://www.openindustryproject.org/#org"
+          },
+          "publisher": {
+            "@id": "https://www.openindustryproject.org/#org"
+          },
+          "inLanguage": "en"
+        },
+        {
+          "@type": "BreadcrumbList",
+          "itemListElement": [
+            {
+              "@type": "ListItem",
+              "position": 1,
+              "name": "Home",
+              "item": "https://www.openindustryproject.org/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 2,
+              "name": "Guides",
+              "item": "https://www.openindustryproject.org/guides/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 3,
+              "name": "Connecting a MELSEC PLC over SLMP",
+              "item": "https://www.openindustryproject.org/guides/slmp/"
+            }
+          ]
+        }
+      ]
+    }
+    </script>
+
     <meta property="og:type" content="article" />
     <meta property="og:site_name" content="Open Industry Project" />
     <meta property="og:title" content="Connect a MELSEC PLC over SLMP | Open Industry Project" />
@@ -28,6 +78,7 @@
     <link rel="preload" href="/fonts/plex-sans-600.woff2" as="font" type="font/woff2" crossorigin />
 
     <link rel="stylesheet" href="/src/site/site.css" />
+    <script type="module" src="/src/site/copyCode.js"></script>
   </head>
 
   <body class="doc">
@@ -37,7 +88,7 @@
         <a class="nav-logo" href="/" aria-label="Open Industry Project home"><img src="/oip-logo.svg" alt="Open Industry Project" /></a>
         <nav class="nav-links" aria-label="Site">
           <a href="/plc/">PLC reference</a>
-          <a href="/guides/">Connection guides</a>
+          <a href="/guides/">Guides</a>
           <a href="https://github.com/Open-Industry-Project/Open-Industry-Project" target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>
         <a class="btn btn-sm" href="/app/">Open the editor</a>
@@ -154,7 +205,7 @@
 
         <h3>3b. The program</h3>
         <p>In a new program, two labels on the devices the scene uses, and one line in the main task:</p>
-        <pre class="code" translate="no"><code>Y10 := NOT M10;</code></pre>
+        <pre class="code" translate="no" data-copy><code>Y10 := NOT M10;</code></pre>
         <p>
           (In ladder: a normally closed contact on <code>M10</code> driving a coil on <code>Y10</code>.) Download it and
           put the CPU in RUN.
@@ -165,7 +216,7 @@
     <section class="section" id="connect">
       <div class="wrap">
         <h2>4. Point the simulator at the CPU</h2>
-        <p>Open <span class="ui">Simulation &gt; PLC Controllers…</span> and set:</p>
+        <p>Open <span class="ui">Simulation &gt; Controller Properties…</span> and set:</p>
         <ol class="steps">
           <li><span class="ui">Runs on</span>: <b>An external PLC</b>.</li>
           <li><span class="ui">How the PLC connects</span>: <b>SLMP</b>.</li>
@@ -277,7 +328,7 @@
           <div>
             <h4>Explore</h4>
             <ul>
-              <li><a href="/guides/">All connection guides</a></li>
+              <li><a href="/guides/">All guides</a></li>
               <li><a href="/guides/s7/">Guide: connect an S7-1200 or S7-1500 over PUT/GET</a></li>
               <li><a href="/guides/ads/">Guide: connect a TwinCAT PLC over ADS</a></li>
               <li><a href="/guides/reference/">Reference: defaults, address rules, timings</a></li>

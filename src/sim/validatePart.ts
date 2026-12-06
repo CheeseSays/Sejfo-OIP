@@ -16,9 +16,10 @@ import { posableArraysJson } from '../core/rig/rigPose'
 import { checkDeterminism } from '../core/determinism'
 import type { ParamSchema } from '../core/parts/partApi'
 import type { PartPackage } from '../core/parts/partPackage'
-import { checkGeometryRefs, checkParamSpecs, undeclaredParamReads } from '../core/parts/partAuthoringChecks'
+import { checkGeometryRefs, checkParamSpecs, undeclaredParamReads, unknownSensingNames } from '../core/parts/partAuthoringChecks'
 import { evalPartGeometry, geometryLampNames, resolvePartParams } from '../core/geometry/geometryEval'
-import { PACKAGE_FORMAT, rigLampNames, servoJointsJson } from '../core/parts/partPackage'
+import { PACKAGE_FORMAT, rigLampNames, rigJointsJson } from '../core/parts/partPackage'
+import { ROBOT_PARAMS } from '../core/robot/robotController'
 import { validatePartPackage, validateSnapParamRefs } from '../core/parts/partValidate'
 import { canonicalOrigin, canonicalSnap } from '../core/parts/partUpgrade'
 import type { PackageManifest } from '../core/parts/partPackage'
@@ -58,7 +59,7 @@ export function validatePart(manifest: PackageManifest, behaviorSource: string):
   }
 
   // 2) Load - run the script once through the single eval chokepoint to bake the schema + read decls.
-  const handle = create(behaviorSource, '{}', servoJointsJson(manifest.geometry), posableArraysJson(manifest.geometry))
+  const handle = create(behaviorSource, '{}', rigJointsJson(manifest.geometry), posableArraysJson(manifest.geometry))
   if (handle <= 0) {
     const e = error() // also clears the runtime's error buffer
     // When determinism already explained the failure, don't duplicate it as an opaque load error.
@@ -98,6 +99,27 @@ export function validatePart(manifest: PackageManifest, behaviorSource: string):
   }
   for (const l of decl.lamps) {
     if (!lampNames.has(l)) diagnostics.push({ kind: 'rig', message: `declared lamp "${l}" is not a rig lamp (an entry of a link's \`lamps\`, named or taking the link's name, or of a drawn submesh's \`lamps\`)` })
+  }
+
+  // a robot's gripper, tool link, lamp, grip joint and own hand name parts of the rig, and the params its controller reads have
+  // the types it reads them as (its joint names are checked at load: createRobot refuses one the rig lacks)
+  if (decl.robot) {
+    const r = decl.robot
+    if (r.gripper !== undefined && !linkNames.has(r.gripper)) diagnostics.push({ kind: 'rig', message: `robot.gripper "${r.gripper}" is not a rig link` })
+    if (r.tool !== undefined && !linkNames.has(r.tool)) diagnostics.push({ kind: 'rig', message: `robot.tool "${r.tool}" is not a rig link, so the tool is drawn on nothing` })
+    if (r.lamp !== undefined && !lampNames.has(r.lamp)) diagnostics.push({ kind: 'rig', message: `robot.lamp "${r.lamp}" is not a rig lamp` })
+    if (r.gripJoint !== undefined && !jointNames.has(r.gripJoint.name)) diagnostics.push({ kind: 'rig', message: `robot.gripJoint "${r.gripJoint.name}" is not a rig joint` })
+    if (r.hand !== undefined) {
+      if (!linkNames.has(r.hand.gripper)) diagnostics.push({ kind: 'rig', message: `robot.hand.gripper "${r.hand.gripper}" is not a rig link` })
+      if (!jointNames.has(r.hand.gripJoint.name)) diagnostics.push({ kind: 'rig', message: `robot.hand.gripJoint "${r.hand.gripJoint.name}" is not a rig joint` })
+      const tool = params.tool
+      if (tool?.type !== 'enum' || !(tool.options ?? []).some((o) => o.value === 'hand'))
+        diagnostics.push({ kind: 'package', message: "robot.hand: the robot grips with its own hand while its `tool` param is 'hand', but it has no enum `tool` param offering 'hand'" })
+    }
+    for (const [name, type] of Object.entries(ROBOT_PARAMS)) {
+      const spec = params[name]
+      if (spec && spec.type !== type) diagnostics.push({ kind: 'package', message: `robot: the controller reads param "${name}" as a ${type}, but it is declared as a ${spec.type}` })
+    }
   }
 
   // 4) Package - structural validation of the assembled artifact.
@@ -164,6 +186,7 @@ export function validatePart(manifest: PackageManifest, behaviorSource: string):
   if (manifest.conveyor !== undefined) pkg.conveyor = manifest.conveyor // what kind of conveyor it is (declared, not inferred)
   if (manifest.commsParam !== undefined) pkg.commsParam = manifest.commsParam // the param that switches its PLC link
   if (manifest.holds !== undefined) pkg.holds = manifest.holds // the cargo it stores on its grippers
+  if (manifest.assembly !== undefined) pkg.assembly = manifest.assembly // the components that snap onto it
   // cargo with its own body (core/cargoBody.ts): checked at default params, where the author can act on it. A stored
   // part is never dropped for these, so they are here and not in validatePartPackage.
   if (manifest.cargo !== undefined) {
@@ -205,6 +228,16 @@ export function validatePart(manifest: PackageManifest, behaviorSource: string):
     diagnostics.push({
       kind: 'package',
       message: `ctx.params.${r.name} is not a param of this part, so it reads undefined${r.near ? ` (did you mean "${r.near}"?)` : declared.length > 0 ? ` (its params: ${declared.join(', ')})` : ' (it declares none)'}`,
+      line: r.line,
+      column: r.column,
+    })
+  }
+  // A beam or zone the script names that the rig lacks reads as a clear beam or an empty zone, with no error.
+  for (const r of unknownSensingNames(behaviorSource, manifest.geometry)) {
+    const hint = r.near ? ` (did you mean "${r.near}"?)` : r.known.length > 0 ? ` (its ${r.what}s: ${r.known.join(', ')})` : ` (no link declares a \`${r.what}\`)`
+    diagnostics.push({
+      kind: 'rig',
+      message: `ctx.${r.call}('${r.name}'): no rig link "${r.name}" has a ${r.what}, so it always reads ${r.what === 'beam' ? 'clear' : 'empty'}${hint}`,
       line: r.line,
       column: r.column,
     })
@@ -258,6 +291,7 @@ export function validatePart(manifest: PackageManifest, behaviorSource: string):
   }
   // A behavior with no step() loads (definePart accepts it) and then crashes the host's first tick.
   if (!decl.hasStep) diagnostics.push({ kind: 'load', message: 'definePart({...}) has no step(ctx) - every part needs one, even an empty `step() {}` for passive cargo' })
+  if (decl.hasBoth) diagnostics.push({ kind: 'load', message: 'definePart({...}) has both step(ctx) and react(ctx) - a part runs every tick (step) or when its inputs change (react), not both' })
 
   const ok = diagnostics.length === 0
   // the level this part was last changed under: kept from the manifest while the part is unchanged (core/parts/partSdk.ts)

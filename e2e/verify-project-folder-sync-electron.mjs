@@ -13,6 +13,7 @@
 //   6. close the app, change the folder while it is closed, relaunch: the change is there, still synced
 //   7. the Projects shelf is the project manager: rows show their folders, New project makes a folder,
 //      opening a row reads its folder, and removing a row leaves the folder on disk
+//      and a project left with an edit its folder was never given (a conflict) comes back with both, and asks
 //   8. Unlink stops the sync, and the next edit stays out of the folder
 //
 //   node e2e/verify-project-folder-sync-electron.mjs
@@ -228,6 +229,25 @@ try {
   if (!existsSync(join(second, 'project.json'))) throw new Error('removing a project from the list deleted its folder')
   await page.keyboard.press('Escape')
   console.log('✓ the shelf showed folders, made a folder for a new project, opened a row from its folder, and removed a row without touching its folder')
+
+  // ── 7b. leave with an unwritten edit, and come back ──────────────────────────────────────────
+  await page.evaluate(() => window.__oip.folderSync.now())
+  await page.evaluate(() => window.__oip.store.commitProgram('Mine', { source: 'VAR_OUTPUT\n  KeptEdit : BOOL;\nEND_VAR\n' }))
+  writeFileSync(stPath, 'VAR_OUTPUT\n  FolderEdit : BOOL;\nEND_VAR\n')
+  await page.waitForSelector('[data-testid="folder-conflict"]', { timeout: 8000 })
+  await openShelf(page, app)
+  await page.locator('.projects-new').click({ force: true })
+  await page.fill('.projects-input', 'Elsewhere')
+  await awaitReload(page, () => page.locator('.projects-confirm').click({ force: true }))
+  await waitFor(() => page.evaluate(() => window.__oip.store.getState().folderPath !== null), 'the other project to open in its folder')
+  await openShelf(page, app)
+  await awaitReload(page, () => page.locator('.projects-name', { hasText: 'Renamed By Agent' }).click({ force: true }))
+  await page.waitForSelector('[data-testid="folder-conflict"]', { timeout: 15000 })
+  if (!(await page.evaluate(() => window.__oip.store.getState().stProgram.includes('KeptEdit')))) throw new Error('an edit the folder never got was lost by leaving the project and coming back')
+  if (!readFileSync(stPath, 'utf8').includes('FolderEdit')) throw new Error('the folder was written while its conflict was unanswered')
+  await page.getByRole('button', { name: 'Keep my version' }).click()
+  await waitFor(() => readFileSync(stPath, 'utf8').includes('KeptEdit'), 'the kept edit to be written once the conflict is answered', 8000)
+  console.log('✓ an edit its folder never got survived leaving the project and coming back, and the conflict asked again')
 
   // ── 8. unlink ────────────────────────────────────────────────────────────────────────────────
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:command', 'file.unlinkFolder'))

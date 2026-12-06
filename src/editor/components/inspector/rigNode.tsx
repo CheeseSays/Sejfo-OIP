@@ -15,14 +15,16 @@ import type { LinkFieldOwner, LinkNote } from '../../../core/rig/rigPose'
 import { AUTHORABLE_SHAPE_KINDS, canDeleteRigNode, convertShape, isAuthorableShapeKind, shapeLabel } from '../../rigTree'
 import { keptNodes, movingPartCentre, reparentTargets, rigPivot, splitSourcesFor } from '../../rigSplit'
 import { drawnElsewhere, meshLinkBox, parseGlb } from '../../../core/glbBox'
-import { canSpin, canTwoPositions, DEFAULT_STROKE_TIME, readJointPlcConfig, type JointPlcMode } from '../../jointPlcControl'
+import { canSpin, canTwoPositions, DEFAULT_STROKE_TIME, hasGripTag, readJointPlcConfig, type JointPlcMode } from '../../jointPlcControl'
 import { base64ToBytes } from '../../../core/parts/partAssets'
 import type { AuthorableShapeKind } from '../../rigTree'
 import type { EditorStore } from '../../store/store'
 import type { EditorController } from '../../controller'
 import { AxisInput, BoolRow, Fold, NumberField, TextField, useShownLengthUnit, VectorRow } from './fields'
 import { InspectorHeader } from './header'
-import { DEFAULT_STEP_OPTIONS, importStep, isStepFile, type StepImportOptions } from '../../stepImport'
+import { ImportRunning } from '../ImportRunning'
+import { ImportCancelled } from '../../importCancel'
+import { DEFAULT_STEP_OPTIONS, importStep, isStepFile, STEP_LARGE_BYTES, type StepImportOptions } from '../../stepImport'
 import { takePendingModel } from '../../parts/modelPartImport'
 import {
   DEFAULT_USD_OPTIONS,
@@ -38,6 +40,7 @@ import {
 import type { StepDetail } from '../../stepConvert'
 import { stepUpAxisGuess, type StepUpAxis, type StepUpAxisGuess } from '../../../core/stepToGlb'
 import { PartActions, PartStatus } from './rig'
+import { GripAreaSection } from './rigGrip'
 import { defineMessages, t } from '../../../core/i18n'
 
 const M = defineMessages('inspector.rigNode', {
@@ -51,10 +54,13 @@ const M = defineMessages('inspector.rigNode', {
   noteArray: 'This node is repeated; moving it moves every copy.',
   noteDrawn: "The part's script draws on this node: the drawing moves with it, but its shape is the script's.",
   importing: 'Importing {file}…',
-  imported: 'Imported {file}',
+  imported: 'Imported {file}.',
   importedWarn: 'Imported {file}. {warning}',
   readFailed: 'Could not read the file.',
-  convertingStep: 'Converting {file} from STEP. A large assembly can take a minute.',
+  notAModel: '{file} is not a model this importer can read. Export it again as glTF Binary (.glb), a STEP file or a USD file.',
+  convertingStep: 'Converting {file} from STEP: {time} so far. A large assembly can take several minutes.',
+  importCancelled: 'Stopped converting {file}. Nothing was imported.',
+  stepLarge: 'A file this large can be more than the converter can hold, and it says so only at the end. Exporting the assembly in smaller pieces is safer.',
   nothingToImport: 'Nothing to import: all {solids} solids in {file} are smaller than {mm} mm.',
   importSummary: {
     one: 'Imported {file}: {solids} solids, {count} mesh, {k}k triangles, {size} m.',
@@ -172,10 +178,10 @@ const M = defineMessages('inspector.rigNode', {
   plcNone: 'None (behavior code)',
   plcTwoPositions: 'Two positions',
   plcSpin: 'Spin',
-  plcSpinHint: "On each placed copy, the Comms fields name the PLC variables: Run is a BOOL the program writes (TRUE spins), Speed (rpm) an optional REAL it writes (empty: the copy's own speed, up to {rpm} rpm, the Speed above), At speed a BOOL it reads. Example names: Run, Speed, AtSpeed (MAIN.Run on TwinCAT).",
+  plcSpinHint: "On each placed copy, the Comms fields name the PLC variables: Run is a BOOL the program writes (TRUE spins), Speed (rpm) an optional REAL it writes (empty: the copy's own speed, up to {rpm} rpm, the Speed above), At speed a BOOL it reads. Example names: Run, Speed, AtSpeed, or Main.Run for one inside a program on an external PLC.",
   strokeTime: 'Stroke time',
   strokeTimeTip: 'Time the joint takes from A to B, and back. Each placed copy can change it in its own Inspector.',
-  plcHint: 'A is Min and B is Max. On each placed copy, the Comms fields name the PLC variables: Command (to B) is a BOOL the program writes, At A and At B are BOOLs it reads. Example names: ToB, AtA, AtB (MAIN.ToB on TwinCAT).',
+  plcHint: 'A is Min and B is Max. On each placed copy, the Comms fields name the PLC variables: Command (to B) is a BOOL the program writes, At A and At B are BOOLs it reads. Example names: ToB, AtA, AtB, or Main.ToB for one inside a program on an external PLC.',
   plcReplace: 'This part has its own behavior script. Two positions writes a new one in its place. Undo brings yours back. Continue?',
   removeJoint: 'Remove joint',
   addJointTip: 'Make this node articulated: add a joint the behavior script drives with ctx.setJoint(name, …)',
@@ -193,7 +199,7 @@ const M = defineMessages('inspector.rigNode', {
     "Replace this node's shape with an imported model, embedded in the part: a .glb, a STEP file (.step / .stp) from CAD, or a USD model (.usd / .usda / .usdc / .usdz)",
   converting: 'Converting…',
   importModel: 'Import model…',
-  stepFileSize: '{name} ({mb} MB). Converting takes about 2 s per MB.',
+  stepFileSize: '{name} ({mb} MB). A large assembly can take several minutes to convert.',
   detailTip: 'How closely curved surfaces are followed. Coarse has about half the triangles, which a big assembly needs to stay light.',
   detail: 'Detail',
   detailNormal: 'normal',
@@ -232,7 +238,10 @@ const M = defineMessages('inspector.rigNode', {
   usdDetailReduced: 'reduced',
   usdTextureSize: 'Texture size',
   usdTextureSizeTip: 'The longest side of each imported texture. Larger is sharper up close and heavier to download and draw.',
-  convertingUsd: 'Converting {file} from USD… {pct}%',
+  usdMergeByMaterial: 'Merge by material',
+  usdMergeByMaterialTip:
+    "One mesh per material instead of one per part. A machine of hundreds of parts then draws as a handful of meshes.\n\nTurn it off to keep the model's own tree of parts as named nodes, for example to split moving parts into nodes of their own and give them joints.",
+  convertingUsd: 'Converting {file} from USD: {pct}%, {time} so far.',
   usdImportSummary: {
     one: 'Imported {file}: {parts} parts, {count} mesh, {k}k triangles, {size} m.',
     other: 'Imported {file}: {parts} parts, {count} meshes, {k}k triangles, {size} m.',
@@ -392,6 +401,9 @@ export function RigNodePanel({
   const [stepOptions, setStepOptions] = useState<StepImportOptions>({ detail: 'normal', ...DEFAULT_STEP_OPTIONS })
   const [stepGuess, setStepGuess] = useState<StepUpAxisGuess | null>(null)
   const [converting, setConverting] = useState(false)
+  // The conversion under way, shown as a clock and Cancel (ImportRunning). STEP's kernel reports no progress; USD's
+  // reader does, as `pct`.
+  const [importRun, setImportRun] = useState<{ kind: 'step' | 'usd'; file: string; startedAt: number; abort: AbortController; pct: number } | null>(null)
   // A USD model stops at its options too (usdPick). It is often several files - a root layer pulling in others
   // beside it - and a page can only read files it was handed, so a model can also be picked as its folder.
   const folderRef = useRef<HTMLInputElement>(null)
@@ -442,7 +454,8 @@ export function RigNodePanel({
     file.arrayBuffer().then(
       (buf) => {
         // a big model still imports; the warning is advisory (the autosave banner is the real alarm)
-        const { warning, fitted } = controller.setLinkMesh(part.packageId, link.name, new Uint8Array(buf))
+        const { warning, fitted, unreadable } = controller.setLinkMesh(part.packageId, link.name, new Uint8Array(buf))
+        if (unreadable) return setMsg(t(M.notAModel, { file: file.name }))
         setMsg(withFit(warning ? t(M.importedWarn, { file: file.name, warning }) : t(M.imported, { file: file.name }), fitted))
       },
       () => setMsg(t(M.readFailed)),
@@ -459,9 +472,11 @@ export function RigNodePanel({
     const options = stepOptions
     setStepFile(null)
     setConverting(true)
-    setMsg(t(M.convertingStep, { file: file.name }))
+    setMsg(null)
+    const abort = new AbortController()
+    setImportRun({ kind: 'step', file: file.name, startedAt: Date.now(), abort, pct: 0 })
     try {
-      const { glb, stats } = await importStep(new Uint8Array(await file.arrayBuffer()), options)
+      const { glb, stats } = await importStep(new Uint8Array(await file.arrayBuffer()), options, abort.signal)
       if (stats.meshes === 0) {
         setMsg(t(M.nothingToImport, { solids: stats.solids, file: file.name, mm: options.minPartMm }))
         return
@@ -475,8 +490,10 @@ export function RigNodePanel({
       )
       setMsg(warning ? t(M.summaryWarn, { summary, warning }) : summary)
     } catch (err) {
-      setMsg(t(M.importFailed, { file: file.name, error: err instanceof Error ? err.message : String(err) }))
+      if (err instanceof ImportCancelled) setMsg(t(M.importCancelled, { file: file.name }))
+      else setMsg(t(M.importFailed, { file: file.name, error: err instanceof Error ? err.message : String(err) }))
     } finally {
+      setImportRun(null)
       setConverting(false)
     }
   }
@@ -517,9 +534,12 @@ export function RigNodePanel({
     const file = pick.root.split('/').pop()!
     setUsdPick(null)
     setConverting(true)
-    setMsg(t(M.convertingUsd, { file, pct: 0 }))
+    setMsg(null)
+    const abort = new AbortController()
+    setImportRun({ kind: 'usd', file, startedAt: Date.now(), abort, pct: 0 })
+    const onProgress = (f: number): void => setImportRun((r) => (r && r.abort === abort ? { ...r, pct: Math.round(f * 100) } : r))
     try {
-      const { glb, stats } = await importUsd(pick.files, pick.root, options, (f) => setMsg(t(M.convertingUsd, { file, pct: Math.round(f * 100) })))
+      const { glb, stats } = await importUsd(pick.files, pick.root, options, onProgress, abort.signal)
       // a lone file whose layers are elsewhere: say so first, it is the likely reason for whatever went missing
       const missingLayers = !pick.folder && stats.warnings.some((w) => w.code === 'layer-missing')
       if (stats.meshes === 0) {
@@ -538,8 +558,10 @@ export function RigNodePanel({
       if (warning) lines.push(warning)
       setMsg(lines.join(' '))
     } catch (err) {
-      setMsg(t(M.importFailed, { file, error: err instanceof Error ? err.message : String(err) }))
+      if (err instanceof ImportCancelled) setMsg(t(M.importCancelled, { file }))
+      else setMsg(t(M.importFailed, { file, error: err instanceof Error ? err.message : String(err) }))
     } finally {
+      setImportRun(null)
       setConverting(false)
     }
   }
@@ -720,7 +742,7 @@ export function RigNodePanel({
       <InspectorHeader
         title={link.name}
         tooltip={t(M.nodeOf, { part: partDisplayName(part, [part]) })}
-        actions={<PartActions part={part} focused={focused} />}
+        actions={<PartActions part={part} focused={focused} readOnly={store.getState().readOnly} />}
       />
       {/* the part's own state, as on the part's Inspector: the node is an edit of the same definition */}
       <PartStatus part={part} store={store} controller={controller} buildError={buildError} />
@@ -1168,6 +1190,7 @@ export function RigNodePanel({
         )}
 
       </Fold>
+      <GripAreaSection part={part} link={link} controller={controller} gripPlc={hasGripTag(plcConfig, link.name)} folds={folds} toggle={toggle} />
       <Fold title={t(M.node)} path="Node" collapsed={folds} toggle={toggle}>
         <label className="field">
           <span className="field-label" title={t(M.newNodeTip)}>
@@ -1300,6 +1323,13 @@ export function RigNodePanel({
                     </select>
                   </span>
                 </label>
+                <BoolRow
+                  label={t(M.usdMergeByMaterial)}
+                  checked={usdOptions.mergeByMaterial}
+                  disabled={false}
+                  tooltip={t(M.usdMergeByMaterialTip)}
+                  onChange={(v) => setUsdOptions({ ...usdOptions, mergeByMaterial: v })}
+                />
                 <div className="rig-script-actions">
                   <button type="button" className="array-add" data-testid="usd-convert" onClick={() => void convertUsdFile()}>
                     {t(M.convertAndImport)}
@@ -1317,6 +1347,11 @@ export function RigNodePanel({
             <p className="inspector-hint">
               {t(M.stepFileSize, { name: stepFile.name, mb: (stepFile.size / 1e6).toFixed(1) })}
             </p>
+            {stepFile.size > STEP_LARGE_BYTES && (
+              <p className="inspector-hint" data-testid="step-large">
+                {t(M.stepLarge)}
+              </p>
+            )}
             <label className="field">
               <span className="field-label" title={t(M.detailTip)}>
                 {t(M.detail)}
@@ -1379,6 +1414,16 @@ export function RigNodePanel({
               </button>
             </div>
           </div>
+        )}
+        {importRun && (
+          <ImportRunning
+            testid="import-running"
+            startedAt={importRun.startedAt}
+            onCancel={() => importRun.abort.abort()}
+            message={(time) =>
+              importRun.kind === 'step' ? t(M.convertingStep, { file: importRun.file, time }) : t(M.convertingUsd, { file: importRun.file, pct: importRun.pct, time })
+            }
+          />
         )}
 
         {msg && <p className="inspector-hint">{msg}</p>}

@@ -40,7 +40,7 @@ const eastRun = (fences: PartInstance[]): PartInstance =>
 const SCAN = 0.1 // s per PLC scan, as the sim interleaves it
 
 /** The demo program as the Controller runs it (its table's CONFIGURATION appended), with Main's variables read by
- *  their bare names as the cell's own tags are: `Step` is `Main.Step`, `Tower` the controller's tag. */
+ *  their bare names as the cell's own tags are: `ArmStep` is `Main.ArmStep`, `Tower` the controller's tag. */
 function compileDemo(controller: Controller = DEMO_CONTROLLER): Pick<ReturnType<typeof compile>, 'get' | 'setInput' | 'scan'> {
   const p = compile(runnableSource(DEMO_PROGRAM, controller))
   return {
@@ -199,11 +199,11 @@ describe('PLC demo scene', () => {
 
   it('includes the layer-forming line: the case beds, the turning plow, a chain transfer, one stop, a 3-tier tower', () => {
     const parts = createPlcDemoScene().parts
-    // two CASE beds - the infeed and the row-former bed the chain bank sits in - and four carrying pallets: the
-    // empty-pallet infeed, the build deck, the run out of the cell, and the staging lane
+    // three CASE beds - the infeed, the squaring bed and the row-former bed the chain bank sits in - and four
+    // carrying pallets: the empty-pallet infeed, the build deck, the run out of the cell, and the staging lane
     const beds = byPkg(parts, 'oip.roller-conveyor')
-    const caseBeds = ['Infeed', 'Row former']
-    expect(beds.filter((p) => caseBeds.includes(p.name!))).toHaveLength(2)
+    const caseBeds = ['Infeed', 'Squaring bed', 'Row former']
+    expect(beds.filter((p) => caseBeds.includes(p.name!))).toHaveLength(3)
     expect(beds.filter((p) => !caseBeds.includes(p.name!))).toHaveLength(4)
     // and every one that carries a load is at the same height. The pallet line is level with the case line on
     // purpose: a load cannot step between decks, so it never changes level between being built and being carried
@@ -272,6 +272,30 @@ describe('PLC demo scene', () => {
     // geometry eats ~0.875 of the stroke) but nowhere near far enough to shove a case off the bed
     expect(reach).toBeGreaterThan(0.5)
     expect(reach).toBeLessThan(0.9)
+  })
+
+  // The plow leaves a case about 80 degrees round, and the squaring bed finishes the turn against the far rail. So
+  // it has to follow the plow, butt the infeed and the row former, skew toward the far (-z) rail, keep that rail
+  // up, and run with the infeed.
+  it('squares a turned case on a skewed bed between the plow and the row former', () => {
+    const parts = createPlcDemoScene().parts
+    const beds = byPkg(parts, 'oip.roller-conveyor')
+    const ends = (name: string): [number, number] => {
+      const b = beds.find((p) => p.name === name)!
+      const half = (paramsOf(b).length as number) / 2
+      return [b.position[0]! - half, b.position[0]! + half]
+    }
+    const bed = beds.find((p) => p.name === 'Squaring bed')!
+    const [tail, head] = ends('Squaring bed')
+    expect(tail).toBeCloseTo(ends('Infeed')[1], 9)
+    expect(head).toBeCloseTo(ends('Row former')[0], 9)
+    const plow = byPkg(parts, 'oip.diverter')[0]!
+    expect(plow.position[0]! + 0.235).toBeLessThan(tail) // the whole blade is upstream of it
+    expect(paramsOf(bed).skew as number).toBeGreaterThan(0) // positive skew tracks cargo toward -z
+    expect(paramsOf(bed).leftGuard).toBe(true)
+    expect(paramsOf(bed).rightGuard).toBe(true)
+    expect(paramsOf(bed).speedTag).toBe('Infeed')
+    expect(paramsOf(bed).width).toBe(paramsOf(beds.find((p) => p.name === 'Infeed')!).width)
   })
 
   // Both infeed rails stay up. The -z one is the datum a turning case squares against; the +z one is the side the
@@ -1440,7 +1464,7 @@ describe('PLC demo scene', () => {
    *
    * The intended interpenetrations are skipped, not fudged: driving the blades into a load standing on a lane,
    * and reaching a load into a bay, are the whole point of those rows and are pinned above (and by
-   * e2e/verify-agv-lane-pick.mjs) at the height that makes them legal.
+   * e2e/verify-agv-rack-putaway.mjs) at the height that makes them legal.
    */
   it('never turns or hauls a truck within reach of a rack, a fence or a lane', () => {
     type Poly = [number, number][]
@@ -2152,7 +2176,7 @@ describe('PLC demo scene', () => {
     expect(p.get('ArmCmd')).toBe(2) // place it as course 1
     expect(p.get('ArmExec')).toBe(true)
     runJob(step) // placed, and the arm is home
-    expect(p.get('Step')).toBe(0)
+    expect(p.get('ArmStep')).toBe(0)
     expect(p.get('layerIdx')).toBe(1)
     // the lane is clear and the next layer starts back on the straight row
     expect(p.get('rowPhase')).toBe(0)
@@ -2234,7 +2258,7 @@ describe('PLC demo scene', () => {
         step({ ArmIdle: true }, 2)
         const cmd = p.get('ArmCmd') as number
         if (cmd >= 2 && cmd <= 4 && !courses.includes(cmd)) courses.push(cmd)
-        if (p.get('Step') === 0) break // back at rest - a finished load goes to OutStep now, never to Step
+        if (p.get('ArmStep') === 0) break // back at rest - a finished load goes to OutStep now, never to ArmStep
       }
       step({ RowReady: false, LayerReady: false })
       runWhile(4)
@@ -2250,7 +2274,7 @@ describe('PLC demo scene', () => {
       for (let i = 0; i < 40; i++) {
         step({ ArmIdle: false })
         step({ ArmIdle: true }, 2)
-        if (p.get('Step') === 0) break // back at rest - a finished load goes to OutStep now, never to Step
+        if (p.get('ArmStep') === 0) break // back at rest - a finished load goes to OutStep now, never to ArmStep
       }
       step({ RowReady: false, LayerReady: false })
       runWhile(4)
@@ -2318,7 +2342,7 @@ describe('PLC demo scene', () => {
     expect(p.get('palletFull')).toBe(false)
     expect(p.get('PalletFeed')).toBe(false)
     expect(p.get('layerIdx')).toBe(0)
-    expect(p.get('Step')).toBe(0)
+    expect(p.get('ArmStep')).toBe(0)
     expect(p.get('SpawnRun')).toBe(true)
   })
 
@@ -2363,7 +2387,7 @@ describe('PLC demo scene', () => {
     fillPallet(r)
     expect(p.get('palletFull')).toBe(true)
     expect(p.get('OutStep') as number).toBeGreaterThanOrEqual(100) // the outfeed has the load, already running…
-    expect(p.get('Step')).toBe(0) //                                  …and the arm is back on the line, not in it
+    expect(p.get('ArmStep')).toBe(0) //                                  …and the arm is back on the line, not in it
 
     runWhile(6, undefined, () => p.get('outRun') === true)
     step({}, 3) // the load passes the off-deck eye and clears it - the build deck is empty from this scan
@@ -2395,7 +2419,7 @@ describe('PLC demo scene', () => {
     fillPallet(r)
     step({}, 6)
     expect(p.get('OutStep')).toBe(100) // the outfeed is parked, waiting for the lane…
-    expect(p.get('Step')).toBe(0) //      …and the arm is idle rather than parked inside the route
+    expect(p.get('ArmStep')).toBe(0) //      …and the arm is idle rather than parked inside the route
     expect(p.get('PalletOut')).toBe(0)
     expect(p.get('palletFull')).toBe(true) // no fresh pallet is fed while the finished one has nowhere to go
     expect(p.get('Tower')).toBe(1 | 2) // green AND amber: running, but the outfeed needs the lane cleared
@@ -2435,7 +2459,7 @@ describe('PLC demo scene', () => {
     const raw = compileDemo()
     expect(raw.get('palletFull')).toBe(true)
     expect(raw.get('OutStep')).toBe(100)
-    expect(raw.get('Step')).toBe(0)
+    expect(raw.get('ArmStep')).toBe(0)
     // ...and layerIdx is 0, not 3: it counts courses onto the pallet being built. It also picks the row parity,
     // and the case line starts feeding immediately, so seeding it with the outgoing load's count lays the first
     // row of the first layer the wrong way round.
@@ -2542,11 +2566,11 @@ describe('PLC demo scene', () => {
     step()
     formLayer(r)
     expect(p.get('ArmCmd')).toBe(1)
-    const stepAt = p.get('Step')
+    const stepAt = p.get('ArmStep')
 
     step({ Guard: false }, 5) // the gate opens
     expect(p.get('safe')).toBe(false)
-    expect(p.get('Step')).toBe(stepAt) // the sequence is frozen where it stood
+    expect(p.get('ArmStep')).toBe(stepAt) // the sequence is frozen where it stood
     expect(p.get('Infeed')).toBe(0)
     expect(p.get('Turn')).toBe(false) // the plow retracts out of the lane
     expect(p.get('Shift')).toBe(false)
@@ -2559,13 +2583,13 @@ describe('PLC demo scene', () => {
     expect(p.get('RunLamp')).toBe(false)
     expect(p.get('Tower')).toBe(0)
     expect(p.get('ready')).toBe(true)
-    expect(p.get('Step')).toBe(stepAt)
+    expect(p.get('ArmStep')).toBe(stepAt)
 
     step({ Start: true }) // ...and a Start picks up where it left off
     step({ Start: false })
     expect(p.get('safe')).toBe(true)
     expect(p.get('RunLamp')).toBe(true)
-    expect(p.get('Step')).toBe(stepAt)
+    expect(p.get('ArmStep')).toBe(stepAt)
   })
 })
 
@@ -2592,7 +2616,7 @@ describe('the demo in two languages (Palletizer in ladder, PalletTruck in ST)', 
     const shared = Object.keys(st.watch).filter((k) => k in shipped.watch && k in ld.watch)
     // the comparison covers the machine, not just its I/O: its steps and counts, each truck as its block shows it, the
     // timers (a block's own variables are not in the watch, so the trucks are held by what they put out)
-    for (const k of ['Main.Step', 'Main.OutStep', 'Main.layerIdx', 'Main.Truck.Step', 'Main.Truck.Want', 'Main.RowPacked.ET', 'Tower', 'RackCmd', 'SupplyCmd', 'Main.S3Step']) expect(shared).toContain(k)
+    for (const k of ['Main.ArmStep', 'Main.OutStep', 'Main.layerIdx', 'Main.Truck.TripStep', 'Main.Truck.Want', 'Main.RowPacked.ET', 'Tower', 'RackCmd', 'SupplyCmd', 'Main.S3Step']) expect(shared).toContain(k)
     expect(shared.length).toBeGreaterThan(90)
     // sticky inputs, each flipping now and then; Stop, the E-stop and Guard mostly closed, so the line gets somewhere
     const flip: Record<string, number> = {
@@ -2634,9 +2658,9 @@ describe('the demo in two languages (Palletizer in ladder, PalletTruck in ST)', 
           expect.fail(`scan ${scan}: ${differ.slice(0, 8).map((k) => `${k} all-ST ${String(a[k])} / ${name} ${String(b[k])}`).join(', ')}\ninputs ${JSON.stringify(inputs)}`)
         }
       }
-      seen.arm.add(a['Main.Step'])
+      seen.arm.add(a['Main.ArmStep'])
       seen.out.add(a['Main.OutStep'])
-      seen.truck.add(a['Main.Truck.Step'])
+      seen.truck.add(a['Main.Truck.TripStep'])
     }
     // ...and the walk reached every step of all three machines, or it compared idle programs
     expect([...seen.arm].sort((x, y) => Number(x) - Number(y))).toEqual([0, 10, 20])

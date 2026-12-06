@@ -8,12 +8,13 @@ import { ExternalPlcSection, WHY_NOT as PLC_WHY_NOT } from './ExternalPlcSection
 import { NamedPlcsSection } from './NamedPlcsSection'
 import { PlcConnectionsWindow } from './PlcConnectionsWindow'
 import { OpcUaServerSection, WHY_NOT as SERVER_WHY_NOT } from './OpcUaServerSection'
+import { MqttSection } from './MqttSection'
 import { trapTab, useModalKeys } from '../inspector/menu'
 import { CloseIcon } from '../toolbarIcons'
 import { defineMessages, t } from '../../../core/i18n'
 
 const M = defineMessages('controllerDialog', {
-  bothNeedDesktop: 'Connecting to a PLC or serving OPC UA needs the desktop app: a browser tab cannot open a network connection or listen on a port.',
+  bothNeedDesktop: 'Connecting to a PLC or serving OPC UA needs the desktop app: a browser tab cannot open a plain network connection or listen on a port. The MQTT publisher works here, over WebSocket.',
   assignStillWorks: '{why} Assign I/O Addresses and the I/O list still work (right-click Top-level code in the organizer): wire the scene here, then open it in the desktop app to connect it.',
   title: 'Controller Properties',
   close: 'Close',
@@ -21,7 +22,7 @@ const M = defineMessages('controllerDialog', {
 })
 
 // Controller Properties: where the program runs. Opened from the organizer's Controller node (double-click, or its
-// right-click Properties), from the toolbar's link status, and by the "PLC Controllers…" command, which is how a search
+// right-click Properties), from the toolbar's link status, and by the "Controller Properties…" command, which is how a search
 // for "PLC" or "Modbus" in the palette finds it. These are settings of the controller, so they
 // live on its node.
 //
@@ -57,7 +58,7 @@ export function ControllerDialog({ store, state, controller, onClose }: { store:
     if (wiring) return
     const t = e.target as HTMLInputElement | null
     // (tag name, not `instanceof`: in a popped-out window the input belongs to another realm)
-    if (e.key === 'Enter' && t?.tagName === 'INPUT' && t.type === 'text') {
+    if (e.key === 'Enter' && t?.tagName === 'INPUT' && (t.type === 'text' || t.type === 'password')) {
       e.preventDefault()
       t.blur()
     } else if (ref.current) trapTab(ref.current, e)
@@ -65,7 +66,15 @@ export function ControllerDialog({ store, state, controller, onClose }: { store:
   const notice = desktopOnly(controller)
   if (wiring) return <PlcConnectionsWindow store={store} state={state} controller={controller} plcName={wiring.plc} onClose={() => setWiring(null)} />
   return createPortal(
-    <div className="author-backdrop" onPointerDown={onClose} onClick={(e) => e.stopPropagation()}>
+    <div
+      className="author-backdrop"
+      // One click on a controller's runs-on label opens this dialog. The second press of a double-click there lands
+      // on the backdrop, and closing on it would shut the dialog as it opens, so only a first press closes.
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && e.detail <= 1) onClose()
+      }}
+      onClick={(e) => e.stopPropagation()}
+    >
       <div ref={ref} className="author-dialog controller-dialog" role="dialog" aria-label={t(M.title)} data-testid="controller-props" onPointerDown={(e) => e.stopPropagation()}>
         <div className="author-head">
           <h2>{t(M.title)}</h2>
@@ -83,7 +92,12 @@ export function ControllerDialog({ store, state, controller, onClose }: { store:
             store={store}
             state={state}
             controller={controller}
-            server={<OpcUaServerSection store={store} state={state} controller={controller} />}
+            server={
+              <>
+                <OpcUaServerSection store={store} state={state} controller={controller} />
+                <MqttSection store={store} state={state} controller={controller} />
+              </>
+            }
             onConnections={() => setWiring({ plc: null })}
           />
           <NamedPlcsSection store={store} state={state} controller={controller} onConnections={(plc) => setWiring({ plc })} />

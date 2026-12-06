@@ -1,6 +1,8 @@
 // First: part code (geometry, idle Use) runs in this realm, so it locks down before anything else runs
 // (core/lockdownBoot.ts, docs/part-sandbox.md)
 import '../core/lockdownBoot'
+import { moduleKey, type ProjectModule } from '../core/project/projectModule'
+import { lazy, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import { blankScene, setNextIdSuffix } from '../core/scene/scene'
 import { DEFAULT_SIM_HZ } from '../core/types'
@@ -19,7 +21,7 @@ import {
   setLocalStream,
   setLocalWatching,
   setLocalSelection,
-  setRoomCodeGate,
+  setRoomModuleGate,
   setRoomState,
   subscribeCollab,
   subscribePeers,
@@ -32,8 +34,9 @@ import type { PackageManifest } from '../core/parts/partPackage'
 import { partSandboxActive } from '../core/parts/partSandbox'
 import { DESKTOP_SHELL } from './desktop/desktopMenuBridge'
 import { prefetchSceneAssets } from './prefetchSceneAssets'
+import { runLogEnabled } from './runLogFlag'
 import { prefetchThumbnails } from '../render/prefetch'
-import { bundledBehaviors, bundledThumbnailIds, loadBundledExamples, registerBundledPackages } from './parts/bundledExamples'
+import { bundledThumbnailIds, loadBundledExamples, registerBundledPackages } from './parts/bundledExamples'
 import { speculativeFetches } from '../render/gltf'
 import { App } from './App'
 import { AppCrashBoundary } from './components/CrashDialog'
@@ -60,6 +63,7 @@ import { EditorStore } from './store/store'
 import { liveChannel } from './live/liveChannel'
 import { followTarget, type FollowTarget } from './live/followTarget'
 import { registerRoomEntry } from './roomEntry'
+import { setRoomUnreadParts } from './project/roomUnread'
 import { claimRoom, isStoppingSharing, ownSharedProject, setRoomNameWriter, sharedDemo, sharedProjectOf, startWriteBack } from './project/sharedProject'
 import { soloUrl } from './project/roomCopy'
 import { defaultCollabUrl, linkCollabServer } from '../collab/collabServer'
@@ -87,7 +91,7 @@ followAppearance(document)
  * it), or a default building. Read as one unit, because that is what a room seed has to carry: a seed
  * that took its program from anywhere else could produce a room with a layout and no logic.
  */
-function soloDocOrDefault(): { scene: SceneJSON; stProgram: string; stScanMs: number; controller: Controller | null; stDialect?: string; simHz: SimRate; library: Set<string> } {
+function soloDocOrDefault(): { scene: SceneJSON; stProgram: string; stScanMs: number; controller: Controller | null; stDialect?: string; module?: ProjectModule; simHz: SimRate; library: Set<string> } {
   const loaded = loadStoredProject()
   return {
     scene: loaded?.scene ?? blankScene(),
@@ -95,6 +99,7 @@ function soloDocOrDefault(): { scene: SceneJSON; stProgram: string; stScanMs: nu
     stScanMs: loaded?.stScanMs ?? DEFAULT_SCAN_MS,
     controller: loaded?.controller ?? null,
     ...(loaded?.stDialect !== undefined ? { stDialect: loaded.stDialect } : {}),
+    ...(loaded?.module ? { module: loaded.module } : {}),
     simHz: loaded?.simHz ?? DEFAULT_SIM_HZ,
     // the parts this user authored or forked: they seed a room as edits, not snapshots (schema.editedPackageIds)
     library: new Set((loaded?.library ?? []).map((p) => p.id)),
@@ -124,6 +129,8 @@ initLanguage()
 
 const store = new EditorStore()
 const sim = new SimClient()
+// ?runlog (runLog.ts): its overlay is fetched only when the flag is on
+const RunLogOverlay = runLogEnabled(location.search) ? lazy(() => import('./components/RunLogOverlay').then((m) => ({ default: m.RunLogOverlay }))) : null
 // a gesture's autosave trails it by a moment (store.deferPersist): flush it before the page can go away.
 // `hidden` covers a mobile tab the OS may kill without a pagehide.
 // The working copy's row write is asynchronous, so one still in flight is also kept where a closing page can write it.
@@ -350,24 +357,26 @@ function joinLiveShare(
 /**
  * `seedHere`: this tab minted the room and enters it in place (roomEntry.ts), so it says what seeds the room. Opened
  * from a link, the seed mark a minting tab left before reloading says it instead (rooms.ts).
+ * `mayExist`: the room is one this browser shared earlier, so the server may hold it already (see the seeding below).
  */
-async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null): Promise<void> {
+async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null, mayExist = false): Promise<void> {
   // `resolved` is the ?room= value classified (rooms.ts resolveRoom) into the server doc name +
   // auth token; view-ness follows from whether we hold the edit secret, so the server enforces it too.
   const { room } = resolved
+  // the callers have said so to the user (openWithoutSandbox, the Share button); nothing of a room is read without the sandbox
+  if (!partSandboxActive()) throw new Error('the part sandbox is not on, so no shared project opens here')
   store.setCollabMode(true)
   // view-only: authoring is disabled and the bridge never writes to the doc
   if (resolved.view) store.setReadOnly(true)
   // load the collaboration stack (yjs + hocuspocus + y-indexeddb + y-codemirror) only for
   // rooms, so the solo bundle stays lean
-  const [{ connectRoom, seedIfEmpty, collabUrl }, schema, { CollabBridge }, { createStCollabExtension }, trust, demoRoom, wasShipped, roomAssets, liveShare] = await Promise.all([
+  const [{ connectRoom, seedIfEmpty, collabUrl }, schema, { CollabBridge }, { createStCollabExtension }, { ModuleGate }, demoRoom, roomAssets, liveShare] = await Promise.all([
     import('../collab/provider'),
     import('../collab/schema'),
     import('../collab/bridge'),
     import('../collab/stBinding'),
-    import('../collab/codeTrust'),
+    import('../collab/moduleTrust'),
     import('../collab/demoRoom'),
-    import('./parts/shippedBehaviors').then((m) => m.loadShippedBehaviors()),
     import('../collab/roomAssets'),
     import('../collab/liveShare'),
   ])
@@ -381,9 +390,27 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
     store.showSaveNotice(
       'This shared project is on another server',
       `This shared project is kept on ${new URL(otherServer).host}, not on the Open Industry Project's server. What you do in it goes there. If you did not expect that, close this tab.`,
+      undefined,
+      { stay: true },
     )
   }
-  const { ydoc, provider, idb, whenSynced, serverSynced } = connectRoom(resolved)
+  if (!resolved.view) {
+    // a model still on its way to the server when the tab closes leaves the room without it: ask before leaving
+    window.addEventListener('beforeunload', (e) => {
+      if (roomAssets.roomUploadsPending()) e.preventDefault()
+    })
+    roomAssets.onRoomAssetRefused((status) =>
+      store.showSaveNotice(
+        'A model did not reach the shared project',
+        `The server refused it${status === 413 ? ' because it is too large' : ''}. Other people in this shared project will not see the parts that use it.`,
+      ),
+    )
+    // the browser a room was shared from still has the project's models: it sends again any the server is missing
+    if (mayExist) roomAssets.setLocalAssetSource(() => (soloDocOrDefault().scene.packages ?? []).flatMap((p) => p.assets ?? []))
+  }
+  const { ydoc, provider, idb, whenSynced, serverSynced, whenServerSynced } = connectRoom(resolved)
+  // a part the room has and this client cannot read yet is not one that was deleted (project/roomUnread.ts)
+  setRoomUnreadParts(() => schema.unreadPackageIds(ydoc))
   // Its owner closed the room (Stop sharing, server/roomOwners.mjs): told while in it, or refused on the way in. Back to
   // the app on its own, saying why, rather than on a copy of the room this browser happens to have cached.
   const leaveClosed = (): void => {
@@ -409,11 +436,12 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
   // payload) - but only by the tab that minted the room, so opening a mistyped or stale
   // link can't upload this browser's private solo scene into a foreign room id. A viewer
   // never seeds.
-  const mintedHere = seedHere ?? consumeSeedMark(room)
-  let seededCode: string[] = []
+  const mark = consumeSeedMark(room)
+  const mintedHere = seedHere ?? mark
+  let seededModule: ProjectModule | undefined
   if (!resolved.view && (mintedHere === 'demo' || demoRoom.isDemoRoom(ydoc))) {
     // Shared from the untouched demo: the room holds the demo until someone edits it, so an editor on a build with a
-    // newer demo brings it up to date (collab/demoRoom.ts). Its packages are this app's own, so no code to note.
+    // newer demo brings it up to date (collab/demoRoom.ts).
     demoRoom.syncDemoRoom(ydoc, demoSeed(idSuffix), {
       minted: mintedHere === 'demo',
       serverSynced: serverSynced(),
@@ -422,70 +450,33 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
   } else if (!resolved.view && mintedHere === 'scene') {
     // scene and program from the same document, so a shared room can't get the layout without
     // the logic (see soloDocOrDefault)
-    const solo = soloDocOrDefault()
-    if (seedIfEmpty(ydoc, solo.scene, solo.stProgram, solo.stScanMs, solo.simHz, solo.controller, solo.stDialect, solo.library))
-      seededCode = (solo.scene.packages ?? []).map((p) => p.behavior)
+    // A room shared earlier is seeded again only if the server lost it, and only the server can say so. An empty
+    // document here may be a cache this browser dropped: seeding it would write the whole project a second time, and
+    // the two would merge when the server's copy arrived (the program twice over). So wait for the server, and leave
+    // the room unseeded if it does not answer. A room minted just now (the mark) cannot be on the server yet.
+    const known = !mayExist || mark !== null
+    if (!known && !serverSynced() && schema.partsMap(ydoc).size === 0) {
+      await Promise.race([whenServerSynced, new Promise((r) => setTimeout(r, 30000))])
+    }
+    if (known || serverSynced()) {
+      const solo = soloDocOrDefault()
+      if (seedIfEmpty(ydoc, solo.scene, solo.stProgram, solo.stScanMs, solo.simHz, solo.controller, solo.stDialect, solo.library, solo.module)) {
+        seededModule = solo.module
+      }
+    }
   }
-  // Whose part code may run here (collab/codeTrust.ts): this app's own parts, in this build or any earlier one (a
-  // room keeps a snapshot of the built-ins it places, shippedBehaviors.ts), and code this browser wrote itself,
-  // whether just now (the seed, a part authored in the room) or on an earlier visit (remembered by fingerprint).
-  // The rest of the room's code: where the realm is locked down it runs in the part sandbox (docs/part-sandbox.md),
-  // on the desktop too, whose main process also limits what an escape could reach (folder grants, endpoint consent).
-  // Where lockdown failed it waits until the user allows the room (RoomCodePrompt), which this browser then remembers.
-  const shipped = bundledBehaviors()
-  const shippedCode = new Set(shipped.values())
-  const sandboxed = partSandboxActive()
-  // Safe open: the room's foreign code is held this time even where it would run - asked for with `?nocode`, or
-  // because the last open of this room never finished (it froze or crashed the page; codeTrust.ts recovery). The
-  // sandbox confines part code but cannot stop it spinning, so this is how a room with a hostile part stays openable.
-  const safe: 'link' | 'recovered' | null = new URLSearchParams(location.search).has('nocode')
-    ? 'link'
-    : sandboxed && trust.roomOpenDidNotFinish(resolved.docName)
-      ? 'recovered'
-      : null
-  const runsByDefault = sandboxed || trust.isRoomCodeTrusted(resolved.docName)
-  const gate = new trust.PackageGate(
-    { isFirstParty: (src) => shippedCode.has(src) || wasShipped(src), sourceFor: (id) => shipped.get(id) },
-    safe ? false : runsByDefault,
-    (src) => void trust.rememberOwnCode(src),
-  )
-  for (const src of seededCode) gate.noteOwn(src)
-  for (const src of await trust.ownCodeAmong(schema.readPackages(ydoc).map((p) => p.behavior))) gate.noteOwn(src)
-  // From the moment foreign code may run until the page has shown it survives: a normal leave (pagehide) or 30 s of
-  // staying responsive clears the mark. A frozen tab that gets closed, or a crash, fires neither, so the mark stays
-  // and the next open is a safe one. Armed only when there is someone else's code to run.
-  const armRecovery = (): void => {
-    if (!sandboxed || gate.getForeign().length === 0) return
-    trust.markRoomOpening(resolved.docName, Date.now())
-    const finished = (): void => trust.roomOpenFinished(resolved.docName)
-    window.addEventListener('pagehide', finished, { once: true })
-    window.setTimeout(finished, 30000)
-  }
-  // armed whenever someone else's code is about to run: at the first review, when a peer adds more mid-session, or
-  // when the user allows a held room (the gate notifies on each of those)
-  let foreignArmed = 0
-  gate.subscribe(() => {
-    const n = gate.getForeign().length
-    if (gate.trusted && n > foreignArmed) armRecovery()
-    foreignArmed = gate.trusted ? Math.max(foreignArmed, n) : foreignArmed
-  })
-  const unsubRemember = gate.subscribe(() => {
-    if (!gate.trusted) return
-    // a sandboxed room runs its code on every normal open, so only an unsandboxed yes needs remembering
-    if (!sandboxed) trust.rememberRoomCodeTrust(resolved.docName)
-    unsubRemember()
-  })
-  setRoomCodeGate(gate, { sandboxed, docName: resolved.docName, safe })
+  // whether the room's compiled program may run here (its part code needs no such answer: docs/part-sandbox.md, "Rooms")
+  const modules = new ModuleGate(resolved.docName)
+  if (seededModule) modules.noteOwn(moduleKey(seededModule))
+  setRoomModuleGate(modules)
   // register the room's custom-part packages before materializing the scene, so custom parts resolve on the
-  // first paint; the bridge keeps them in sync thereafter. Both go through the gate: the scene embeds the
-  // packages too, and the sim runs an embedded copy when the registry lacks the id.
+  // first paint; the bridge keeps them in sync thereafter.
   // This build's own parts go first: the room holds a snapshot of every built-in part it places, and only a
   // client that already knows which ids it ships can tell that snapshot (ignored) from a fork (store
   // applyRemotePackages). The viewport's later call is a no-op re-register.
   loadBundledExamples(store)
-  // (the review notifies the gate's listeners, which arm the recovery mark before any of this code can run)
-  store.applyRemotePackages(gate.review(schema.readPackages(ydoc)), schema.editedPackageIds(ydoc))
-  store.applyRemote(gate.admitScene(schema.docToScene(ydoc)))
+  store.applyRemotePackages(schema.readPackages(ydoc), schema.editedPackageIds(ydoc))
+  store.applyRemote(schema.docToScene(ydoc))
   // the demo, entered in place, is the room's document now and no longer a preview (a room link never opens one)
   if (store.getState().demoSession) store.setState({ demoSession: false })
   // start the room scene's asset downloads now, not when the view mounts (see prefetchSceneAssets)
@@ -493,7 +484,7 @@ async function bootRoom(resolved: ResolvedRoom, seedHere: SeedKind | null = null
   // the bridge also renders peers' live drags (over awareness, off the doc) via this presence source;
   // getLocalActorName stamps this client's display name onto its shared edit-feed entries
   // and this build's stamp: an editor claims the room for it, and yields (view-only) to a newer build's claim
-  new CollabBridge(store, ydoc, { subscribe: subscribePeers, remoteDragPoses, isLocalDragging }, resolved.view, getLocalActorName, gate, __BUILD_TIME__ > 0 ? __BUILD_TIME__ : undefined)
+  new CollabBridge(store, ydoc, { subscribe: subscribePeers, remoteDragPoses, isLocalDragging }, resolved.view, getLocalActorName, __BUILD_TIME__ > 0 ? __BUILD_TIME__ : undefined, modules)
   // expose the shared ST program (Y.Text) + its CodeMirror binding to the editor panel
   const ytext = ydoc.getText(schema.ST_PROGRAM_TEXT)
   setCollabContext({ ytext, stExtension: createStCollabExtension(ytext, provider.awareness) })
@@ -578,6 +569,11 @@ function mount(): void {
   createRoot(document.getElementById('root')!).render(
     <AppCrashBoundary store={store}>
       <App store={store} sim={sim} />
+      {RunLogOverlay && (
+        <Suspense fallback={null}>
+          <RunLogOverlay store={store} sim={sim} />
+        </Suspense>
+      )}
     </AppCrashBoundary>,
   )
 
@@ -616,6 +612,8 @@ if (params.get('present') === '1') {
   store.setState({ presenting: true, presentLocked: true })
   const block = (e: KeyboardEvent): void => {
     const { presentLocked, navigating } = store.getState()
+    // the values list's filter takes typing (components/PresentValues.tsx)
+    if (e.target instanceof Element && e.target.closest('.present-values-filter')) return
     if (presentLocked && !(navigating && !e.ctrlKey && !e.metaKey && !e.altKey)) e.stopImmediatePropagation()
   }
   window.addEventListener('keydown', block, true)
@@ -652,13 +650,15 @@ async function installXREmulator(): Promise<void> {
 
 const xremu = installXREmulator()
 
-function startSolo(): void {
+/** `viewOnly`: the project opens view only. Set once it is loaded: before, the store would refuse the load, and the
+ *  boot would save the empty scene in its place. */
+function startSolo(viewOnly = false): void {
   // Share from this tab enters the room it mints without a reload (Toolbar copyShareLink, toggleLive). The solo saves
   // stand down by themselves once the store is in collab mode (store persist, the library, the folder sync).
   registerRoomEntry(async (roomUrl, seed) => {
     const url = new URL(roomUrl)
     const resolved = await resolveRoom(url.searchParams.get('room') ?? '')
-    if (!resolved) return
+    if (!resolved || !partSandboxActive()) return
     for (const p of ['scene', 'view', 'handoff']) url.searchParams.delete(p)
     history.replaceState(history.state, '', url.pathname + url.search + url.hash)
     // Held read-only until the room's document has synced and its bridge is up: an edit made in between would land in
@@ -673,6 +673,7 @@ function startSolo(): void {
   watchOtherTabs()
   const boot = (): void => {
     bootSolo()
+    if (viewOnly) store.setReadOnly(true)
     // an older multi-scene project's other scenes, parked by the boot: filed now (projectSplit.ts); the folder sync
     // waits for it (App.tsx)
     startSplitFiling(store)
@@ -736,8 +737,28 @@ function roomToOpen(): string | null {
   return shared.room
 }
 
+/**
+ * A shared project runs other people's part code, so without the part sandbox none is opened: the editor opens on its
+ * own and says why. A project of the user's own that is shared opens view only, since an edit made outside its room
+ * would be written over by the room.
+ */
+function openWithoutSandbox(): void {
+  const url = new URL(location.href)
+  for (const p of ['room', 'view', 'server']) url.searchParams.delete(p)
+  history.replaceState(history.state, '', url)
+  const mine = sharedProjectOf(currentDocumentId()) !== null
+  startSolo(mine)
+  store.showSaveNotice(
+    'Shared projects do not open here',
+    `Other people's parts run in a sandbox, which could not start in this browser.${mine ? ' Your shared project is shown as it was last saved here, view only.' : ''} Update the browser or use another one.`,
+    undefined,
+    { stay: true },
+  )
+}
+
 const room = roomToOpen()
-if (room) {
+if (room && !partSandboxActive()) openWithoutSandbox()
+else if (room) {
   void resolveRoom(room).then((resolved) => {
     // the owner of a shared project seeds its room again if the server lost it (seedIfEmpty does nothing otherwise),
     // from the project it keeps in step (project/sharedProject.ts), when that is the project this browser has open
@@ -746,7 +767,7 @@ if (room) {
     // gate render on first sync so we don't flash an empty scene before remote state loads
     // the working copy is read first: a room is seeded from it (soloDocOrDefault) and written back to it
     if (resolved) {
-      return void Promise.all([openWorkingCopy().catch(() => {}).then(() => bootRoom(resolved, seed)), xremu])
+      return void Promise.all([openWorkingCopy().catch(() => {}).then(() => bootRoom(resolved, seed, seed !== null)), xremu])
         .finally(mount)
         .catch((e: unknown) => console.error('[oip] joining the shared project failed', e))
     }
@@ -761,6 +782,8 @@ if (room) {
     store.showSaveNotice(
       'Share link not recognized',
       'This link does not name a shared project, so the editor opened on its own. Ask whoever sent it for a new link from Share.',
+      undefined,
+      { stay: true },
     )
   }).catch((e: unknown) => console.error('[oip] opening the shared project failed', e))
 } else {
@@ -770,7 +793,9 @@ if (room) {
     const url = new URL(location.href)
     url.searchParams.delete('closed')
     history.replaceState(history.state, '', url.pathname + url.search + url.hash)
-    store.showSaveNotice('That shared project was closed', 'Its owner stopped sharing it, so its links no longer open it. Ask them to share it again.')
+    store.showSaveNotice('That shared project was closed', 'Its owner stopped sharing it, so its links no longer open it. Ask them to share it again.', undefined, {
+      stay: true,
+    })
   }
   // the desktop app booted to take a browser's project (Open in Desktop App; desktopHandoff.ts asks before importing)
   const handoff = DESKTOP_SHELL ? params.get('handoff') : null

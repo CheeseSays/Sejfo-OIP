@@ -5,7 +5,7 @@
 // neighbour.
 
 import { classIds, fbDecls, identKey } from '../program'
-import { AXIS_KERNEL_OUTPUTS } from '../runtime'
+import { AXIS_KERNEL_OUTPUTS, forTypedCounters } from '../runtime'
 import type { EnumDefMap, FbDefMap, StructDefMap } from '../program'
 import type { ArrayDim, DataType, Decl, FbType, ScalarType, StructDef } from '../types'
 import { DEFAULT_STRING_LEN, isArray, isEnum, isInterface, isRef, isStruct, isUserFb } from '../types'
@@ -55,6 +55,9 @@ export interface FieldLayout {
   layout: TypeLayout
   /** a standard block's private state (a TON's start time): in the arena, but no member a program or the watch sees */
   hidden?: true
+  /** set on a standard block's hidden field that keeps an input: the input's name, which the watch shows it by (a TON's
+   *  `IN`; a counter's `CU`, kept as the edge's previous value) */
+  input?: string
   /** a whole array or struct VAR_IN_OUT: this field is the address of the caller's (a UDINT), and `ref` is what is
    *  there. It starts at the instance's own zeroed copy (the hidden field after it), as the walker's starts at a zeroed
    *  value of its own, so an unbound one reads zeros rather than whatever address 0 holds. */
@@ -100,9 +103,9 @@ export function scalarLayout(t: ScalarType, cap?: number): ScalarLayout {
       return { kind: 'scalar', scalar: t, size: 2, align: 2 }
     case 'DINT': case 'UDINT': case 'DWORD': case 'REAL':
       return { kind: 'scalar', scalar: t, size: 4, align: 4 }
-    case 'LREAL': case 'TIME': case 'DATE': case 'TOD': case 'DT':
+    case 'LREAL': case 'TIME': case 'DATE': case 'TOD': case 'DT': case 'LINT': case 'ULINT': case 'LWORD':
       return { kind: 'scalar', scalar: t, size: 8, align: 8 }
-    case 'STRING': {
+    case 'STRING': case 'WSTRING': {
       const n = cap ?? DEFAULT_STRING_LEN
       return { kind: 'scalar', scalar: t, cap: n, size: 2 + 2 * n, align: 2 }
     }
@@ -232,26 +235,37 @@ export class Layouts {
  *  `Q` then `ET`), then its private state, hidden, then the inputs it keeps for a call that leaves them out, hidden
  *  too. An input the block already keeps as an edge's previous value (a trigger's CLK, a counter's CU) has no field of
  *  its own. Placed by `record` like any struct, so the validator covers it. */
-function block(type: FbType, fields: [string, ScalarType, boolean?][]): StructLayout {
+function block(type: FbType, fields: BlockField[]): StructLayout {
   const rec = record(fields.map(([name, t]) => ({ name, layout: scalarLayout(t) })))
-  const hidden = new Set(fields.filter((f) => f[2]).map((f) => f[0]))
-  const placed = rec.fields.map((f) => (hidden.has(f.name) ? { ...f, hidden: true as const } : f))
+  const placed = rec.fields.map((f, i) => {
+    const kept = fields[i]![2]
+    return kept === undefined ? f : { ...f, hidden: true as const, ...(kept === STATE ? {} : { input: kept }) }
+  })
   return { ...rec, fields: placed, byKey: new Map(placed.map((f) => [identKey(f.name), f])), block: type }
 }
-const TIMER: [string, ScalarType, boolean?][] = [['Q', 'BOOL'], ['ET', 'TIME'], ['running', 'BOOL', true], ['start', 'LREAL', true], ['IN', 'BOOL', true], ['PT', 'TIME', true]]
+/** a field of a block: its name, its type and, for a hidden one, the input it keeps, or STATE for none */
+type BlockField = [string, ScalarType, string?]
+const STATE = ''
+const TIMER: BlockField[] = [['Q', 'BOOL'], ['ET', 'TIME'], ['running', 'BOOL', STATE], ['start', 'LREAL', STATE], ['IN', 'BOOL', 'IN'], ['PT', 'TIME', 'PT']]
 export const BLOCKS: Record<FbType, StructLayout> = {
+  // a typed counter: its plain counter's record, with CV and the kept PV of the type it names
+  ...forTypedCounters((kind, t) =>
+    kind === 'CTUD'
+      ? block(`CTUD_${t}` as FbType, [['CV', t], ['QU', 'BOOL'], ['QD', 'BOOL'], ['prevU', 'BOOL', 'CU'], ['prevD', 'BOOL', 'CD'], ['R', 'BOOL', 'R'], ['LD', 'BOOL', 'LD'], ['PV', t, 'PV']])
+      : block(`${kind}_${t}` as FbType, [['CV', t], ['Q', 'BOOL'], ['prev', 'BOOL', kind === 'CTU' ? 'CU' : 'CD'], kind === 'CTU' ? ['R', 'BOOL', 'R'] : ['LD', 'BOOL', 'LD'], ['PV', t, 'PV']]),
+  ),
   // the motion kernel: its outputs only; its plan is the host's (typed/blocks.ts keeps a channel per instance)
   AXIS_KERNEL: block('AXIS_KERNEL', Object.entries(AXIS_KERNEL_OUTPUTS)),
   TON: block('TON', TIMER),
   TOF: block('TOF', TIMER),
-  TP: block('TP', [['Q', 'BOOL'], ['ET', 'TIME'], ['prev', 'BOOL', true], ['running', 'BOOL', true], ['start', 'LREAL', true], ['PT', 'TIME', true]]),
-  R_TRIG: block('R_TRIG', [['Q', 'BOOL'], ['prev', 'BOOL', true]]),
-  F_TRIG: block('F_TRIG', [['Q', 'BOOL'], ['prev', 'BOOL', true]]),
-  CTU: block('CTU', [['CV', 'INT'], ['Q', 'BOOL'], ['prev', 'BOOL', true], ['R', 'BOOL', true], ['PV', 'INT', true]]),
-  CTD: block('CTD', [['CV', 'INT'], ['Q', 'BOOL'], ['prev', 'BOOL', true], ['LD', 'BOOL', true], ['PV', 'INT', true]]),
-  CTUD: block('CTUD', [['CV', 'INT'], ['QU', 'BOOL'], ['QD', 'BOOL'], ['prevU', 'BOOL', true], ['prevD', 'BOOL', true], ['R', 'BOOL', true], ['LD', 'BOOL', true], ['PV', 'INT', true]]),
-  SR: block('SR', [['Q1', 'BOOL'], ['S1', 'BOOL', true], ['R', 'BOOL', true]]),
-  RS: block('RS', [['Q1', 'BOOL'], ['S', 'BOOL', true], ['R1', 'BOOL', true]]),
+  TP: block('TP', [['Q', 'BOOL'], ['ET', 'TIME'], ['prev', 'BOOL', 'IN'], ['running', 'BOOL', STATE], ['start', 'LREAL', STATE], ['PT', 'TIME', 'PT']]),
+  R_TRIG: block('R_TRIG', [['Q', 'BOOL'], ['prev', 'BOOL', 'CLK']]),
+  F_TRIG: block('F_TRIG', [['Q', 'BOOL'], ['prev', 'BOOL', 'CLK']]),
+  CTU: block('CTU', [['CV', 'INT'], ['Q', 'BOOL'], ['prev', 'BOOL', 'CU'], ['R', 'BOOL', 'R'], ['PV', 'INT', 'PV']]),
+  CTD: block('CTD', [['CV', 'INT'], ['Q', 'BOOL'], ['prev', 'BOOL', 'CD'], ['LD', 'BOOL', 'LD'], ['PV', 'INT', 'PV']]),
+  CTUD: block('CTUD', [['CV', 'INT'], ['QU', 'BOOL'], ['QD', 'BOOL'], ['prevU', 'BOOL', 'CU'], ['prevD', 'BOOL', 'CD'], ['R', 'BOOL', 'R'], ['LD', 'BOOL', 'LD'], ['PV', 'INT', 'PV']]),
+  SR: block('SR', [['Q1', 'BOOL'], ['S1', 'BOOL', 'S1'], ['R', 'BOOL', 'R']]),
+  RS: block('RS', [['Q1', 'BOOL'], ['S', 'BOOL', 'S'], ['R1', 'BOOL', 'R1']]),
 }
 
 /** The name of the hidden field holding a reference VAR_IN_OUT's own copy (a character no identifier has). */
@@ -308,7 +322,8 @@ export function clearRanges(layout: TypeLayout): readonly number[] {
   return done
 }
 const clears = new WeakMap<TypeLayout, readonly number[]>()
-function holdsInstance(l: TypeLayout): boolean {
+/** does a place hold a function block instance, itself or inside it? */
+export function holdsInstance(l: TypeLayout): boolean {
   if (l.kind === 'scalar') return false
   if (l.kind === 'array') return holdsInstance(l.elem)
   return !!l.block || !!l.fb || l.fields.some((f) => holdsInstance(f.layout))

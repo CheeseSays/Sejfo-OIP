@@ -96,6 +96,10 @@ const GATES = [
     why: 'the device benchmark is how a real phone reports back (editor/bench.ts), and every way it breaks is SILENT: a camera it stops driving, a window it stops closing or an override it stops honouring all still produce a confident-looking blob. Cheap to run, and the numbers it collects decide the mobile defaults',
   },
   {
+    script: 'verify-runlog.mjs',
+    why: "the run log is how a device with no console reports a run that goes wrong on it alone (editor/runLog.ts): it found a clock an iPhone handed a WebAssembly body wrong, which no desktop browser showed. It is off unless asked for, so nothing else notices when it stops recording. Also holds ?plcengine=walker, the switch that tells the engine's fault from the program's",
+  },
+  {
     script: 'verify-idle-pose-beam.mjs',
     why: "a beam on a link a stopped pose moves (the idle preview, Use while stopped) must be drawn from where the link now stands: the stopped beam probe reruns only on a scene, cargo or registry change, so a lift's deck eye stayed drawn at the lower level. Fails without the re-probe in view.applyIdlePose",
   },
@@ -197,6 +201,10 @@ const GATES = [
     why: "the app never updates a project's parts by itself, and says when it could (docs/part-sources.md): a project holding older copies opens with a prompt counting them while it still runs its own, Review names the one the project also changed, Keep stops its question, Update all takes the app's version as the project's own stamped copy, and nothing is asked again after a reload",
   },
   {
+    script: 'verify-collab-part-updates.mjs',
+    why: "a shared project holds one set of parts (docs/part-sources.md \"Rooms\"), proven with two people against a real collab server: both are asked about older copies and keep running them, one person's Update all gives the other the app's versions and ends their question without their doing anything, and a later joiner gets the same. The question names only the part the room really changed. Checked to bite: when a room dropped a part's empty materials list, the untouched Belt Conveyor was named as changed too. Runs its own collab server on a free port",
+  },
+  {
     script: 'verify-collab-room-assets.mjs',
     why: "a part's embedded model travels through a room by hash (docs/part-sources.md \"Rooms\"): an editor's bytes land in the collab server's asset store named by their SHA-256, the stored room carries the hash and not the base64, a viewer joining cold gets the exact bytes back, and a viewer uploads nothing. Runs its own collab server (server/index.mjs) on a free port with its own db and asset folder",
   },
@@ -233,6 +241,14 @@ const GATES = [
     why: "a USD model imports through a rig node's Import model..., as one file or as its folder: the USD reader (@huggingface/usd-web-viewer, 2.3 MB of wasm in its own worker) loads only when a model is converted, and the node becomes an embedded GLB with composition honoured (a payload, a reference, a variant, an override from the stronger layer, centimetres and Z up) and one mesh per material. A lone root layer whose payload is elsewhere imports nothing and says to pick the folder. The model is written by the gate itself, first-party.",
   },
   {
+    script: 'verify-urdf-import.mjs',
+    why: "a URDF robot folder imports through Import part > A robot (unzipped folder)... as a new posable part: a rig link per URDF link and a joint per moving joint with its limits, one GLB node per drawn link, meshes found by package:// and relative paths and read in their own units and up axis (a binary STL in millimetres, a COLLADA file in centimetres and Z up), and the rendered links standing where URDF puts them, Z up turned to Y up. A lone .urdf imports its primitives and names the meshes it lacks. A .zip of the folder picked as one file, and the folder dropped on the Parts dock, import the same robot. A xacro description is expanded first: one in two ROS packages, whose model argument names none by default, asks which model (from its YAML folders) and imports the picked one through its macro, its $(find) include and its YAML; a missing include is named. A mimicking joint becomes a joint `mimic`, each <collision> a hidden collider link, and a box dropped on the running robot's base rests on its collider. The robot is written by the gate itself",
+  },
+  {
+    script: 'verify-urdf-robot-cell.mjs',
+    why: "an imported URDF arm runs a pick-and-place cell from end to end, built the way an agent builds one: the import idles in a ready pose (tool straight down in front of the base, elbow up) that is also its Home, solve_robot_pose teaches the pick and the place by position from it with every pose reached tool down and elbow up, and one job run by the PLC ships the boxes, three in 70 s under run_test and in the live run. The arm is written by the gate itself",
+  },
+  {
     script: 'verify-split-pieces.mjs',
     why: "the Part Editor's Split into pieces (editor/rigSplit.ts): each node of an imported model is drawn by one link, the nearest that keeps it (core/glbBox.ts drawnElsewhere). Read from the rendered part: a split piece is drawn once and stays in place, a piece split from inside another is not drawn twice, a joint with a centred pivot moves nothing at rest, and deleting or merging a piece gives it back to the model. The model is written by the gate itself",
   },
@@ -263,6 +279,10 @@ const GATES = [
   {
     script: 'verify-cue-over-bundles.mjs',
     why: "a translucent CUE (the spawner/despawner marker) must tint what is behind it, not be painted over by it. It is transparent + depthWrite:false on purpose, so it is the one draw that cannot defend itself against a LATER one - and three executes render bundles at the END of the pass in scene-child order, which makes the mount order of two bundle groups a DRAW order. The instance pool's merged hardware was mounted after view.partsGroup and punched straight through every marker, alternating with the frames a structural change rendered unbundled while the scene loaded. Parity against ?nobundle, shot only once the pool has actually merged (an earlier shot passes whatever the order is)",
+  },
+  {
+    script: 'verify-cargo-glass.mjs',
+    why: 'see-through cargo (a clear bottle) is drawn over the bundled belt behind it, and the belt shows through: parity against ?nobundle, stopped and running. In the main pass the bundles painted over it, and made to write depth it erased the belt',
   },
   {
     script: 'verify-bundle-camera-integrity.mjs',
@@ -329,12 +349,8 @@ const GATES = [
     why: 'the RELOAD path: on a persistent profile the second load has a WARM Dawn pipeline cache, so the cover lifts ~2.5s sooner and lands inside the load tail - zero uncaptured GPU errors and no black viewport there. Every other gate in this fleet runs a fresh profile and is therefore always COLD, which is how a freed shared geometry blanked ~73% of the canvas on every real reload with the whole fleet green (SKIPs without WebGPU)',
   },
   {
-    script: 'verify-agv-lane-pick.mjs',
-    why: 'a truck picks a staged load by putting its BLADES IN THE PALLET: no blade is ever under a staging lane\'s deck while inside its footprint, and the blade runs right THROUGH the fork pockets rather than reaching for the load from short of it. Both halves matter - a truck must never raise its forks from the floor to deck height with a metre of blade inside the roller bed, and a truck that lines up short still clears the conveyor and still gets the load, because the grab volume reaches',
-  },
-  {
     script: 'verify-agv-rack-putaway.mjs',
-    why: 'the demo trucks PUT loads away on the rack rather than drop them: each load comes to rest on the bottom shelf slab, centred in a free bay, stack intact, with the racked stock and the first delivery untouched by the second, which goes in beside it (~5 min - it watches the rack truck through two real deliveries)',
+    why: 'the demo trucks PUT loads away on the rack rather than drop them: each load comes to rest on the bottom shelf slab, centred in a free bay, stack intact, with the racked stock and the first delivery untouched by the second, which goes in beside it (~4 min - it watches the rack truck through two real deliveries). Each pick is checked on the way: no blade is ever under the deck of a staging lane while inside its footprint, and the blades run right THROUGH the fork pockets, since a truck that lines up short still gets the load (the grab volume reaches)',
   },
   {
     script: 'verify-no-spawn-before-attach.mjs',
@@ -521,15 +537,23 @@ const GATES = [
   },
   {
     script: 'verify-collab-code-trust.mjs',
-    why: "the part sandbox end to end (docs/part-sandbox.md): a room hands everyone its custom parts' code, so a stranger's part must RUN (its display plate says so) while its classic escape stays inside, on the main thread AND the sim worker, for an editor and a view-link viewer alike; and Block must hold the code after a reload, Allow must undo it. Every unit test of the sandbox runs in node - this is the only proof the real page and worker lock down and that a real collab server's packages go through the gate. Stands up its own collab server",
+    why: "the part sandbox end to end (docs/part-sandbox.md): a room hands everyone its custom parts' code, so a stranger's part must RUN (its display plate says so) while its classic escape stays inside, on the main thread AND the sim worker, for an editor and a view-link viewer alike; and a page without the sandbox must open no room at all and say so. Every unit test of the sandbox runs in node - this is the only proof the real page and worker lock down. Stands up its own collab server",
   },
   {
     script: 'verify-plc-force.mjs',
     why: "a force is a run's state that changes what the line does without changing anything anyone saved, so a force that silently fails to hold, or outlives Stop, makes a commissioning session lie: this checks, in the real page and worker, that a forced variable holds against the program that writes it, that a write to it changes the held value, that the toolbar counts forces and releases them, that Stop releases them, that the rungs mark a forced contact (a badge drawn whole even beside the rail) and clear the mark on release, that the rungs' and the code's right-click menus force and release the operand under the pointer, that a device's tags, the Inspector's tag fields, the Scene tree and the Devices list force or mark the variable a part names, and that none of it is an edit of the project. plc.test.ts proves the hold; only a browser proves the path from the dock to the worker and back",
   },
   {
+    script: 'verify-plc-thread.mjs',
+    why: "the program scans on a worker of its own, beside the physics (src/sim/plcThread.ts), and the two workers talk through shared memory and two flags, which no unit test has: plcThread.test.ts holds the hand-over to what one worker does with both ends on one thread. This runs a program both ways in the real page and checks that it scans over there, that a part and the program reach each other across it, that a step is scanned for once (a frame's copy of the watch table once made the next step scan twice), that a force and a fault cross with the fault's message and place, and that Stop and a second run leave nothing behind",
+  },
+  {
     script: 'guide-opcua.mjs',
     why: "a published guide (/guides/opcua/) is a promise made in the app's own words, and nothing else reads those words: every label, default and status line the page quotes is looked up on the page and then found in the running desktop shell, and a real OPC UA client (node-opcua) does what the page tells a SCADA to do until the PLC stops the box at the sensor. Rewording the dialog, an Inspector label or a status line fails on the sentence that stopped matching, which is the moment to fix the page AND retake its pictures (`node e2e/guide-opcua.mjs --images`); it also fails a picture the page shows but that is missing or no longer the size its tag says. One of three guides that can be a gate (with guide-s7 and guide-ads): the Modbus one needs a real OpenPLC. Launches the dev Electron shell and needs port 4843 free",
+  },
+  {
+    script: 'guide-mqtt.mjs',
+    why: "the MQTT guide (/guides/mqtt/) followed the same way, against a Mosquitto broker started with the page's own command and then the page's own configuration file, with the page's mosquitto_sub and mosquitto_pub command lines as the other clients: the Broker and Topic defaults, the status line, the five lines a late subscriber gets, one message that runs the belt until the box stops at the eye, the write that is refused and why, running, stopped and offline, and a browser tab on the WebSocket listener. It is the only gate over the publisher's two transports in the real app (the shell's socket and a tab's WebSocket), and its quotes are the lines a reader with no broker or the wrong port actually sees. Retake its pictures with `node e2e/guide-mqtt.mjs --images`. Launches the dev Electron shell and needs Mosquitto on the machine: without one it prints SKIP",
   },
   {
     script: 'guide-s7.mjs',
@@ -538,6 +562,14 @@ const GATES = [
   {
     script: 'guide-ads.mjs',
     why: "the ADS guide (/guides/ads/) as far as it can be followed without vendor software: step 1's scene, each row of its wiring table typed into the Inspector field the page names, and its picture the size its tag says. The connection itself needs the reader's TwinCAT router, which this project never runs. Retake its picture with `node e2e/guide-ads.mjs --images`. Launches the dev Electron shell",
+  },
+  {
+    script: 'guide-part-model.mjs',
+    why: "the first part guide (/guides/part-model/) followed the same way with the example model it offers for download (public/guides/blade-stop.glb, the built-in Blade Stop's model in metres): Import part > A model..., the Inspector's fit message, the body and collider nodes, the pieces and size the page names, Name and Category, ‹ Scene, a roller conveyor and the part dragged in and mounted from the page's table with the blade under the rollers, and a file that is not a model refused in the page's words. It also holds the view framed on the model after the import. Retake its pictures with `node e2e/guide-part-model.mjs --images`. Launches the dev Electron shell",
+  },
+  {
+    script: 'guide-part-product.mjs',
+    why: "the other three part guides, each starting where the one before ends, so this one script follows all four pages in turn (the first and the next two replayed against their own pages, e2e/_partGuide.mjs): the blade split out with Split into pieces, a prismatic joint driven by Two positions, Command wired and the page's program running the blade every 2 s at the stroke time; At A and At B reported to the program, with the ! and ✓ marks the page describes, and a stroke slower than the program allows latching BladeFault; then a hidden box under the blade that covers it as drawn, a box held against the raised blade for 3 s of simulated time by the page's program and photo eye, and released. Retake pictures with `node e2e/guide-part-<slug>.mjs --images`. Launches the dev Electron shell",
   },
   {
     script: 'verify-repo-self-contained.mjs',

@@ -149,6 +149,34 @@ export function renderPlcPage(m) {
   const description =
     'What the Open Industry Project PLC engine accepts in IEC 61131-3 Structured Text and Ladder Diagram, generated from the engine, and the outside tools that check it.'
 
+  const site = 'https://www.openindustryproject.org'
+  const structuredData = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'TechArticle',
+        '@id': `${m.language.page}#article`,
+        headline: 'PLC language reference',
+        description,
+        url: m.language.page,
+        mainEntityOfPage: m.language.page,
+        image: `${site}/og-image.jpg`,
+        inLanguage: 'en',
+        isPartOf: { '@id': `${site}/#website` },
+        author: { '@id': `${site}/#org` },
+        publisher: { '@id': `${site}/#org` },
+      },
+      {
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          { '@type': 'ListItem', position: 1, name: 'Home', item: `${site}/` },
+          { '@type': 'ListItem', position: 2, name: 'PLC language reference', item: m.language.page },
+        ],
+      },
+    ],
+  }
+  const ldJson = JSON.stringify(structuredData, null, 2).replace(/^/gm, '    ')
+
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -164,6 +192,10 @@ export function renderPlcPage(m) {
     <meta name="description" content="${esc(description)}" />
     <meta name="keywords" content="IEC 61131-3, Structured Text, Ladder Diagram, PLC portability, MATIEC, PLCopen, conformance" />
     <link rel="canonical" href="${esc(m.language.page)}" />
+
+    <script type="application/ld+json">
+${ldJson}
+    </script>
 
     <meta property="og:type" content="article" />
     <meta property="og:site_name" content="Open Industry Project" />
@@ -299,7 +331,7 @@ export function renderPlcPage(m) {
         <a class="nav-logo" href="/" aria-label="Open Industry Project home"><img src="/oip-logo.svg" alt="Open Industry Project" /></a>
         <nav class="nav-links" aria-label="Site">
           <a href="/plc/" aria-current="page">PLC reference</a>
-          <a href="/guides/">Connection guides</a>
+          <a href="/guides/">Guides</a>
           <a href="https://github.com/Open-Industry-Project/Open-Industry-Project" target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>
         <a class="btn btn-sm" href="/app/">Open the editor</a>
@@ -351,7 +383,7 @@ export function renderPlcPage(m) {
             <h3>Not claimed</h3>
             <ul>
               <li>Compliance. There is no statement against the standard's feature tables and no PLCopen certification.</li>
-              <li>Completeness. Event tasks, 64-bit types, WSTRING and the other gaps in section 4 are missing.</li>
+              <li>Completeness. Event tasks, the 64-bit time and date types and the other gaps in section 4 are missing.</li>
               <li>Function Block Diagram, Sequential Function Chart and Instruction List. Only Structured Text and Ladder Diagram are read.</li>
               <li>Vendor extensions. IEC text is read as written, and vendor extensions are not translated.</li>
               <li>All of 3rd-edition object orientation: function blocks take METHOD, EXTENDS and INTERFACE, and variables take REF_TO, but there is no CLASS or NAMESPACE.</li>
@@ -365,8 +397,9 @@ export function renderPlcPage(m) {
       <div class="wrap">
         <h2>2. Structured Text</h2>
         <p class="sub">
-          The types, blocks, functions and keywords below are the engine's own tables. Each example compiled while this
-          page was built.
+          The types, blocks, functions and reserved words below are the engine's own tables. Words the parser reads only
+          where they can stand, such as PROGRAM, METHOD, REF_TO and AT, are not reserved and are shown in the examples.
+          Each example compiled while this page was built.
         </p>
         <dl class="vocab">
           <dt>Types</dt>
@@ -375,7 +408,7 @@ export function renderPlcPage(m) {
           <dd>${chips(m.functionBlocks)}</dd>
           <dt>Functions</dt>
           <dd>${chips(m.functions.named)}<p class="sub" style="margin:0">Plus the ${esc(m.functions.conversions.pattern)} conversion family over those types.</p></dd>
-          <dt>Keywords</dt>
+          <dt>Reserved words</dt>
           <dd>${chips(m.keywords)}</dd>
         </dl>
         ${cards(pick(iec, 'supported'))}
@@ -468,11 +501,12 @@ export function renderPlcPage(m) {
         <h2>8. Outside checks</h2>
         <p class="sub">
           Tests written alongside the engine can only show that it agrees with itself, so the test corpus is also run
-          through tools this project did not write. Each is pinned to an exact version, so a result can be reproduced.
+          through tools this project did not write. Each compiler and editor is pinned to an exact version, so a result
+          can be reproduced.
           These checks have found real defects in the engine, such as timers running a scan early and programs accepted
           here that no real compiler would build. Each was fixed and is kept as a test case.
         </p>
-        <h3>On every push</h3>
+        <h3>On every push that touches the engine</h3>
         ${oraclePanels(ci)}
         <p class="body">
           The corpus samples the subset rather than covering it. A real IEC compiler has built and run
@@ -514,7 +548,7 @@ export function renderPlcPage(m) {
             <ul>
               <li>A spec-legal <span class="fmt" translate="no">.st</span> file. The CONFIGURATION, RESOURCE and PROGRAM wrappers are removed, and the TASK interval becomes the scan time (this page's test file came in at ${esc(String(m.portability.import[0].scanMsFromSample))} ms).</li>
               <li>A PLCopen TC6 project, as IEC tools export it. A ladder body comes in as ladder, rung for rung.</li>
-              <li>Anything the subset cannot hold is named in a note, never dropped. An incomplete address such as AT %I*, which only a VAR_CONFIG could complete, comes back with a note asking for the full address. A memory address such as AT %MW0 crosses as written. A rung the engine cannot draw (a bridge, for example), or a body in FBD, SFC or IL, leaves that POU out with a note saying why.</li>
+              <li>Anything the subset cannot hold is named in a note, never dropped. An incomplete address such as AT %I*, which a target completes in its I/O configuration, comes in as a plain variable with a note saying so: wire a part to it by name. A memory address such as AT %MW0 crosses as written. A rung the engine cannot draw (a bridge, for example), or a body in FBD, SFC or IL, leaves that POU out with a note saying why.</li>
             </ul>
           </div>
         </div>
@@ -559,7 +593,7 @@ export function renderPlcPage(m) {
             <ul>
               <li><a href="/app/">Launch the simulator</a></li>
               <li><a href="/app/?scene=demo">See a PLC-driven line run</a></li>
-              <li><a href="/guides/">Connection guides</a></li>
+              <li><a href="/guides/">Guides</a></li>
               <li><a href="/">Back to the front page</a></li>
             </ul>
           </div>

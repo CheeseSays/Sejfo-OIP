@@ -46,7 +46,7 @@ export type ConveyorEntry =
   // tangent {x: along-belt horizontal, y: vertical}: when present, a behavior-driven belt recomputes vx/vy/vz
   // each tick from its commanded speed × this tangent (rotated by the part's forward), so cargo is carried up
   // an incline run rather than pushed flat. Absent ⇒ vx/vy/vz are used directly (a flat deck / static belt).
-  // `friction` (optional) is the facet's own surface friction, for a merged deck whose members grip differently: the
+  // `friction` (optional) is the facet's own surface friction, for a body whose facets grip differently: the
   // contact listener combines it with the cargo's in place of the body's. Absent ⇒ the body's friction applies.
   | { kind: 'linear'; vx: number; vy: number; vz: number; tan?: { x: number; y: number }; friction?: number }
   | { kind: 'arc'; cx: number; cz: number; omega: number; friction?: number }
@@ -61,6 +61,9 @@ export type ConveyorEntry =
 export interface ConveyorSubShape extends CollisionShape {
   /** world-space surface velocity for cargo on this facet, or null for plain collision */
   entry: ConveyorEntry | null
+  /** the direction cargo travels along this facet, part-local, where the pose does not say (a hull under an
+   *  identity pose: a curve's wedge). See {@link runningSurfaceFlow}. */
+  flow?: Vec3
 }
 
 /** max arc-segment angle when tessellating a curved deck into chord facets */
@@ -119,32 +122,6 @@ export function beltDeckSubsLocal(segments: readonly BeltSegmentSpec[], height: 
 }
 
 /**
- * Lift a part-local deck facet into world space, for a merged multi-belt compound
- * built at the origin. Position applies the part's +Y yaw + translation (the same
- * mapping as rotateXZ and the body's sRotation), orientation pre-multiplies the
- * part-yaw quaternion onto the facet quat. The facet's surface-velocity entry is
- * already world-space (forwardXZ-baked), so it carries through unchanged. For a
- * hull facet (lz=0, identity quat) this places its part-local points at the part
- * pose, identical to building the body at that pose.
- */
-export function worldSub(s: ConveyorSubShape, part: PartInstance): ConveyorSubShape {
-  const [px, py, pz] = part.position
-  const sy = Math.sin(part.rotationY / 2)
-  const cy = Math.cos(part.rotationY / 2)
-  const r = rotateXZ(s.lx, s.lz, part.rotationY) // same planar mapping as the body's sRotation
-  return {
-    ...s,
-    lx: px + r.x,
-    ly: py + s.ly,
-    lz: pz + r.z,
-    qx: cy * s.qx + sy * s.qz,
-    qy: cy * s.qy + sy * s.qw,
-    qz: cy * s.qz - sy * s.qx,
-    qw: cy * s.qw - sy * s.qy,
-  }
-}
-
-/**
  * Curved-conveyor deck facets in the SDK arc convention: the mirror of {@link curvedDeckSubsParams} for an SDK
  * curved conveyor (a `function`-geometry custom part whose sweep param declares an `arc` handle). The built-in
  * curve sweeps from local +Z toward +X (curvePointLocal); the SDK curve enters at local +X and sweeps toward −Z:
@@ -169,7 +146,6 @@ export function sdkCurvedDeckSubs(
   const sweep = sweepDeg * DEG
   const segs = Math.max(1, Math.ceil(sweepDeg / MAX_SEGMENT_DEG))
   const dt = sweep / segs
-  const chord = 2 * r * Math.sin(dt / 2)
   const entry: ConveyorEntry = { kind: 'arc', cx: worldX, cz: worldZ, omega: speed / r }
   // SDK arc point: entry at local +X (t=0), sweeping toward −Z.
   const P = (t: number): { x: number; z: number } => ({ x: r * Math.cos(t), z: -r * Math.sin(t) })
@@ -179,15 +155,26 @@ export function sdkCurvedDeckSubs(
     return { qy: Math.sin(th / 2), qw: Math.cos(th / 2) }
   }
   const subs: ConveyorSubShape[] = []
+  // Each facet is a wedge between two radial lines, so neighbouring wedges share the corners of the line between
+  // them, and the first and last share theirs with the end stubs. The engine drops the contact a carton's edge
+  // makes with an edge inside one body only where the two faces share that edge's corners (enhanced internal edge
+  // removal). As boxes laid along the chords, the facets overlapped at the inside of the turn and shared none: a
+  // carton hopped up to 1.0 mm and dipped up to 1.7 mm at each. The wedge's outer edge is a chord, inside the arc
+  // by at most its sagitta (6 mm at a 1.6 m radius).
+  const ri = r - width / 2
+  const ro = r + width / 2
   for (let i = 0; i < segs; i++) {
-    const a = P(i * dt)
-    const b = P((i + 1) * dt)
-    const q = yawFor(b.x - a.x, b.z - a.z)
-    subs.push({
-      box: { hx: chord / 2 + 0.01, hy: CONVEYOR_BODY_THICKNESS / 2, hz: width / 2 },
-      lx: (a.x + b.x) / 2, ly: -CONVEYOR_BODY_THICKNESS / 2, lz: (a.z + b.z) / 2,
-      qx: 0, qy: q.qy, qz: 0, qw: q.qw, entry,
-    })
+    const hull: Vec3[] = []
+    for (const t of [i * dt, (i + 1) * dt]) {
+      const c = Math.cos(t)
+      const sn = Math.sin(t)
+      for (const rad of [ri, ro]) {
+        hull.push({ x: rad * c, y: 0, z: -rad * sn })
+        hull.push({ x: rad * c, y: -CONVEYOR_BODY_THICKNESS, z: -rad * sn })
+      }
+    }
+    const tm = (i + 0.5) * dt
+    subs.push({ hull, lx: 0, ly: 0, lz: 0, qx: 0, qy: 0, qz: 0, qw: 1, entry, flow: { x: -Math.sin(tm), y: 0, z: -Math.cos(tm) } })
   }
   // lead-in/out collision stubs mirror the built-in curved deck (curvedDeckSubsParams): a uniform ARC_END_EXT
   // ramp on both families (belt and roller), so cargo carries smoothly onto/off the arc. (Only the snap ends
@@ -220,13 +207,13 @@ export function sdkCurvedDeckSubs(
   return subs
 }
 
-/** Part-local deck facets for any mergeable conveyor type; [] for the rest. */
+/** Part-local deck facets for a belt or a curve; [] for the rest. */
 export function conveyorDeckSubs(part: PartInstance): ConveyorSubShape[] {
   const bed = bedOf(part)
   if (bed === null) return []
   switch (bed.kind) {
     case 'path':
-      // a belt merges into a butted cluster: its facets carry tan, driven each tick by the part's behavior
+      // a belt: its facets carry tan, driven each tick by the part's behavior
       return beltDeckSubsLocal(bed.view.segments, bed.view.height, bed.view.width)
     case 'arc': {
       // arc chord + stub facets, so it collides and carries cargo around the sweep (its behavior re-drives the arc
@@ -342,28 +329,43 @@ function rotateByQuat(p: Vec3, qx: number, qy: number, qz: number, qw: number): 
  * Every conveying facet is authored top-up, so this is derivable rather than authored. The sim
  * hands it to the contact listener to gate which contacts a facet conveys: surface velocity
  * belongs to the running surface, not to the whole solid, so cargo that hits a deck's flank is
- * walled instead of dragged along the flow. The frame the pose sits in is the body's, for both
- * conveyor paths - a lone part's facets are part-local within a body carrying the part's pose,
- * and a merged cluster's are lifted to world within a body built at the origin - so the result is
- * body-local either way, which is what the listener rotates by the body's orientation.
+ * walled instead of dragged along the flow. The frame the pose sits in is the body's: a part's facets are
+ * part-local within a body carrying the part's pose, so the result is body-local, which is what the listener
+ * rotates by the body's orientation.
+ *
+ * A bend prism is a hull of part-local points under an identity pose, so its pose says nothing of its slope. Its
+ * normal comes from its own tangent. Read as world up, each prism of a bend was up to the bend's angle out, and the
+ * seam-edge gate took the support a carton had from it for a contact leaning off the surface: a carton lost 21 to
+ * 38% of its speed for a step where a belt turned up 10 degrees.
  */
 export function runningSurfaceNormal(sub: CollisionShape): Vec3 {
+  const tan = hullTangent(sub)
+  if (tan) return { x: -tan.y, y: tan.x, z: 0 }
   return rotateByQuat({ x: 0, y: 1, z: 0 }, sub.qx, sub.qy, sub.qz, sub.qw)
+}
+
+/** a hull facet's tangent along the flow (a belt's bend prism), part-local; null for a box, whose pose carries it */
+function hullTangent(sub: CollisionShape): { x: number; y: number } | null {
+  const entry = (sub as Partial<ConveyorSubShape>).entry
+  return sub.hull && entry?.kind === 'linear' && entry.tan ? entry.tan : null
 }
 
 /**
  * The direction cargo travels along this facet, in the same frame as {@link runningSurfaceNormal}.
  *
  * Local +X, by the same convention that makes local +Y up: a belt run box is built with its length
- * on x and rolled about z to incline, a curve's chord facets take "yaw derived from the chord
- * direction so the box's local +X follows the flow" (sdkCurvedDeckSubs), and a bend prism extrudes
- * across z. Sign does not matter - every consumer compares |dot| - so a reversed belt needs nothing.
+ * on x and rolled about z to incline. A belt's bend prism and a curve's wedge are hulls under an identity
+ * pose, and give their own (the prism's tangent, the wedge's `flow`). Sign does not matter - every consumer compares |dot| - so a reversed belt needs nothing.
  *
  * Paired with the normal this tells the contact listener which face a contact is on, which is what
  * lets a deck be one body: a face perpendicular to both is a side wall, and must keep its collision
  * however shallow the contact, where the ghost gates would otherwise drop it as a leading-edge ram.
  */
 export function runningSurfaceFlow(sub: CollisionShape): Vec3 {
+  const flow = (sub as Partial<ConveyorSubShape>).flow
+  if (flow) return flow
+  const tan = hullTangent(sub)
+  if (tan) return { x: tan.x, y: tan.y, z: 0 }
   return rotateByQuat({ x: 1, y: 0, z: 0 }, sub.qx, sub.qy, sub.qz, sub.qw)
 }
 

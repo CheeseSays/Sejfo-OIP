@@ -320,6 +320,56 @@ contextBridge.exposeInMainWorld('oipAgent', {
   },
 })
 
+// The files a compiled program was loaded from, looked at for a new build (moduleWatch.cjs). The page gives the files
+// themselves, and only Electron says where they are. src/editor/program/moduleFile.ts is the typed twin.
+contextBridge.exposeInMainWorld('oipModuleWatch', {
+  watch: (wasm, manifest) => ipcRenderer.send('module:watch', { wasm: webUtils.getPathForFile(wasm), json: webUtils.getPathForFile(manifest) }),
+  unwatch: () => ipcRenderer.send('module:unwatch'),
+  onChange: (cb) => {
+    const listener = (_event, pair) => cb(pair)
+    ipcRenderer.on('module:changed', listener)
+    return () => ipcRenderer.removeListener('module:changed', listener)
+  },
+})
+
+// The live link (liveLink.cjs, docs/live-link.md): what is running, for another program on this computer to watch.
+// src/editor/links/liveLink.ts is the typed twin.
+contextBridge.exposeInMainWorld('oipLiveLink', {
+  attach: () => ipcRenderer.send('livelink:attach'),
+  detach: () => ipcRenderer.send('livelink:detach'),
+  program: (p) => ipcRenderer.send('livelink:program', p),
+  state: (s) => ipcRenderer.send('livelink:state', s),
+  values: (m) => ipcRenderer.send('livelink:values', m),
+  /** @param {(want: {all: boolean, names: string[]} | null) => void} cb @returns {() => void} unsubscribe */
+  onWant: (cb) => {
+    const listener = (_event, want) => cb(want)
+    ipcRenderer.on('livelink:want', listener)
+    return () => ipcRenderer.removeListener('livelink:want', listener)
+  },
+  /** @param {(ask: {n: number, what: string, data?: unknown}) => void} cb @returns {() => void} unsubscribe */
+  onAsk: (cb) => {
+    const listener = (_event, ask) => cb(ask)
+    ipcRenderer.on('livelink:ask', listener)
+    return () => ipcRenderer.removeListener('livelink:ask', listener)
+  },
+  answer: (m) => ipcRenderer.send('livelink:answer', m),
+  /** Settings > Live link. @returns {Promise<{enabled: boolean, url: string, token: string, allowed: object}>} */
+  linkState: () => ipcRenderer.invoke('livelink:linkState'),
+  /** Turn it on (main asks the person first) or off. @param {boolean} on */
+  setLink: (on) => ipcRenderer.invoke('livelink:setLink', on === true),
+  newToken: () => ipcRenderer.invoke('livelink:newToken'),
+  /** Forget a paired program: its token stops working. @param {string} id as linkState's clients give it */
+  removeClient: (id) => ipcRenderer.invoke('livelink:removeClient', String(id)),
+  forgetRefused: (origin) => ipcRenderer.invoke('livelink:forgetRefused', String(origin)),
+  /** Let clients do one thing (main asks the person first), or stop letting them. @param {'write' | 'force' | 'control' | 'load'} what @param {boolean} on */
+  setAllowed: (what, on) => ipcRenderer.invoke('livelink:setAllowed', what, on === true),
+  onLinkChange: (cb) => {
+    const listener = (_event, s) => cb(s)
+    ipcRenderer.on('livelink:linkChanged', listener)
+    return () => ipcRenderer.removeListener('livelink:linkChanged', listener)
+  },
+})
+
 // The native application menu (main.cjs buildMenu) can't reach the editor store directly, so its
 // app-level items (New / Open / Save / Undo / Run / …) send a `menu:command` string the renderer
 // dispatches. Kept on its own `oipMenu` surface so it stays orthogonal to the parts bridge above.

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { describeFault, faultActive, FaultInjector, formatTrace, operandProbeKey, probePartErrors, TestEvaluator, probeKey, TraceRecorder, validateTestSpec } from './projectTest'
-import type { ResolvedFault, TestCheck, TestValue } from './projectTest'
+import type { ResolvedFault, SampleValue, TestCheck, TestValue } from './projectTest'
 
 /** Run a check against a scripted timeline of {time → tags} samples, return its single result. */
-function evalCheck(check: TestCheck, duration: number, timeline: [number, Record<string, TestValue>][]) {
+function evalCheck(check: TestCheck, duration: number, timeline: [number, Record<string, SampleValue>][]) {
   const ev = new TestEvaluator({ duration, checks: [check] })
   for (const [t, tags] of timeline) ev.sample(t, tags)
   return ev.finalize().checks[0]!
@@ -41,6 +41,55 @@ describe('validateTestSpec', () => {
   it('rejects a malformed input entry', () => {
     const res = validateTestSpec({ duration: 5, inputs: [{ at: 0, tag: '', value: 'nope' }], checks: [{ at: 1, tag: 'x', equals: 1 }] })
     expect(res.ok).toBe(false)
+  })
+})
+
+describe('validateTestSpec - what would run a different test than the one written', () => {
+  const errorsOf = (spec: Record<string, unknown>): string[] => {
+    const res = validateTestSpec({ duration: 20, checks: [{ at: 1, tag: 'x', equals: true }], ...spec })
+    return res.ok ? [] : res.errors
+  }
+  const zone = { min: [0, 0, 0], max: [1, 1, 1] }
+
+  it('refuses a key the format does not have, at every level', () => {
+    expect(errorsOf({ checks: [{ tag: 'Done', eventually: true, untill: 10, equals: true }] }).join()).toContain('checks[0].untill is not a key here')
+    expect(errorsOf({ input: [{ at: 0, tag: 'Start', value: true }] }).join()).toContain('input is not a key of a test')
+    expect(errorsOf({ inputs: [{ at: 0, tag: 'Start', value: true, hold: 2 }] }).join()).toContain('inputs[0].hold is not a key here')
+    expect(errorsOf({ faults: [{ at: 1, kind: 'actuatorDead', part: 'm1', untill: 3 }] }).join()).toContain('faults[0].untill is not a key here')
+    // a filter one level too high would count all the cargo in the scene
+    expect(errorsOf({ checks: [{ at: 1, probe: { count: {}, zone }, max: 3 }] }).join()).toContain('checks[0].probe.zone is not a key here')
+    expect(errorsOf({ checks: [{ at: 1, probe: { pose: { part: 'agv', axis: 'x', frame: 'world' } }, max: 3 }] }).join()).toContain('probe.pose.frame is not a key here')
+  })
+
+  it('accepts every key the format has', () => {
+    expect(
+      errorsOf({
+        name: 't',
+        scanMs: 10,
+        scene: 'main',
+        inputs: [{ at: 0, tag: 'Start', value: true }],
+        faults: [{ at: 1, until: 2, kind: 'commsLoss', part: 'pe1', inputs: 'hold', outputs: 'off', statusTag: 'Lost' }],
+        checks: [
+          { tag: 'a', always: true, from: 1, until: 5, near: 2, tolerance: 0.1 },
+          { tag: 'b', eventually: true, within: 5, notEquals: 0 },
+          { probe: { square: { zone, heading: 90 } }, always: true, min: 0, max: 5 },
+        ],
+      }),
+    ).toEqual([])
+  })
+
+  it('refuses an input or a fault that starts at or after the end of the run', () => {
+    expect(errorsOf({ inputs: [{ at: 25, tag: 'Start', value: true }] }).join()).toContain('inputs[0].at (25s) is not before the end of the run')
+    expect(errorsOf({ inputs: [{ at: 20, tag: 'Start', value: true }] }).join()).toContain('inputs[0].at')
+    expect(errorsOf({ faults: [{ at: 25, kind: 'jam', zone }] }).join()).toContain('faults[0].at (25s) is not before the end of the run')
+    expect(errorsOf({ inputs: [{ at: 19.9, tag: 'Start', value: true }], faults: [{ at: 19, until: 30, kind: 'jam', zone }] })).toEqual([])
+  })
+
+  it('reports a boolean bound as an error and does not throw', () => {
+    for (const pk of ['min', 'max', 'near']) {
+      expect(errorsOf({ checks: [{ tag: 'Speed', at: 1, [pk]: true }] })).toEqual([`checks[0].${pk} must be a number, or {"tag": ...} / {"probe": ...}`])
+      expect(errorsOf({ checks: [{ probe: { count: {} }, at: 1, [pk]: false }] })).toEqual([`checks[0].${pk} must be a number, or {"tag": ...} / {"probe": ...}`])
+    }
   })
 })
 
@@ -406,6 +455,59 @@ describe('TestEvaluator - predicates + missing tags', () => {
   })
 })
 
+describe('TestEvaluator - how much of a step a sample has to hold (reads, needsNames)', () => {
+  const checks: TestCheck[] = [
+    { eventually: true, tag: 'Count', min: 2 },
+    { always: true, tag: 'Run', equals: { tag: 'Cmd' } },
+    { always: true, probe: { count: {} }, max: { probe: { count: { kind: 'box' } } } },
+    { at: 1, tag: 'Count', equals: 1 },
+  ]
+
+  it('reads lists each key once: the tags, a right-hand tag, and the probes under their own keys', () => {
+    expect(new TestEvaluator({ duration: 3, checks }).reads).toEqual(['Count', 'Run', probeKey(2), 'Cmd', operandProbeKey(2)])
+  })
+
+  it('needs every name until each checked tag has appeared, a right-hand tag included, and never again after', () => {
+    const ev = new TestEvaluator({ duration: 3, checks })
+    expect(ev.needsNames).toBe(true)
+    ev.sample(0.5, { Count: 0, Run: false, Other: 1 })
+    // Cmd, the right-hand tag, is still to come
+    expect(ev.needsNames).toBe(true)
+    ev.sample(1, { Count: 1, Run: false, Cmd: false })
+    expect(ev.needsNames).toBe(false)
+    ev.sample(1.5, {})
+    expect(ev.needsNames).toBe(false)
+  })
+
+  it('a spec of probes alone needs no names: a probe that never appears is explained without them', () => {
+    expect(new TestEvaluator({ duration: 3, checks: [{ always: true, probe: { count: {} }, max: 4 }] }).needsNames).toBe(false)
+  })
+
+  it('gives the verdict of whole samples from samples of the keys it reads, once it needs no names', () => {
+    const steps: [number, Record<string, TestValue>][] = [
+      [0.5, { Count: 0, Run: false, Cmd: false, Other: 1, [probeKey(2)]: 0, [operandProbeKey(2)]: 0 }],
+      [1, { Count: 1, Run: true, Cmd: true, Other: 2, Late: true, [probeKey(2)]: 1, [operandProbeKey(2)]: 1 }],
+      [2, { Count: 2, Run: true, Cmd: false, Other: 3, [probeKey(2)]: 3, [operandProbeKey(2)]: 2 }],
+    ]
+    const whole = new TestEvaluator({ duration: 3, checks })
+    const narrow = new TestEvaluator({ duration: 3, checks })
+    for (const [t, tags] of steps) {
+      whole.sample(t, tags)
+      narrow.sample(t, narrow.needsNames ? tags : Object.fromEntries(narrow.reads.filter((k) => k in tags).map((k) => [k, tags[k]!])))
+    }
+    expect(narrow.finalize()).toEqual(whole.finalize())
+    expect(whole.finalize().checks.map((c) => c.ok)).toEqual([true, false, false, true])
+  })
+
+  it('a tag that never appears is still explained by every name the run published', () => {
+    const ev = new TestEvaluator({ duration: 3, checks: [{ always: true, tag: 'Jam', equals: false }, { eventually: true, tag: 'Jamm', equals: true }] })
+    ev.sample(1, { Jam: false, Belt: true })
+    expect(ev.needsNames).toBe(true)
+    ev.sample(2, { Jam: false, Belt: true, Eye: false })
+    expect(ev.finalize().checks[1]!.detail).toBe('tag "Jamm" never appeared (the run did publish: Belt, Eye, Jam)')
+  })
+})
+
 describe('when a check failed (failedAt), which a trace of the run is centred on', () => {
   const timeline: [number, Record<string, TestValue>][] = [
     [0.1, { Q: false }],
@@ -460,6 +562,50 @@ describe('TraceRecorder', () => {
     expect(go).toBe('Go   FALSE -> 0.500s TRUE')
     expect(enc).toContain('... 15 more ...')
     expect(enc!.startsWith('Enc  0 -> 0.100s 1 -> 0.200s 2 -> ... 15 more ... -> 1.800s 18 -> 1.900s 19')).toBe(true)
+  })
+  it('formats a 64-bit integer past 2^53 (held as its digits) and a STRING as they are', () => {
+    const rec = new TraceRecorder('all')
+    rec.sample(0, { W: 0, S: '' })
+    rec.sample(0.1, { W: '117095789334888449', S: 'run' })
+    expect(formatTrace(rec.result())).toEqual(['S   -> 0.100s run', 'W  0 -> 0.100s 117095789334888449'])
+  })
+})
+
+describe('TestEvaluator - a 64-bit integer past 2^53, which a sample holds as its digits', () => {
+  const BIG = '9007199254740993' // 2^53 + 1, which no number holds
+  it('orders it against a literal and against another one a number cannot tell apart', () => {
+    expect(evalCheck({ tag: 'N', at: 1, min: 5 }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, max: 5 }, 1, [[1, { N: BIG }]]).ok).toBe(false)
+    expect(evalCheck({ tag: 'N', at: 1, min: 0, max: 1e19 }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, min: { tag: 'M' } }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, max: { tag: 'M' } }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(false)
+    expect(evalCheck({ tag: 'N', at: 1, near: { tag: 'M' }, tolerance: 1 }, 1, [[1, { N: BIG, M: '9007199254740992' }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, equals: { tag: 'M' } }, 1, [[1, { N: BIG, M: BIG }]]).ok).toBe(true)
+  })
+  it('compares it with a literal written as quoted digits', () => {
+    expect(evalCheck({ tag: 'N', at: 1, equals: BIG }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, equals: '9007199254740992' }, 1, [[1, { N: BIG }]]).ok).toBe(false)
+    expect(evalCheck({ tag: 'N', at: 1, notEquals: '9007199254740992' }, 1, [[1, { N: BIG }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'N', at: 1, min: BIG }, 1, [[1, { N: '9007199254740992' }]]).ok).toBe(false)
+    // digits for a value a number does hold: the table has the number
+    expect(evalCheck({ tag: 'N', at: 1, equals: '1234567890123456' }, 1, [[1, { N: 1234567890123456 }]]).ok).toBe(true)
+    expect(evalCheck({ tag: 'S', at: 1, equals: BIG }, 1, [[1, { S: 'run' }]]).ok).toBe(false)
+  })
+  it('accepts quoted digits as a literal, and refuses other quoted values and a bare whole number past 2^53', () => {
+    const errs = (check: Record<string, unknown>): string[] => {
+      const res = validateTestSpec({ duration: 10, checks: [{ at: 1, tag: 'N', ...check }] })
+      return res.ok ? [] : res.errors
+    }
+    expect(errs({ equals: BIG })).toEqual([])
+    expect(errs({ min: BIG })).toEqual([])
+    expect(errs({ equals: '5' })[0]).toContain('only a 64-bit integer past 2^53 goes in quotes')
+    expect(errs({ min: 'run' })[0]).toContain('only a 64-bit integer past 2^53 goes in quotes')
+    // eslint-disable-next-line no-loss-of-precision -- the literal a spec must not hold
+    expect(errs({ equals: 117095789334888449 })[0]).toContain('in quotes')
+    expect(errs({ max: 1e19 })).toEqual([])
+  })
+  it('does not order a STRING', () => {
+    expect(evalCheck({ tag: 'S', at: 1, min: 0 }, 1, [[1, { S: 'run' }]]).ok).toBe(false)
   })
 })
 

@@ -6,7 +6,6 @@ import { memoizeByParticipants, memoizeLocalized } from './memoParts'
 import { computeSceneOpenings } from './guards/guardOpenings'
 import { resolveRollerGrids } from './conveyor/rollerGrid'
 import { computeSceneExtents } from './guards/guardExtents'
-import { computeDeckClusters } from './deckClusters'
 import { PACKAGE_FORMAT } from './parts/partPackage'
 
 // The identity-memo layer over the scene-wide neighbour passes (memoParts.ts). The invariant under
@@ -184,13 +183,6 @@ describe('memoized scene-wide passes', () => {
       fn: computeSceneExtents,
       participantId: 'in',
       expectNonEmpty: false, // no spur in the fixture - an empty map is still a cacheable result
-    },
-    {
-      name: 'computeDeckClusters',
-      parts: () => [belt('a', 0, 0), belt('b', 4.5, 0), box('b1', 10, 10)],
-      fn: computeDeckClusters,
-      participantId: 'b',
-      expectNonEmpty: true,
     },
   ]
 

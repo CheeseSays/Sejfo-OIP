@@ -212,16 +212,18 @@ async function uaPlc(port, pkiRoot, { discovery = false } = {}) {
  * scripts/fetch-libplctag.mjs) holding the BOOL tags Eye and Run, and this script as its program: every 20 ms it reads
  * Eye and writes `Run := force OR NOT Eye`, through the desktop shell's own libplctag binding (eipIo.cjs), as a
  * second client of the controller beside the app. `kill` takes the controller away; `restart` brings a fresh one
- * up on the same port (its tags start at zero, as a re-downloaded controller's would).
+ * up on the same port (its tags start at zero, as a re-downloaded controller's would). `micro800` makes it a
+ * Micro800 instead, reached with no path.
  */
-async function logix(port) {
+async function logix(port, micro800 = false) {
   const { spawn } = await import('node:child_process')
   const eipIo = require(join(desktopDir, 'eipIo.cjs'))
   const exe = join(desktopDir, 'vendor', 'libplctag', process.platform === 'win32' ? 'ab_server.exe' : 'ab_server')
   const state = { eye: false, force: false }
   let proc = null
   const up = async () => {
-    proc = spawn(exe, ['--plc=ControlLogix', '--path=1,0', `--port=${port}`, '--tag=Eye:BOOL[1]', '--tag=Run:BOOL[1]'], { stdio: 'ignore' })
+    const plc = micro800 ? ['--plc=Micro800'] : ['--plc=ControlLogix', '--path=1,0']
+    proc = spawn(exe, [...plc, `--port=${port}`, '--tag=Eye:BOOL[1]', '--tag=Run:BOOL[1]'], { stdio: 'ignore' })
     const until = Date.now() + 5000
     for (;;) {
       const open = await new Promise((resolve) => {
@@ -237,7 +239,7 @@ async function logix(port) {
   }
   await up()
   const link = new eipIo.EipLink()
-  const opened = link.open({ gateway: `127.0.0.1:${port}`, path: '1,0' })
+  const opened = link.open(micro800 ? { gateway: `127.0.0.1:${port}`, path: '', family: 'micro800' } : { gateway: `127.0.0.1:${port}`, path: '1,0' })
   if (opened.error) throw new Error(opened.error)
   let running = true
   let bound = false
@@ -262,6 +264,13 @@ async function logix(port) {
       await gone
     },
     restart: up,
+    // stop this controller but leave libplctag up, for a second one in the same run
+    retire: async () => {
+      running = false
+      await scan
+      link.close()
+      proc?.kill()
+    },
     close: async () => {
       running = false
       await scan
@@ -475,6 +484,59 @@ try {
   expect(typeof later === 'number' && Math.abs(later - stoppedAt) < 0.01, `the box stays stopped while the PLC holds the coil off (moved ${((later - stoppedAt) * 1000).toFixed(1)} mm)`)
   const requests = await page.evaluate(() => window.__oip.controller.externalPlcStatus.requests)
   expect(/FC2 x\d+, FC5 x\d+/.test(requests), `the link counted the PLC's requests (${requests})`)
+
+  // Watch with an external PLC (WatchPanel.tsx, controller/plcLinks.ts plcImage): the link's values are watched like a
+  // program's. The box sits at the eye, so the eye reads TRUE and the PLC holds the belt's coil FALSE.
+  const image = await page.evaluate(() => window.__oip.controller.plcWatch)
+  expect(image?.['%IX100.0'] === true && image?.['%QX100.0'] === false, `the watched values include what the link carries (${JSON.stringify(image)})`)
+  // (Controller Properties stays open over the docks for the checks after these, so the buttons are clicked in the page)
+  const press = (sel) => page.evaluate((q) => document.querySelector(q)?.click(), sel)
+  await page.evaluate(() => window.__oip.store.revealPanel('watch'))
+  await page.waitForSelector('[data-testid="plc-watch"]', { timeout: 5000 })
+  await press('[data-testid="plc-watch-clear"]')
+  await page.waitForSelector('[data-testid="plc-watch-add-wired"]', { timeout: 5000 })
+  await press('[data-testid="plc-watch-add-wired"]')
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="plc-watch-row"]').length >= 2, null, { timeout: 5000 }).catch(() => {})
+  const watched = await page.evaluate(() =>
+    [...document.querySelectorAll('[data-testid="plc-watch-row"]')].map((r) => ({
+      name: r.getAttribute('data-name'),
+      value: r.querySelector('[data-testid="plc-watch-value"]')?.textContent?.trim(),
+      type: r.querySelector('[data-testid="plc-watch-type"]')?.textContent?.trim(),
+      writable: r.querySelector('[data-testid="plc-watch-write"]') !== null,
+    })),
+  )
+  const eyeRow = watched.find((w) => w.name === '%IX100.0')
+  const beltRow = watched.find((w) => w.name === '%QX100.0')
+  expect(eyeRow?.value === 'TRUE' && beltRow?.value === 'FALSE', `Add all wired tags lists the PLC's tags with live values (${JSON.stringify(watched)})`)
+  expect(eyeRow?.type === 'BOOL' && beltRow?.type === 'BOOL', 'with the type the part declares')
+  expect(!eyeRow?.writable && !beltRow?.writable && (await page.locator('[data-testid="plc-watch-force"]').count()) === 0, 'and read only: a real PLC is not written from the Watch panel')
+  // Show on displays: saved in the project, listed live beside the scene in Present
+  // a Watch row's right-click Show on displays: Watch is the reader's own list, the display the project's
+  await page.evaluate(() => {
+    const row = document.querySelector('[data-testid="plc-watch-row"][data-name="%IX100.0"]')
+    const box = row.getBoundingClientRect()
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 20, clientY: box.top + 5 }))
+  })
+  await page.waitForSelector('[data-testid="plc-watch-display"]', { timeout: 5000 })
+  await press('[data-testid="plc-watch-display"]')
+  expect(JSON.stringify(await page.evaluate(() => window.__oip.store.getState().scene.display)) === '["%IX100.0"]', 'Show on displays puts the value in the project')
+  await page.evaluate(() => window.__oip.store.setState({ presenting: true }))
+  await page.waitForSelector('[data-testid="present-value"]', { timeout: 5000 }).catch(() => {})
+  const shown = await page.locator('[data-testid="present-value"]').allInnerTexts()
+  expect(shown.length === 1 && /%IX100\.0\s*BOOL\s+TRUE/.test(shown[0] ?? ''), `Present lists it beside the scene, live, with its type (${JSON.stringify(shown)})`)
+  // the window's caption buttons stay over Present's top edge, so the list starts below their strip
+  const clear = await page.evaluate(() => {
+    const probe = document.createElement('div')
+    probe.style.cssText = 'position:fixed;top:0;height:env(titlebar-area-height, 0px)'
+    document.body.append(probe)
+    const strip = probe.getBoundingClientRect().height
+    probe.remove()
+    return { strip, top: document.querySelector('[data-testid="present-values"]').getBoundingClientRect().top }
+  })
+  expect(clear.strip > 0 && clear.top >= clear.strip, `the list clears the window's caption buttons (${JSON.stringify(clear)})`)
+  await page.evaluate(() => window.__oip.store.setState({ presenting: false }))
+  // the PLC panel back in front of Watch, where the checks below find its organizer
+  await page.evaluate(() => window.__oip.store.revealPanel('st'))
 
   // The PLC goes away. Its last coil value said run, and the image still holds it: without a watchdog the
   // belt runs forever on a value nobody is driving any more. The connection stays open here -
@@ -753,6 +815,37 @@ try {
   await sleep(800)
   expect((await boxX(page)) > eRest + 0.05, 'and the belt runs again once the controller is back, its tags asked for anew')
 
+  await page.evaluate(() => window.__oip.controller.stop())
+  await page.waitForFunction(() => window.__oip.controller.externalPlcStatus.state === 'off', null, { timeout: 5000, polling: 100 })
+  await logixPlc.retire()
+
+  // The same link to a Micro800: the family is the only setting that changes, and the path kept from the Logix
+  // setup is neither shown nor sent (ab_server's Micro800 answers nothing to a request routed through one)
+  console.log("--- EtherNet/IP: a Micro800's tags by name ---")
+  const m800Port = await freePort()
+  logixPlc = await logix(m800Port, true)
+  const m800Named = await loadScene(page, { eye: 'Eye', run: 'Run' })
+  expect(m800Named === true, `the scene opens wired by the Micro800's variable names (${m800Named})`)
+  await page.evaluate((p) => window.__oip.store.setExternalPlc({ enabled: true, mode: 'eip', eipGateway: `127.0.0.1:${p}`, eipPath: '1,0', eipFamily: 'micro800' }), m800Port)
+  expect((await page.locator('[data-testid="external-plc-eip-family"]').inputValue()) === 'micro800', 'Controller Properties shows the family')
+  expect((await page.locator('[data-testid="external-plc-eip-path"]').count()) === 0, 'and no path field for a Micro800')
+  const m800Before = await page.locator('[data-testid="external-plc-status"]').innerText()
+  expect(/^Press Play to connect to the controller at 127\.0\.0\.1:\d+ \(Micro800\) over EtherNet\/IP/.test(m800Before), `and what Play will do (${m800Before})`)
+  await page.evaluate(() => window.__oip.controller.run())
+  await page.waitForFunction(() => window.__oip.controller.externalPlcStatus.state === 'polling', null, { timeout: 20000, polling: 100 })
+  await page.waitForFunction(() => window.__oip.controller.livePosition('box') != null, null, { timeout: 15000, polling: 100 })
+  const mx0 = await boxX(page)
+  const mStart = Date.now()
+  let mEye = null
+  while (Date.now() - mStart < 20000) {
+    if (mEye === null && logixPlc.state.eye) mEye = Date.now()
+    if (mEye !== null && Date.now() - mEye > 1500) break
+    await sleep(50)
+  }
+  const mStopped = await boxX(page)
+  expect(mEye !== null, 'the Micro800 saw the eye through its variable')
+  expect(typeof mx0 === 'number' && mStopped > mx0 + 1 && Math.abs(mStopped - 2.83) < 0.3, `its Run variable ran the belt and stopped the box at the eye (${mx0?.toFixed?.(2)} -> ${mStopped?.toFixed?.(3)} m)`)
+  expect((await page.locator('[data-testid="external-plc-problem"]').count()) === 0, 'and no variable is reported missing')
   await page.evaluate(() => window.__oip.controller.stop())
   await page.waitForFunction(() => window.__oip.controller.externalPlcStatus.state === 'off', null, { timeout: 5000, polling: 100 })
 

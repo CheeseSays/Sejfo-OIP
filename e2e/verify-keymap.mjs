@@ -113,10 +113,83 @@ async function toolShortcuts(page) {
   await page.keyboard.press('g')
   await page.waitForTimeout(150)
   expect((await page.evaluate(() => window.__oip.store.getState().sideGuardMode)) === false, 'G again leaves it')
-  await page.evaluate(() => {
-    window.__oip.store.clearSelection()
-    window.__oip.store.undo() // the roller added above
+
+  // H hides the selection, and H again shows it: the scene-tree menu's Hide / Show from the keyboard
+  const visible = () => page.evaluate(() => window.__oip.store.getState().scene.parts.find((p) => p.id === 'keymap-roller')?.visible !== false)
+  await page.keyboard.press('h')
+  await page.waitForTimeout(150)
+  expect((await visible()) === false, 'H hides the selected part')
+  await page.keyboard.press('h')
+  await page.waitForTimeout(150)
+  expect((await visible()) === true, 'H again shows it')
+
+  const gone = await page.evaluate(() => {
+    const st = window.__oip.store
+    st.clearSelection()
+    st.undo() // show
+    st.undo() // hide
+    st.undo() // the roller added above
+    return !st.getState().scene.parts.some((p) => p.id === 'keymap-roller')
   })
+  expect(gone, 'cleanup: three undos remove the roller (show, hide, add)')
+}
+
+// Tab opens the selected part in the Part Editor and closes it again, but only while no control holds the focus, so Tab
+// still walks the page's controls. A double-click on the selected part in the viewport opens it too.
+async function partEditor(page) {
+  console.log('--- Part Editor (Tab, double-click) ---')
+  const focused = () => page.evaluate(() => window.__oip.store.getState().focusedPartId)
+  const camera = await pose(page)
+  await page.keyboard.press('v') // the Select tool: no gizmo over the part to catch the double-click
+  await page.evaluate(() => {
+    const st = window.__oip.store
+    const s = st.getState().scene
+    const roller = { id: 'keymap-pe', type: 'part', packageId: 'oip.roller-conveyor', position: [0, 0, 0], rotationY: 0, params: { length: 3, width: 1, guardOpenings: [] } }
+    st.commit('e2e roller', { ...s, parts: [...s.parts, roller] })
+    st.select(roller.id)
+    document.querySelector('button.catalog-tab')?.focus()
+  })
+  await page.keyboard.press('Tab')
+  await page.waitForTimeout(150)
+  expect((await focused()) === null, 'Tab on a focused button moves the focus and leaves the Part Editor closed')
+  await page.evaluate(() => document.activeElement?.blur())
+  await page.keyboard.press('Tab')
+  await page.waitForTimeout(300)
+  expect((await focused()) === 'keymap-pe', 'Tab with nothing focused opens the selected part in the Part Editor')
+  await page.keyboard.press('Tab')
+  await page.waitForTimeout(300)
+  expect((await focused()) === null, 'Tab again closes it')
+
+  await page.evaluate(() => window.__oip.store.select('keymap-pe'))
+  await page.waitForTimeout(300)
+  const at = await page.evaluate(() => {
+    const { view } = window.__oip
+    for (const x of [0, 0.5, -0.5, 1, -1]) {
+      for (const y of [0.9, 0.7, 0.5, 0.3]) {
+        const p = view.worldToScreen(x, y, 0)
+        // a resize handle takes the press ahead of the part, so the point has to miss them
+        if (view.pickPart(p.x, p.y) === 'keymap-pe' && !view.pickResizeHandle(p.x, p.y)) return p
+      }
+    }
+    return null
+  })
+  expect(at !== null, 'setup: a point on screen hits the roller')
+  if (at) {
+    await page.mouse.dblclick(at.x, at.y)
+    await page.waitForTimeout(300)
+    expect((await focused()) === 'keymap-pe', 'a double-click on the selected part opens it in the Part Editor')
+  }
+  const gone = await page.evaluate(() => {
+    const st = window.__oip.store
+    if (st.getState().focusedPartId) st.exitPartFocus()
+    st.clearSelection()
+    st.undo()
+    return !st.getState().scene.parts.some((p) => p.id === 'keymap-pe')
+  })
+  expect(gone, 'cleanup: one undo removes the roller')
+  // leaving the Part Editor eases the camera back, and the free fly that follows cancels the ease part-way, which put
+  // the later Box placement off screen: put the camera back where this section found it
+  await page.evaluate((p) => window.__oip.view.setCameraPose(p, { instant: true }), camera)
 }
 
 async function physicalResolution(page, client) {
@@ -197,6 +270,30 @@ async function shortcutsPanel(page) {
   const kbds = await page.locator('[data-shortcuts-overlay] kbd').allInnerTexts()
   expect(kbds.includes('W') && kbds.includes('Ctrl+Z'), 'chords render readably (W, Ctrl+Z)')
   expect(!kbds.some((k) => k.includes('Key')), 'no raw code names leak into the UI')
+
+  // the search box narrows the rows, finds a chord as printed, and says so when nothing matches.
+  // Typing into it must not reach the editor: 'w' would otherwise switch the tool.
+  const search = page.locator('[data-testid="shortcuts-search"]')
+  const toolBefore = await tool(page)
+  await search.fill('undo')
+  await page.waitForTimeout(150)
+  const undoRows = await page.locator('[data-shortcuts-overlay] .shortcut-label').allInnerTexts()
+  expect(undoRows.length > 0 && undoRows.length < rows && undoRows.includes('Undo'), `"undo" narrows the list (${undoRows.join(', ')})`)
+  await search.fill('ctrl+shift+z')
+  await page.waitForTimeout(150)
+  const chordRows = await page.locator('[data-shortcuts-overlay] .shortcut-label').allInnerTexts()
+  expect(chordRows.includes('Redo'), `a printed chord finds its row (${chordRows.join(', ')})`)
+  await search.fill('')
+  await search.pressSequentially('w')
+  await page.waitForTimeout(150)
+  expect((await tool(page)) === toolBefore, 'typing in the search box does not drive editor shortcuts')
+  await search.fill('zzqq')
+  await page.waitForTimeout(150)
+  expect((await page.locator('[data-shortcuts-overlay] .shortcut-row').count()) === 0, 'a query that matches nothing shows no rows')
+  expect((await page.locator('[data-shortcuts-overlay] .shortcuts-empty').count()) === 1, 'and says nothing matches')
+  await search.fill('')
+  await page.waitForTimeout(150)
+  expect((await page.locator('[data-shortcuts-overlay] .shortcut-row').count()) === rows, 'clearing the search brings every row back')
 
   await page.keyboard.press('Escape')
   await page.waitForTimeout(250)
@@ -334,6 +431,7 @@ async function main() {
     const client = await page.context().newCDPSession(page)
 
     await toolShortcuts(page)
+    await partEditor(page)
     // fly first: it is the regression this gate exists for, so it runs on the cleanest state -
     // before anything places parts or leaves a tool mid-gesture
     await freeFly(page)

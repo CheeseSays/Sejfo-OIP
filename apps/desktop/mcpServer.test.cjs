@@ -80,7 +80,7 @@ async function main() {
       const got = await readModel(join(dir, 'm.glb'))
       assert.equal(got.name, 'm.glb')
       assert.deepEqual([...got.bytes], [1, 2, 3])
-      assert.match((await readModel(join(dir, 'notes.txt'))).error, /a model is a \.glb, \.step, \.stp or USD/)
+      assert.match((await readModel(join(dir, 'notes.txt'))).error, /a model is a \.glb, \.step, \.stp, USD .* or URDF/)
       // a USD root brings the layers and images under its folder, keyed from there; hidden folders and other files stay out
       mkdirSync(join(dir, 'payloads'))
       mkdirSync(join(dir, '.thumbs'))
@@ -94,6 +94,56 @@ async function main() {
       // a .usdz is one file
       writeFileSync(join(dir, 'm.usdz'), Buffer.from([7]))
       assert.equal((await readModel(join(dir, 'm.usdz'))).files, undefined)
+      // a URDF in a ROS package's urdf folder brings the meshes it names, and nothing else there, keyed from the
+      // package folder: package:// from the package, a relative path from the URDF's folder, a missing one left out
+      mkdirSync(join(dir, 'arm', 'urdf'), { recursive: true })
+      mkdirSync(join(dir, 'arm', 'meshes'))
+      writeFileSync(
+        join(dir, 'arm', 'urdf', 'arm.urdf'),
+        '<robot name="arm"><link name="a"><visual><geometry><mesh filename="package://arm/meshes/link.stl"/></geometry></visual>' +
+          "<collision><geometry><mesh filename='../meshes/hull.obj'/></geometry></collision></link>" +
+          '<link name="b"><visual><geometry><mesh filename="package://arm/meshes/gone.stl"/></geometry></visual></link></robot>',
+      )
+      writeFileSync(join(dir, 'arm', 'meshes', 'link.stl'), Buffer.from([8]))
+      writeFileSync(join(dir, 'arm', 'meshes', 'hull.obj'), 'v 0 0 0')
+      writeFileSync(join(dir, 'arm', 'meshes', 'spare.stl'), Buffer.from([9]))
+      const robot = await readModel(join(dir, 'arm', 'urdf', 'arm.urdf'))
+      assert.equal(robot.root, 'urdf/arm.urdf')
+      assert.deepEqual(robot.files.map((f) => f.path).sort(), ['meshes/hull.obj', 'meshes/link.stl', 'urdf/arm.urdf'])
+      // a URDF anywhere in a package with a package.xml finds its package:// meshes from the package folder
+      mkdirSync(join(dir, 'pkg', 'robots', 'six'), { recursive: true })
+      mkdirSync(join(dir, 'pkg', 'meshes'))
+      writeFileSync(join(dir, 'pkg', 'package.xml'), '<package><name>pkg</name></package>')
+      writeFileSync(join(dir, 'pkg', 'robots', 'six', 'six.urdf'), '<robot name="six"><link name="a"><visual><geometry><mesh filename="package://pkg/meshes/base.stl"/></geometry></visual></link></robot>')
+      writeFileSync(join(dir, 'pkg', 'meshes', 'base.stl'), Buffer.from([8]))
+      const six = await readModel(join(dir, 'pkg', 'robots', 'six', 'six.urdf'))
+      assert.equal(six.root, 'robots/six/six.urdf')
+      assert.deepEqual(six.files.map((f) => f.path).sort(), ['meshes/base.stl', 'robots/six/six.urdf'])
+      // a lone URDF beside unrelated files reads only itself
+      writeFileSync(join(dir, 'lone.urdf'), '<robot name="lone"/>')
+      assert.deepEqual((await readModel(join(dir, 'lone.urdf'))).files.map((f) => f.path), ['lone.urdf'])
+      // a xacro reads its ROS package and the packages it $(find)s beside it, robot files only, keyed from their parent
+      const ws = join(dir, 'ws')
+      for (const d of ['bot_description/urdf', 'bot_description/meshes', 'bot_description/config/a', 'parts_lib/urdf', 'unrelated']) mkdirSync(join(ws, d), { recursive: true })
+      writeFileSync(join(ws, 'bot_description', 'package.xml'), '<package><name>bot_description</name></package>')
+      writeFileSync(join(ws, 'parts_lib', 'package.xml'), '<package><name>bot_parts</name></package>')
+      writeFileSync(join(ws, 'unrelated', 'package.xml'), '<package><name>unrelated</name></package>')
+      writeFileSync(join(ws, 'bot_description', 'urdf', 'bot.urdf.xacro'), '<robot xmlns:xacro="http://wiki.ros.org/xacro"><xacro:include filename="$(find bot_parts)/urdf/m.xacro"/></robot>')
+      writeFileSync(join(ws, 'bot_description', 'config', 'a', 'limits.yaml'), 'a: 1')
+      writeFileSync(join(ws, 'bot_description', 'meshes', 'link.stl'), Buffer.from([8]))
+      writeFileSync(join(ws, 'bot_description', 'README.md'), 'x')
+      writeFileSync(join(ws, 'parts_lib', 'urdf', 'm.xacro'), '<robot/>')
+      writeFileSync(join(ws, 'unrelated', 'u.xacro'), '<robot/>')
+      const bot = await readModel(join(ws, 'bot_description', 'urdf', 'bot.urdf.xacro'))
+      assert.equal(bot.root, 'bot_description/urdf/bot.urdf.xacro')
+      assert.deepEqual(bot.files.map((f) => f.path).sort(), [
+        'bot_description/config/a/limits.yaml',
+        'bot_description/meshes/link.stl',
+        'bot_description/package.xml',
+        'bot_description/urdf/bot.urdf.xacro',
+        'parts_lib/package.xml',
+        'parts_lib/urdf/m.xacro',
+      ])
       assert.match((await readModel('m.glb')).error, /absolute path/)
       assert.match((await readModel(join(dir, 'gone.step'))).error, /no such file/)
     } finally {

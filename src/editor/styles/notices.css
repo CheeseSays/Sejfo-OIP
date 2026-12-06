@@ -342,6 +342,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  /* left: 50% would otherwise halve the room it has, and a message beside two buttons shrinks to nothing */
+  width: max-content;
   max-width: min(680px, calc(100vw - 32px));
   padding: 8px 12px;
   border-radius: 8px;
@@ -361,7 +363,20 @@
 
 .autosave-banner-body {
   color: var(--text-dim);
+  flex: 1 1 auto;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* too narrow for one row: the message gets a row of its own, and the buttons stay together under it */
+@media (max-width: 640px) {
+  .autosave-banner {
+    flex-wrap: wrap;
+  }
+
+  .autosave-banner-body {
+    flex-basis: 100%;
+  }
 }
 
 .autosave-banner-action {

@@ -11,7 +11,7 @@
 // This is the part's source. `npm run build-parts` writes behavior.ts (this script as the app ships it, with the
 // _shared/ modules it imports joined in and `manifest` left out) and rig.json (the manifest).
 
-import { commandedSpeed, conveyorDrive, driveFeedbackParams, driveRampParams, publishDrive, rampedSpeed } from '../_shared/conveyorDrive.js'
+import { commandedSpeed, conveyorDrive, driveAgain, driveFeedbackParams, driveRampParams, publishDrive, rampedSpeed } from '../_shared/conveyorDrive.js'
 import { frictionParam } from '../_shared/conveyorFriction.js'
 import { METRIC_ONLY, reportSpeed, speedFpmTagParam, speedUnitParams } from '../_shared/conveyorUnits.js'
 import { guardGapRuns, guardGapsParam } from '../_shared/guardGaps.js'
@@ -20,6 +20,7 @@ import { guardBand, guardMitresParam, mitreLookup, railCutLookup, railCutsParam,
 import { LEG_CLEARANCE, LEG_END_INSET, LEG_SPACING, legPieces } from '../_shared/legs.js'
 import { rollerBandMaterial, rollerBed } from '../_shared/rollerBed.js'
 import { frameBottom, frameHeightParam } from '../_shared/rollerFrame.js'
+import { EYE_CLEAR, guardHeightOf, guardHeightParam } from '../_shared/guardHeight.js'
 
 // the baked footprint of the default 2 m / 1.524 m / 30° spur: length + front-splay reach
 const OUTER = 2 + Math.tan((30 * Math.PI) / 180) * 1.524
@@ -58,6 +59,7 @@ definePart({
     },
     leftGuard: { type: 'boolean', default: true, label: 'Left guard', group: 'Guards', desc: 'Guard wall down the left side, looking along travel. A real barrier, so turning it off lets cargo leave the bed sideways - which on a spur is usually the point.' },
     rightGuard: { type: 'boolean', default: true, label: 'Right guard', group: 'Guards', desc: 'Guard wall down the right side, looking along travel. A real barrier, so turning it off lets cargo leave the bed sideways.' },
+    ...guardHeightParam('Guards'),
     // sensor-beam holes as [x m, y m, side ±1] rows: bed-local X (centre-origin), height above the deck, side −1
     // left / +1 right. HOST-FED (core/guardHoles.ts works them out from the scene's beams), so hidden.
     guardHoles: { type: 'numberList', arity: 3, default: [], hidden: true, label: 'Guard holes [x m, y m, side ±1]', group: 'Guards', desc: 'Where sensor beams cross the side guards. Worked out by the host from the scene; not for editing.' },
@@ -90,18 +92,22 @@ definePart({
     var CLASS = { light: [0.024, 0.075], medium: [0.03, 0.1], heavy: [0.04, 0.13] }
     var cls = CLASS[p.rollerClass] || CLASS.light
     var R = cls[0], PITCH = cls[1]
-    var RAIL_TOP = -0.005, FB = frameBottom(p), FWT = 0.01, FFW = 0.02, FFT = 0.005, GH = 0.15, GT = 0.005
-    var RAIL_INSET = 0.005, CAP_INSET = 0.01
+    var RAIL_TOP = -0.005, FB = frameBottom(p), FWT = 0.01, FFW = 0.02, FFT = 0.005, GH = guardHeightOf(p), GT = 0.005
+    // a full roller ends 2 mm inside each frame wall, as the straight roller's does; an end cut short by a splayed
+    // face stands CAP_INSET back from that face
+    var RAIL_INSET = 0.002, CAP_INSET = 0.01
     function frontX(z) { return L / 2 + tf * z }
     function backX(z) { return -L / 2 + tb * z }
-    // z-span of a roller at local x, clipped to the splayed end faces, inset off the rails.
+    // z-span of a roller at local x, clipped to the end faces, inset off the rails. The tube is R either side of its
+    // axle, so it is the tube's leading edge (x + R) that must stay behind the front face and its trailing edge
+    // (x - R) ahead of the back one: a roller centred on a square end would stand half out of the bed, in the
+    // conveyor butted against it.
     function clipAtX(x) {
       var zMin = -hw + RAIL_INSET, zMax = hw - RAIL_INSET
-      if (Math.abs(tf) > 1e-6) { var zf = (x - L / 2) / tf; if (tf > 0) zMin = Math.max(zMin, zf); else zMax = Math.min(zMax, zf) }
-      else if (x > L / 2) return null
-      if (Math.abs(tb) > 1e-6) { var zb = (x + L / 2) / tb; if (tb > 0) zMax = Math.min(zMax, zb); else zMin = Math.max(zMin, zb) }
-      else if (x < -L / 2) return null
-      zMin += CAP_INSET; zMax -= CAP_INSET
+      if (Math.abs(tf) > 1e-6) { var zf = (x + R - L / 2) / tf + (tf > 0 ? CAP_INSET : -CAP_INSET); if (tf > 0) zMin = Math.max(zMin, zf); else zMax = Math.min(zMax, zf) }
+      else if (x + R > L / 2 + 1e-9) return null
+      if (Math.abs(tb) > 1e-6) { var zb = (x - R + L / 2) / tb + (tb > 0 ? -CAP_INSET : CAP_INSET); if (tb > 0) zMax = Math.min(zMax, zb); else zMin = Math.max(zMin, zb) }
+      else if (x - R < -L / 2 - 1e-9) return null
       return zMax - zMin > 0.02 ? { zMin: zMin, zMax: zMax } : null
     }
 
@@ -122,7 +128,7 @@ definePart({
     // drive bands: an O-ring chaining each roller to the next at the +Z end, alternating two grooves measured in from
     // the unclipped roller end (so a splay-shortened end roller that doesn't reach the grooves carries none). Cord
     // and groove spacing scale with the roller class's radius (the kit's defaults).
-    var bands = { zWall: hw - RAIL_INSET - CAP_INSET }
+    var bands = { zWall: hw - RAIL_INSET }
     // axles at y = -R (the tube tops are the conveying plane); a full roller's stubs sit centred stubOff out from the
     // bed centreline, through the frame wall, and a splay-shortened roller's follow its clipped ends the same way
     var stubOff = hw + (FWT + STUB_PROT - STUB_ANCHOR) / 2, axle = w - 0.004
@@ -143,7 +149,7 @@ definePart({
     // (FB is rounded the way the belt's is, so a spur whose Frame height matches a belt's Frame height shares its rail)
     var railTemplate = g.merge(
       g.sweep([[FB, 0], [FB, 0.01], [-0.005, 0.01], [-0.005, 0]], UNIT_X, { caps: true }),
-      g.sweep([[-0.005, 0.01], [-0.005, 0.03], [0, 0.03], [0, 0.01]], UNIT_X, { caps: true }),
+      g.sweep([[-0.005, 0], [-0.005, 0.03], [0, 0.03], [0, 0]], UNIT_X, { caps: true }),
     )
     var extRows = Array.isArray(p.guardExtents) ? p.guardExtents : []
     var railInsts = []
@@ -203,8 +209,11 @@ definePart({
         // the guard's formed top: a 20 mm OUTWARD return along its top edge (as every conveyor guard has). Its own
         // part with NO collision: the host's collider is this guard part's AABB, and the return would widen it off
         // the one guard cross-section every family shares - the one butted guards merge on (core/guardRuns.ts).
-        var lip = guardBand(g, gLo, gHi, mitreAt(g_sign, gLo), mitreAt(g_sign, gHi), GT, GT + 0.02, GH - GT, GH, g_sign, hw + FWT)
-        guardParts.push({ desc: lip, finish: 'guard' })
+        // It runs whole over the hole panels, unless the guard is lower than an eye's housing: then it stops either
+        // side of each panel, as the sheet does, or it would pass through the eye standing there.
+        var lipRuns = GH < EYE_CLEAR ? gPieces : [[gLo, gHi]]
+        var lips = lipRuns.map(function (pc) { return guardBand(g, pc[0], pc[1], mitreAt(g_sign, pc[0]), mitreAt(g_sign, pc[1]), GT, GT + 0.02, GH - GT, GH, g_sign, hw + FWT) })
+        if (lips.length) guardParts.push({ desc: lips.length === 1 ? lips[0] : g.merge.apply(g, lips), finish: 'guard' })
       }
     }
 
@@ -283,7 +292,7 @@ definePart({
     // hole panels LAST (they come and go with the sensors in the scene; the host reconciles banks by index), one
     // part per hole height. VISUAL ONLY: no collision.
     Object.keys(holePanels).sort().forEach(function (k) {
-      var base = holePanel(g, holePanels[k].y, false)
+      var base = holePanel(g, holePanels[k].y, false, GH)
       var placed = holePanels[k].descs.map(function (d) {
         return d.sign > 0
           ? g.transform(base, { translate: [d.x, 0, hw + FWT] })
@@ -295,7 +304,7 @@ definePart({
     if (railFills.length) parts.push({ desc: g.merge.apply(g, railFills), finish: 'frame' })
     return parts
   },
-  step(ctx) {
+  react(ctx) {
     // Tag precedence: speedTag (REAL in) replaces the speed param; runTag (BOOL) gates to 0 only while a
     // controller DRIVES it (ctx.tagDriven — undriven, the authored speed rules); runningTag (BOOL out) = effective
     // speed ≠ 0. This drives the flat conveying deck; the host spins the rollers from the same commanded speed.
@@ -311,5 +320,7 @@ definePart({
     // drive feedback: the velocity as a share of the speed at 30, an encoder pulse and the odometer
     publishDrive(ctx, drive, cmd, s)
     ctx.setSurfaceVelocity({ x: ctx.forward.x * s, y: 0, z: ctx.forward.z * s })
+    // the next tick is needed only while the drive ramps or counts travel (conveyorDrive.js)
+    driveAgain(ctx, drive, running ? commanded : 0)
   },
 })

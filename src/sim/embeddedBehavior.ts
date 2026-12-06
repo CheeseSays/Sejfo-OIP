@@ -8,8 +8,9 @@
 // and the sandbox's copy-in / validate-out rule (docs/part-sandbox.md).
 //
 // Boundary (everything a host needs):
-//   create(source, paramsJson[, servosJson[, arraysJson]]) -> handle (>0), or 0 on error (see error()); servosJson = the
-//                                  rig's servo joints (RigJoint[] with `servo`), whose motion the instance runs;
+//   create(source, paramsJson[, jointsJson[, arraysJson]]) -> handle (>0), or 0 on error (see error()); jointsJson = the
+//                                  rig's joints (RigJoint[]): the instance runs the motion of those with a `servo`,
+//                                  and a part that declares `robot` drives them through its controller;
 //                                  arraysJson = its posable array links (PosableArraySpec[]), what ctx.arrayCount reads
 //   meta(handle)                -> JSON {param: {type, default, ...}} - drives the Inspector
 //   step(handle, inputJson, dt) -> JSON {surfaceVelocity:[x,y,z], tags:{name:bool}, joints:{name:number}, grips:{name:bool}, lamps:{name:bool}, subPoses:{link:{position?,rotation?,instances?}}}
@@ -27,6 +28,8 @@ import { instantiatePartScript, resolvePartParams } from '../core/parts/partScri
 import { Rng } from '../core/rng'
 import { arrayInstanceDeltas, copyGripName, jointLimits, type PosableArraySpec, type RigParams, type SubPose } from '../core/rig/rigPose'
 import type { RigJoint } from '../core/parts/partPackage'
+import { createRobot, robotDeclOf, type RobotDecl } from '../core/robot/robotController'
+import { robotToolParts } from '../core/robot/robotTools'
 import {
   axisCommandAborted, axisCommandDone, axisCommandQueued, axisFollow, axisHalt, axisHome, axisInPosition, axisMoveAbsolute, axisMoveRelative, axisMoveVelocity,
   axisPosition, axisPower, axisReleaseStop, axisReset, axisStop, createAxis, stepAxis, type Axis, type ModuloDirection,
@@ -42,6 +45,10 @@ interface Instance {
   ctx: MutableContext
   /** init() is still owed: it runs at the start of the first step, not in create() - see create() */
   needsInit: boolean
+  /** the part asked to be called on the next step (ctx.again) */
+  again: { v: boolean }
+  /** the part read a conveyor's speed this step: one that did not is not called for a speed changing (partSleep.ts) */
+  readSpeeds: { v: boolean }
   out: {
     sv: [number, number, number]
     tags: Record<string, TagVal>
@@ -58,6 +65,7 @@ interface Instance {
     arc: { cx: number; cz: number; omega: number } | null
     deckSpeed: number | number[] | null
     copySpeeds: Record<string, number[]> | null
+    travel: TravelAsk | null
   }
   /** host tag tables held by reference (never copied): cur = this tick's, prev = last tick's (backs
    *  ctx.rising/falling), driven = the controller's output-ownership set. Safe to share because hosts
@@ -83,6 +91,8 @@ interface Instance {
   inConveyorSpeeds: { v: Record<string, number> }
   /** the rig's servo axes by joint name: commanded through ctx.servos, stepped after step(), posing their joints */
   servos: Map<string, Axis>
+  /** this tick's held-load reach per gripper (StepInput.gripWidths), for the robot controller */
+  heldWidths: { v: Record<string, number> | undefined }
 }
 
 /** A PLC tag value crossing the behavior boundary: BOOL or a number (INT/REAL). */
@@ -125,7 +135,7 @@ type SpawnReq = { part?: string; params?: Record<string, number | boolean | stri
 /** one ctx.wrap request: stretch-wrap the load in `zone` up to `upTo` m above the part origin */
 /** a mark a machine leaves on cargo (ctx.mark) */
 type CargoMark = number | boolean | string
-/** One product-state request (ctx.mark / dress / join / split), applied by the host in call order after the tick. */
+/** One product-state request (ctx.mark / dress / join / become), applied by the host in call order after the tick. */
 export type CargoOp =
   | { op: 'mark'; zone: string; key: string; value: CargoMark }
   | { op: 'markHit'; beam: string; key: string; value: CargoMark }
@@ -133,6 +143,7 @@ export type CargoOp =
   | { op: 'join'; zone: string }
   | ({ op: 'reform'; zone: string } & ReformReq)
   | ({ op: 'reformHit'; beam: string } & ReformReq)
+  | { op: 'become'; zone: string; part: string }
 /** what a ctx.reform / reformHit asks for */
 export interface ReformReq {
   part: string
@@ -196,11 +207,15 @@ function buildArrayCounts(arraysJson: string | undefined, params: Record<string,
   return counts
 }
 
-function buildServos(servosJson: string | undefined, params: Record<string, ParamValue>): Map<string, Axis> {
+/** The rig's joints from create()'s jointsJson, or none. */
+function rigJointsOf(jointsJson: string | undefined): RigJoint[] {
+  if (!jointsJson) return []
+  const joints = JSON.parse(jointsJson) as RigJoint[]
+  return Array.isArray(joints) ? joints : []
+}
+
+function buildServos(joints: readonly RigJoint[], params: Record<string, ParamValue>): Map<string, Axis> {
   const servos = new Map<string, Axis>()
-  if (!servosJson) return servos
-  const joints = JSON.parse(servosJson) as RigJoint[]
-  if (!Array.isArray(joints)) return servos
   for (const j of joints) {
     const sv = j?.servo
     if (!sv || typeof j.name !== 'string' || !Number.isFinite(j.min) || !Number.isFinite(j.max)) continue
@@ -301,6 +316,8 @@ export interface BehaviorInput {
   weights?: Record<string, number>
   joints?: Record<string, number>
   grips?: Record<string, boolean>
+  /** each holding gripper's load reach along its X (m), for the robot controller's grip joint; not part of ctx */
+  gripWidths?: Record<string, number>
   used?: boolean
   /** the scene's live conveyor speeds (partId → commanded m/s or arc omega), for ctx.conveyorRunning(id) - the
    *  spawner "pause when conveyor stopped" interlock. Absent when the scene has no conveyors. */
@@ -338,6 +355,22 @@ export interface BehaviorOutput {
   /** ctx.setSurfaceSpeed(speed, link, i): each copy of a posable conveying array at its own speed along its own
    *  local +X, by link, in copy order (0 = stopped). Present only when commanded this tick. */
   copySpeeds?: Record<string, number[]>
+  /** ctx.countTravel: the surface travel the host is to count from this tick on (sim/travelCount.ts). Present only
+   *  when the part asked on this tick. */
+  travel?: TravelAsk
+  /** a reactive part (definePart's `react`) that did not ask to be called again: the host calls it next when
+   *  something it is handed changes (partSleep.ts). Never set for a part with `step`. */
+  idle?: boolean
+  /** the part read a conveyor's speed this step (ctx.conveyorRunning / conveyorSpeed) */
+  readSpeeds?: boolean
+}
+
+/** What ctx.countTravel hands the host: the speed, the tags' keys ('' for one the part did not name) and the pitch. */
+export interface TravelAsk {
+  speed: number
+  encoderKey: string
+  pulseKey: string
+  pitch: number
 }
 
 const instances = new Map<number, Instance>()
@@ -388,15 +421,13 @@ function seedFrom(paramsJson: string): number {
   return h >>> 0
 }
 
-export function create(source: string, paramsJson = '{}', servosJson?: string, arraysJson?: string): number {
+export function create(source: string, paramsJson = '{}', jointsJson?: string, arraysJson?: string): number {
   try {
     // The one eval chokepoint for part code lives in core/parts/partScript.ts, shared with the render/headless
     // geometry evaluator so the two can never drift: the determinism scan rejects Date/Math.random/fetch
     // before the source runs, shadowed-global shims catch what the scan can't see, and each create() runs
-    // a fresh top level so module-level closures stay instance-isolated. In-process here, which is not
-    // isolation: running the identical bundle inside QuickJS (a bare host has no globals to reach) is the
-    // unbuilt tier that would make shared parts safe to run. Until then, a room holds peers' part code
-    // back until the user allows it (collab/codeTrust.ts), and SECURITY.md says what that leaves open.
+    // a fresh top level so module-level closures stay instance-isolated. What
+    // isolates a stranger's part is the sandbox it compiles in (docs/part-sandbox.md).
     const { def: captured, error: compileError } = instantiatePartScript(source)
     if (!captured) {
       fail(compileError)
@@ -407,7 +438,12 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
     const overrides = JSON.parse(paramsJson) as Record<string, ParamValue>
     const params = resolvePartParams(def.params, overrides)
     const rng = new Rng(seedFrom(JSON.stringify(params)))
-    const servos = buildServos(servosJson, params)
+    const rigJoints = rigJointsOf(jointsJson)
+    const servos = buildServos(rigJoints, params)
+    const robotDecl = robotDeclOf(def.robot)
+    const robot = robotDecl ? createRobot(robotDecl, rigJoints) : null
+    // the held loads' reach this tick, read by the robot controller's grip joint (ref-swapped each step)
+    const heldWidths: { v: Record<string, number> | undefined } = { v: undefined }
     const arrayCounts = buildArrayCounts(arraysJson, params)
     const servoHandles: Record<string, Servo> = {}
     for (const [name, ax] of servos) servoHandles[name] = servoHandle(ax)
@@ -428,6 +464,7 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
       arc: null as { cx: number; cz: number; omega: number } | null,
       deckSpeed: null as number | number[] | null,
       copySpeeds: null as Record<string, number[]> | null,
+      travel: null as TravelAsk | null,
     }
     // host tag tables by reference (cur = this tick, prev = last tick, driven = output ownership) - the
     // ctx closures below read through this box, so stepDirect retargets the references each tick (same
@@ -482,6 +519,8 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
       lampState[name] = v
       out.lamps[name] = v
     }
+    const again = { v: false }
+    const readSpeeds = { v: false }
     const ctx: MutableContext = {
       dt: 0,
       simTime: 0,
@@ -633,6 +672,7 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
         },
       }),
       servos: servoHandles,
+      robot: robot ? Object.freeze({ step: () => robot.step(ctx, { heldReach: (g: string) => heldWidths.v?.[g] }) }) : undefined,
       servo: (name: string) => (typeof name === 'string' && Object.hasOwn(servoHandles, name) ? servoHandles[name] : undefined),
       // closed-loop reads of the host-applied state (previous tick). Read-only: writes go through the
       // command bags (`ctx.joints` / `ctx.grips`); a write here is silently ignored, not an error.
@@ -710,6 +750,9 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
         if (typeof beam !== 'string' || !beam || !req) return
         out.cargo.push({ op: 'reformHit', beam, ...req })
       },
+      become: (zone: string, part: string) => {
+        if (typeof zone === 'string' && zone && typeof part === 'string' && part) out.cargo.push({ op: 'become', zone, part })
+      },
       readTag: (name: string) => {
         const v = tagsBox.cur[tagKey(name)]
         return typeof v === 'number' ? v !== 0 : (v ?? false)
@@ -717,8 +760,11 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
       // presence-keyed: the host hands in the controller's output tags projected exactly like the value
       // table, so this resolves scoped/absolute names identically to readTag
       tagDriven: (name: string) => tagsBox.driven[tagKey(name)] !== undefined,
-      writeTag: (name: string, value: boolean) => {
-        out.tags[tagKey(name)] = value === true
+      // a number goes the way writeNumber sends it; anything else that is not `true` writes FALSE
+      writeTag: (name: string, value: boolean | number) => {
+        if (typeof value === 'number') {
+          if (Number.isFinite(value)) out.tags[tagKey(name)] = value
+        } else out.tags[tagKey(name)] = value === true
       },
       readNumber: (name: string) => {
         const v = tagsBox.cur[tagKey(name)]
@@ -746,11 +792,34 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
       },
       // synchronous edge detection over the begin-of-tick tag tables (prev = last tick, cur = this tick).
       // No callbacks/refs - same value every part reads, so it stays deterministic + order-independent.
-      rising: (name: string) => readBoolTag(tagsBox.cur[name]) && !readBoolTag(tagsBox.prev[name]),
-      falling: (name: string) => !readBoolTag(tagsBox.cur[name]) && readBoolTag(tagsBox.prev[name]),
+      rising: (name: string) => {
+        const key = tagKey(name)
+        return readBoolTag(tagsBox.cur[key]) && !readBoolTag(tagsBox.prev[key])
+      },
+      falling: (name: string) => {
+        const key = tagKey(name)
+        return !readBoolTag(tagsBox.cur[key]) && readBoolTag(tagsBox.prev[key])
+      },
       used: () => inUsed.used,
+      again: () => {
+        again.v = true
+      },
+      // each field is read once and kept as a number or a string: nothing of the part's object is held
+      countTravel: (spec: { speed: number; encoderTag?: string; pulseTag?: string; pulseEvery?: number }) => {
+        if (spec === null || typeof spec !== 'object') return
+        const speed = spec.speed
+        const encoder = spec.encoderTag
+        const pulse = spec.pulseTag
+        const every = spec.pulseEvery
+        if (typeof speed !== 'number' || !Number.isFinite(speed)) return
+        const encoderKey = typeof encoder === 'string' && encoder !== '' ? tagKey(encoder) : ''
+        const pulseKey = typeof pulse === 'string' && pulse !== '' ? tagKey(pulse) : ''
+        if (encoderKey === '' && pulseKey === '') return // nothing to write the count to
+        out.travel = { speed, encoderKey, pulseKey, pitch: typeof every === 'number' && Number.isFinite(every) && every > 0 ? every : 0.0254 }
+      },
       conveyorRunning: (id: string): boolean => {
         if (typeof id !== 'string' || id === '') return true // unset ⇒ no interlock
+        readSpeeds.v = true
         const s = inConveyorSpeeds.v[id]
         return s === undefined ? true : s !== 0 // dangling / non-conveyor ⇒ inert; only a real stopped conveyor ⇒ false
       },
@@ -778,8 +847,8 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
         if (color) req.color = color
         const offset = readVec3(opts?.offset)
         if (offset) req.offset = offset
-        const yaw = finiteOrUndef(opts?.yaw)
-        if (yaw !== undefined) req.yaw = yaw
+        const turn = finiteOrUndef(opts?.yaw)
+        if (turn !== undefined && turn !== 0) req.yaw = turn
         const mass = finiteOrUndef(opts?.mass)
         if (mass !== undefined && mass > 0) req.mass = mass
         // the facts it starts with, copied value by value like `params`
@@ -800,7 +869,7 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
     // gave (a joint, a lamp), so an author's "start pose" would silently never happen; a throw would also leave the
     // half-built instance registered. At the first step it sees the real pose, params and tags, and its commands
     // stay in that tick's output unless step() overrides them.
-    instances.set(handle, { def, ctx, out, tags: tagsBox, measuredJoints, measuredGrips, sensed, inUsed, inConveyorSpeeds, servos, needsInit: typeof def.init === 'function' })
+    instances.set(handle, { def, ctx, out, tags: tagsBox, measuredJoints, measuredGrips, heldWidths, sensed, inUsed, inConveyorSpeeds, servos, again, readSpeeds, needsInit: typeof def.init === 'function' })
     return handle
   } catch (e) {
     fail(e instanceof Error ? e.message : String(e))
@@ -810,7 +879,7 @@ export function create(source: string, paramsJson = '{}', servosJson?: string, a
 
 /** The joint/gripper names a part declared (definePart({ joints, grippers })) - for buildPackage to
  *  cross-check them against the rig geometry, making the typed-bag's "typo = error" promise true at build. */
-export function declarations(handle: number): { joints: string[]; grippers: string[]; lamps: string[]; servos: string[]; interactive: boolean; hasStep: boolean; hasInit: boolean; useParam?: string; snap?: SnapSpec; unit?: UnitLoadDecl } {
+export function declarations(handle: number): { joints: string[]; grippers: string[]; lamps: string[]; servos: string[]; interactive: boolean; hasStep: boolean; hasBoth?: boolean; hasInit: boolean; useParam?: string; snap?: SnapSpec; unit?: UnitLoadDecl; robot?: RobotDecl } {
   const inst = instances.get(handle)
   if (!inst) {
     fail(`oip-behavior: bad handle ${handle}`)
@@ -825,17 +894,20 @@ export function declarations(handle: number): { joints: string[]; grippers: stri
   const useParam = hostCopy(def.useParam)
   const snap = hostCopy((def as { snap?: SnapSpec }).snap)
   const unit = hostCopy(def.unit)
+  const robot = robotDeclOf(def.robot)
   return {
     joints: names(def.joints),
     grippers: names(def.grippers),
     lamps: names(def.lamps),
     servos: names(def.servos),
     interactive: def.interactive === true,
-    hasStep: typeof def.step === 'function',
+    hasStep: typeof def.step === 'function' || typeof def.react === 'function',
+    hasBoth: typeof def.step === 'function' && typeof def.react === 'function',
     hasInit: typeof def.init === 'function',
     ...(useParam !== undefined ? { useParam } : {}),
     ...(snap ? { snap } : {}),
     ...(unit ? { unit } : {}),
+    ...(robot ? { robot } : {}),
   }
 }
 
@@ -857,14 +929,17 @@ export function geometry(handle: number, paramsJson = '{}', ctxJson = '{}'): str
     fail(`oip-behavior: bad handle ${handle}`)
     return ''
   }
-  if (!inst.def.geometry) return '' // no procedural geometry - fully manifest-described
+  const tool = robotDeclOf(inst.def.robot)?.tool
+  if (!inst.def.geometry && !tool) return '' // no procedural geometry - fully manifest-described
   try {
     const overrides = JSON.parse(paramsJson) as Record<string, ParamValue>
     const params = resolvePartParams(inst.def.params, overrides) as ParamsOf<ParamSchema>
-    const out = inst.def.geometry(createGeometryBuilder(), params, JSON.parse(ctxJson) as GeometryContext)
+    const out = inst.def.geometry ? inst.def.geometry(createGeometryBuilder(), params, JSON.parse(ctxJson) as GeometryContext) : []
     // normalize to MeshPart[] (a bare description = one role-less part) in the current spelling, so render + sim
-    // see one shape whatever format the script was written for (core/geometry/geometryEval canonicalMeshParts)
-    const parts = canonicalMeshParts(Array.isArray(out) ? out : [{ desc: out }])
+    // see one shape whatever format the script was written for (core/geometry/geometryEval canonicalMeshParts); a
+    // robot's tool, drawn by the host, follows the part's own meshes
+    const own = Array.isArray(out) ? out : [{ desc: out }]
+    const parts = canonicalMeshParts(tool ? [...own, ...robotToolParts(createGeometryBuilder(), params, tool)] : own)
     return JSON.stringify(parts)
   } catch (e) {
     fail(e instanceof Error ? e.message : String(e))
@@ -949,6 +1024,7 @@ export function stepDirect(handle: number, input: BehaviorInput, dt: number): Be
     if (input.grips) {
       for (const k of Object.keys(input.grips)) inst.measuredGrips[k] = input.grips[k] === true
     }
+    inst.heldWidths.v = input.gripWidths
     inst.inUsed.used = input.used === true
     inst.inConveyorSpeeds.v = input.conveyorSpeeds ?? EMPTY_SPEEDS // ref-swap (host rebuilds the map once per tick)
     inst.out.sv[0] = inst.out.sv[1] = inst.out.sv[2] = 0
@@ -968,6 +1044,9 @@ export function stepDirect(handle: number, input: BehaviorInput, dt: number): Be
     inst.out.arc = null
     inst.out.deckSpeed = null
     inst.out.copySpeeds = null
+    inst.out.travel = null
+    inst.again.v = false
+    inst.readSpeeds.v = false
     const t2 = timed ? now() : 0
 
     if (inst.needsInit) {
@@ -975,7 +1054,7 @@ export function stepDirect(handle: number, input: BehaviorInput, dt: number): Be
       inst.def.init!(ctx)
     }
     // dt is also passed positionally for behavior code stored before format 4, whose step(ctx, dt) read it there
-    ;(inst.def.step as (c: typeof ctx, dt: number) => void)(ctx, dt)
+    ;((inst.def.react ?? inst.def.step) as (c: typeof ctx, dt: number) => void)(ctx, dt)
     // the servos run after the tick's commands, so a command takes effect this tick, and each poses its joint
     for (const [name, ax] of inst.servos) {
       stepAxis(ax, dt)
@@ -1006,6 +1085,11 @@ export function stepDirect(handle: number, input: BehaviorInput, dt: number): Be
       arc: o.arc ?? undefined,
       deckSpeed: o.deckSpeed ?? undefined,
       copySpeeds: o.copySpeeds ?? undefined,
+      travel: o.travel ?? undefined,
+      // a servo is the host's to move every step, so a part with one is never idle
+      // (both absent when false, like the fields above: the string boundary's output is then what it was)
+      idle: inst.def.react !== undefined && !inst.again.v && inst.servos.size === 0 ? true : undefined,
+      readSpeeds: inst.readSpeeds.v ? true : undefined,
     }
   } catch (e) {
     fail(e instanceof Error ? e.message : String(e))

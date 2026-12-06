@@ -2,43 +2,41 @@
 // behavior script, importing and creating parts. No state of its own: every edit is a package commit through
 // the store, so each function takes only the narrow slice of the controller it uses (AuthoringDeps).
 
-import { getPackage, hasPackage, listPackages, registerPackage } from '../../core/parts/partRegistry'
+import { getPackage, hasPackage, listPackages, registerPackage, registryRevision } from '../../core/parts/partRegistry'
 import { packageCategory, sameCategory } from '../../core/parts/partCategory'
 import { behaviorMentions, renameRigJoint as renamedJoints, renameRigLink, renameRigNameRefs } from '../../core/parts/partPackage'
 import { validatePartPackage } from '../../core/parts/partValidate'
 import { asNewPartFrom } from '../../core/builtInVersion'
+import { partIdSuffix } from '../../core/scene/scene'
 import { bytesToBase64 } from '../../core/parts/partAssets'
 import { fitRigToModel } from '../../core/parts/modelFit'
 import { meshLinkBox, parseGlb, type Box3Like } from '../../core/glbBox'
 import { canDeleteRigNode, defaultShape, rigSubtree } from '../rigTree'
 import { mergeRigPiece as mergedGeometry, releaseKeptNodes, reparentRigLink as reparentedGeometry, setRigPivot as pivotedGeometry, splitRigNode as splitGeometry } from '../rigSplit'
-import { isReplaceableBehavior, jointPlcBehavior, readJointPlcConfig, type JointPlcMode } from '../jointPlcControl'
+import { gripConfigKey, hasGripTag, isReplaceableBehavior, jointPlcBehavior, readJointPlcConfig, type JointPlcConfig, type JointPlcMode } from '../jointPlcControl'
 import type { AuthorableShapeKind } from '../rigTree'
-import type { PartPackage, RigJoint, RigLink, RigServo, RigShape } from '../../core/parts/partPackage'
+import type { PartAsset, PartMaterial, PartPackage, RigGeometry, RigGrip, RigJoint, RigLink, RigServo, RigShape } from '../../core/parts/partPackage'
 import { buildPackage, manifestOfPackage } from '../../sim/buildPackage'
 import type { PackageManifest } from '../../sim/buildPackage'
 import { parsePartBytes, parsePartText } from '../parts/partFile'
+import { largeModelAdvisory } from '../parts/modelStorage'
+import { rigPoseColumns, robotDeclOfScript, type RobotColumn } from '../../core/robot/robotIk'
 import { validatePart } from '../../sim/validatePart'
 import type { PartDiagnostic } from '../../sim/validatePart'
 import type { SdkPart } from '../../core/types'
 import type { EditorController } from '../controller'
+import type { EditorState } from '../store/store'
+import { linkCollisionBox, resolvedGrabReach, resolvedGrabZone, resolvedGripTakes, shapeHalfExtents, type RigParams } from '../../core/rig/rigPose'
 
 /** what part authoring reads and drives: the store (packages, selection, undo), the view (the rig gizmo's held pose),
  *  the read-only gate, and opening a definition as its own scene */
 export type AuthoringDeps = Pick<EditorController, 'store' | 'view' | 'readOnly' | 'editPartPackage'>
 
-// Base64 length past which an imported model gets an advisory "this may break your autosave" warning
-// (see setLinkMesh). 2 MB of base64 ≈ a 1.5 MB GLB; browsers give an origin roughly 5-10 MB of
-// localStorage in total, shared with the rest of the project doc, so past this one model alone can make
-// the autosave fail. Advisory only: the real failure is detected and reported by
-// projectFile.saveStoredProject, which sees the actual quota when it hits it.
-const LARGE_EMBED_B64 = 2_000_000
-
 export function editRigLink(
   ec: AuthoringDeps,
   packageId: string,
   linkName: string,
-  patch: { offset?: [number, number, number]; rotation?: [number, number, number]; shape?: RigShape },
+  patch: { offset?: [number, number, number]; rotation?: [number, number, number]; shape?: RigShape; grip?: RigGrip | null },
 ): void {
   const pkg = getPackage(packageId)
   if (!pkg || pkg.geometry.kind !== 'rig') return
@@ -52,9 +50,14 @@ export function editRigLink(
       delete next.quat
     }
     if (patch.shape) next.shape = patch.shape
+    // the node's grip area (RigLink.grip); null takes it away
+    if (patch.grip === null) delete next.grip
+    else if (patch.grip) next.grip = patch.grip
     return next
   })
-  ec.store.commitPackage('Edit node', { ...pkg, geometry: { ...pkg.geometry, links } }, { coalesceKey: `rig:${packageId}:${linkName}` })
+  const edited = { ...pkg, geometry: { ...pkg.geometry, links } }
+  // a grip area taken away goes out of a panel-written script with it
+  ec.store.commitPackage('Edit node', patch.grip === null ? withJointPlcScript(edited) : edited, { coalesceKey: `rig:${packageId}:${linkName}` })
 }
 
 export function setRigLinkHidden(ec: AuthoringDeps, packageId: string, linkName: string, hidden: boolean): void {
@@ -82,10 +85,18 @@ export function renameRigNode(
   const next = renameRigLink(pkg.geometry, linkName, rawName)
   if (!next) return false // blank/unchanged/colliding name - nothing to commit (and no prompt)
   const newName = rawName.trim()
-  // guarded behavior-source half: rewrite whole-literal link-name args only when the author opts in
-  const rewrite = renameRigNameRefs(pkg.behavior, linkName, newName)
-  const behavior = rewrite.count > 0 && confirmBehaviorRewrite?.(rewrite.count) ? rewrite.source : pkg.behavior
-  ec.store.commitPackage('Rename node', { ...pkg, behavior, geometry: { ...pkg.geometry, links: next.links, joints: next.joints } })
+  const geometry = { ...pkg.geometry, links: next.links, joints: next.joints }
+  // a panel-written script that drives this node's grip area is written again under the new name, with nothing asked
+  const config = readJointPlcConfig(pkg.behavior)
+  if (config && hasGripTag(config, linkName)) {
+    const renamed = Object.fromEntries(Object.entries(config).map(([k, v]) => [k === gripConfigKey(linkName) ? gripConfigKey(newName) : k, v]))
+    ec.store.commitPackage('Rename node', withJointPlcScript({ ...pkg, geometry }, renamed))
+  } else {
+    // guarded behavior-source half: rewrite whole-literal link-name args only when the author opts in
+    const rewrite = renameRigNameRefs(pkg.behavior, linkName, newName)
+    const behavior = rewrite.count > 0 && confirmBehaviorRewrite?.(rewrite.count) ? rewrite.source : pkg.behavior
+    ec.store.commitPackage('Rename node', { ...pkg, behavior, geometry })
+  }
   // keep the renamed node selected under its new identity (so the Inspector + highlight don't drop it)
   const st = ec.store.getState()
   const sel = st.selectedRigNode
@@ -109,7 +120,8 @@ export function renameRigJoint(ec: AuthoringDeps, packageId: string, jointName: 
 /**
  * Make `linkName` a mesh of the GLB `glb`, embedded in the part, as one undo step. When the part is just that model
  * (core/parts/modelFit.ts) it is fitted to it in the same step: standing on the origin, with a collider and bounds
- * of the model's size. `warning` is the advisory for a large embed.
+ * of the model's size. `warning` is the advisory for a large embed. Bytes that are not a GLB change nothing and come
+ * back `unreadable`: embedded, they would draw nothing and give no reason.
  */
 export function setLinkMesh(
   ec: Pick<AuthoringDeps, 'store'>,
@@ -117,9 +129,15 @@ export function setLinkMesh(
   linkName: string,
   glb: Uint8Array,
   label = 'Import model',
-): { warning: string | null; fitted: boolean } {
+): { warning: string | null; fitted: boolean; unreadable?: true } {
   const pkg = getPackage(packageId)
   if (!pkg || pkg.geometry.kind !== 'rig') return { warning: null, fitted: false }
+  let json: ReturnType<typeof parseGlb>['json']
+  try {
+    json = parseGlb(glb).json
+  } catch {
+    return { warning: null, fitted: false, unreadable: true }
+  }
   const dataBase64 = bytesToBase64(glb)
   const assets = [...(pkg.assets ?? [])]
   let n = assets.length + 1
@@ -131,18 +149,23 @@ export function setLinkMesh(
   let box: Box3Like | null = null
   try {
     // the whole model, as the new shape draws it (no node, carving or scale yet)
-    box = meshLinkBox(parseGlb(glb).json, {})
+    box = meshLinkBox(json, {})
   } catch {
-    // not a readable GLB: it is embedded as given and draws nothing, and there is nothing to fit to
+    // a GLB with nothing to measure: it is embedded, and there is nothing to fit to
   }
   const fitted = box ? fitRigToModel(geometry, linkName, box) : null
   ec.store.commitPackage(label, { ...pkg, geometry: fitted ?? geometry, assets })
-  if (dataBase64.length <= LARGE_EMBED_B64) return { warning: null, fitted: !!fitted }
-  const mb = (dataBase64.length / (4 / 3) / 1e6).toFixed(1)
-  return {
-    warning: `This model is ${mb} MB. Embedded models are stored base64 (+33%) inside the project, and browsers cap local storage at a few MB per site - the autosave may stop. Export the project to a file to keep your work.`,
-    fitted: !!fitted,
-  }
+  // advisory only: a refused save is detected and reported by projectFile.saveStoredProject, which sees the quota
+  return { warning: largeModelAdvisory(glb.length), fitted: !!fitted }
+}
+
+/** setLinkMesh from the Inspector's import: a part fitted to its model took the model's size, so the open Part Editor
+ *  frames it again, as opening it did */
+export function importLinkMesh(ec: Pick<AuthoringDeps, 'store' | 'view'>, packageId: string, linkName: string, glb: Uint8Array): ReturnType<typeof setLinkMesh> {
+  const res = setLinkMesh(ec, packageId, linkName, glb)
+  const focus = ec.store.getState().focusedPartId
+  if (res.fitted && focus) ec.view.focusOn([focus])
+  return res
 }
 
 export function addRigNode(ec: AuthoringDeps, packageId: string, parentLinkName: string, kind: AuthorableShapeKind = 'box'): void {
@@ -154,6 +177,63 @@ export function addRigNode(ec: AuthoringDeps, packageId: string, parentLinkName:
   while (links.some((l) => l.name === name)) name = `node-${++n}`
   const node: RigLink = { name, parent: parentLinkName, shape: defaultShape(kind), offset: [0, 0.3, 0] }
   ec.store.commitPackage('Add node', { ...pkg, geometry: { ...pkg.geometry, links: [...links, node] } })
+  const focused = ec.store.getState().focusedPartId
+  if (focused) ec.store.selectRigNode(focused, name)
+}
+
+/** The grip area of the selected rig node, as the view draws it (RenderView.setGripArea): the volume the sim takes
+ *  cargo from (sim/rigDriver.ts), so a box by its resolved zone, else the sphere past the node's own half extent. */
+export function selectedGripArea(s: Pick<EditorState, 'selectedRigNode' | 'scene'>): Parameters<EditorController['view']['setGripArea']>[0] {
+  const sel = s.selectedRigNode
+  if (!sel) return null
+  const part = s.scene.parts.find((p) => p.id === sel.partId)
+  if (part?.type !== 'part') return null
+  const geometry = getPackage((part as SdkPart).packageId)?.geometry
+  const link = geometry?.kind === 'rig' ? geometry.links.find((l) => l.name === sel.linkName) : undefined
+  if (!link?.grip) return null
+  const params = (part as SdkPart).params as RigParams
+  // the part the gripper is made for, where it holds it; a part that is not loaded is not shown
+  const takes = resolvedGripTakes(link)
+  const held = takes && hasPackage(takes.part) ? { held: { packageId: takes.part, at: takes.at, quat: takes.quat } } : {}
+  const zone = resolvedGrabZone(link, params)
+  if (zone) return { ...sel, box: zone, ...held }
+  const he = shapeHalfExtents(link.shape, linkCollisionBox(link))
+  return { ...sel, radius: Math.max(he[0], he[1], he[2]) + resolvedGrabReach(link, params), ...held }
+}
+
+/** selectedGripArea, worked out again only when the selection, the scene's parts or a package has changed: the
+ *  controller asks on every store change, most of which are none of those */
+export function gripAreaSelector(): (s: Pick<EditorState, 'selectedRigNode' | 'scene'>) => ReturnType<typeof selectedGripArea> {
+  let sel: EditorState['selectedRigNode'] | undefined
+  let parts: unknown
+  let rev = -1
+  let last: ReturnType<typeof selectedGripArea> = null
+  return (s) => {
+    if (!s.selectedRigNode) return null
+    if (s.selectedRigNode === sel && s.scene.parts === parts && registryRevision() === rev) return last
+    sel = s.selectedRigNode
+    parts = s.scene.parts
+    rev = registryRevision()
+    return (last = selectedGripArea(s))
+  }
+}
+
+/** the side of a new grip area's box (m): a small part's worth, sized afterwards in the Inspector */
+const NEW_GRIP_SIZE = 0.1
+
+/**
+ * Add a grip area under `parentLinkName`: a child frame node with a box pickup volume (RigLink.grip) centred on the
+ * parent's origin, selected so it can be moved and sized next. A node of its own, so the area is placed with the
+ * node's Offset and the move gizmo like anything else in the part.
+ */
+export function addGripArea(ec: AuthoringDeps, packageId: string, parentLinkName: string): void {
+  const pkg = getPackage(packageId)
+  if (!pkg || pkg.geometry.kind !== 'rig') return
+  const links = pkg.geometry.links
+  let name = 'grip'
+  for (let n = 2; links.some((l) => l.name === name); n++) name = `grip-${n}`
+  const node: RigLink = { name, parent: parentLinkName, shape: defaultShape('frame'), offset: [0, 0, 0], grip: { zone: { size: [NEW_GRIP_SIZE, NEW_GRIP_SIZE, NEW_GRIP_SIZE] } } }
+  ec.store.commitPackage('Add grip area', { ...pkg, geometry: { ...pkg.geometry, links: [...links, node] } })
   const focused = ec.store.getState().focusedPartId
   if (focused) ec.store.selectRigNode(focused, name)
 }
@@ -207,27 +287,29 @@ export function reparentRigLink(ec: AuthoringDeps, packageId: string, linkName: 
   return true
 }
 
+/** The columns a posed row lists, in order (core rigPoseColumns, which the stopped scene's idle pose reads too). */
+function poseColumns(pkg: PartPackage | undefined): RobotColumn[] {
+  if (pkg?.geometry.kind !== 'rig') return []
+  return rigPoseColumns(pkg.geometry, robotDeclOfScript(pkg.behavior))
+}
+
 export function captureRigPose(ec: AuthoringDeps, partId: string): number[] | null {
   const part = ec.store.getState().scene.parts.find((p) => p.id === partId)
   if (!part || part.type !== 'part') return null
-  const pkg = getPackage((part as SdkPart).packageId)
-  const posable = pkg?.geometry.kind === 'rig' ? pkg.geometry.joints.filter((j) => !j.cosmetic) : []
-  if (!pkg || posable.length === 0) return null
+  const columns = poseColumns(getPackage((part as SdkPart).packageId))
+  if (columns.length === 0) return null
   const pose = ec.view.rigJointPose(partId) ?? {}
-  // degrees to 0.01, a slide to the millimetre: a hundredth of a metre is too coarse for a taught position
-  const round = (v: number, step: number): number => Math.round(v * step) / step
-  return posable.map((j) => (j.type === 'revolute' ? round(((pose[j.name] ?? 0) * 180) / Math.PI, 100) : round(pose[j.name] ?? 0, 1000)))
+  const round = (v: number): number => Math.round(v * 100) / 100
+  return columns.map(({ joint, unit }) => round((pose[joint.name] ?? 0) * unit))
 }
 
 export function previewRigPose(ec: AuthoringDeps, partId: string, row: readonly number[]): void {
   const part = ec.store.getState().scene.parts.find((p) => p.id === partId)
   if (!part || part.type !== 'part') return
-  const pkg = getPackage((part as SdkPart).packageId)
-  if (!pkg || pkg.geometry.kind !== 'rig') return
   const pose: Record<string, number> = {}
-  pkg.geometry.joints.filter((j) => !j.cosmetic).forEach((j, i) => {
+  poseColumns(getPackage((part as SdkPart).packageId)).forEach(({ joint, unit }, i) => {
     const v = row[i]
-    if (typeof v === 'number') pose[j.name] = j.type === 'revolute' ? (v * Math.PI) / 180 : v
+    if (typeof v === 'number') pose[joint.name] = v / unit
   })
   ec.view.setRigJointPose(partId, pose)
 }
@@ -283,14 +365,33 @@ export function setRigJoint(
   ec.store.commitPackage(joint ? 'Edit joint' : 'Remove joint', withJointPlcScript({ ...pkg, geometry: { ...pkg.geometry, joints } }))
 }
 
-/** `pkg` with a panel-written PLC control script written again for its joints (their limits, or their removal).
- *  Every edit that changes or removes joints commits through this: a script still naming a removed joint does not
- *  build. Any other script, or a rewrite that does not build, leaves `pkg` as it is. */
-function withJointPlcScript(pkg: PartPackage): PartPackage {
-  const config = readJointPlcConfig(pkg.behavior)
+/** `pkg` with a panel-written PLC control script written again for its joints and grip areas (a joint's limits, or
+ *  the removal of either). Every edit that changes or removes them commits through this: a script still naming a
+ *  removed joint does not build. Any other script, or a rewrite that does not build, leaves `pkg` as it is.
+ *  `config`: what to write it for, when that is not what the script says now (a renamed node). */
+function withJointPlcScript(pkg: PartPackage, config: JointPlcConfig | null = readJointPlcConfig(pkg.behavior)): PartPackage {
   if (!config || pkg.geometry.kind !== 'rig') return pkg
-  const result = validatePart(manifestOfPackage(pkg), jointPlcBehavior(pkg.name, config, pkg.geometry.joints))
+  const result = validatePart(manifestOfPackage(pkg), jointPlcBehavior(pkg.name, config, pkg.geometry.joints, pkg.geometry.links))
   return result.ok && result.package ? result.package : pkg
+}
+
+/**
+ * Set the panel's PLC control for one node's grip area: Grip tag (`on`) or none, by writing the behavior script. A
+ * script the panel did not write is replaced only after `confirmReplace`.
+ */
+export function setGripPlcControl(ec: AuthoringDeps, packageId: string, linkName: string, on: boolean, confirmReplace?: () => boolean): boolean {
+  const pkg = getPackage(packageId)
+  if (!pkg || pkg.geometry.kind !== 'rig') return false
+  if (!isReplaceableBehavior(pkg.behavior) && !confirmReplace?.()) return false
+  const config = { ...readJointPlcConfig(pkg.behavior) }
+  const at = gripConfigKey(linkName)
+  // a grip area already driven keeps its key stem, so its placed copies' tag names stay bound
+  if (!on) delete config[at]
+  else if (config[at]?.mode !== 'grip') config[at] = { mode: 'grip' }
+  const result = validatePart(manifestOfPackage(pkg), jointPlcBehavior(pkg.name, config, pkg.geometry.joints, pkg.geometry.links))
+  if (!result.ok || !result.package) return false
+  ec.store.commitPackage('PLC control', result.package, { coalesceKey: `plc:${packageId}:${at}` })
+  return true
 }
 
 /**
@@ -312,7 +413,7 @@ export function setJointPlcControl(
   if (mode === null) delete config[jointName]
   // a joint already driven keeps its key stem, so its placed copies' tag names stay bound
   else config[jointName] = key ? { ...mode, key } : mode
-  const result = validatePart(manifestOfPackage(pkg), jointPlcBehavior(pkg.name, config, pkg.geometry.joints))
+  const result = validatePart(manifestOfPackage(pkg), jointPlcBehavior(pkg.name, config, pkg.geometry.joints, pkg.geometry.links))
   if (!result.ok || !result.package) return false
   ec.store.commitPackage('PLC control', result.package, { coalesceKey: `plc:${packageId}:${jointName}` })
   return true
@@ -328,6 +429,9 @@ export function rigEdits(ec: AuthoringDeps) {
     reparentRigLink: (packageId: string, linkName: string, parent: string | undefined): boolean => reparentRigLink(ec, packageId, linkName, parent),
     setJointPlcControl: (packageId: string, jointName: string, mode: JointPlcMode | null, confirmReplace?: () => boolean): boolean =>
       setJointPlcControl(ec, packageId, jointName, mode, confirmReplace),
+    addGripArea: (packageId: string, parentLinkName: string): void => addGripArea(ec, packageId, parentLinkName),
+    setGripPlcControl: (packageId: string, linkName: string, on: boolean, confirmReplace?: () => boolean): boolean =>
+      setGripPlcControl(ec, packageId, linkName, on, confirmReplace),
   }
 }
 
@@ -383,10 +487,12 @@ export function saveAsNewPart(ec: AuthoringDeps, packageId: string): string | nu
   const state = ec.store.getState()
   const src = state.userPackages.find((p) => p.id === packageId) ?? getPackage(packageId)
   if (!src) return null
-  const stem = packageId.replace(/^[^.]*\./, '') || 'part'
+  const own = partIdSuffix()
+  // a part made here already carries this client's suffix, which the variant's id puts back once
+  const stem = (own !== '' && packageId.endsWith(own) ? packageId.slice(0, -own.length) : packageId).replace(/^[^.]*\./, '') || 'part'
   let n = 1
-  let id = `user.${stem}`
-  while (hasPackage(id)) id = `user.${stem}-${++n}`
+  let id = `user.${stem}${own}`
+  while (hasPackage(id)) id = `user.${stem}-${++n}${own}`
   const name = n === 1 ? `${src.name} (variant)` : `${src.name} (variant ${n})`
   const base = state.bundledPackages.find((b) => b.id === (src.origin?.appPart ?? packageId))
   const pkg = asNewPartFrom(src, id, name, base)
@@ -423,20 +529,47 @@ export function setPartInfo(ec: AuthoringDeps, packageId: string, patch: { name?
   return ''
 }
 
-export function createBlankPart(ec: AuthoringDeps): string | null {
+/** New part: a one-box rig, or (`from`) a rig, its models and its behavior that an import built, such as a URDF robot. */
+/** What an import builds a new part from (a URDF robot): its name, rig, models, materials and behavior. */
+export interface ImportedPart {
+  name: string
+  geometry: RigGeometry
+  assets?: PartAsset[]
+  materials?: PartMaterial[]
+  behavior?: string
+}
+
+export function createBlankPart(ec: AuthoringDeps, from?: ImportedPart): string | null {
   if (ec.readOnly) return null
+  const packageId = addNewPart(ec.store, from)
+  // Open the new package as its own scene to author it, reusing the Catalog ✎ throwaway-draft session
+  // (editPartPackage → enterPackageEdit): it stamps an origin instance so the rig-node tools are live,
+  // but that instance is a draft in the session's own scene, never the document's, and goes on Back.
+  // So a new part is added only to the catalog, never to the working scene; it reaches the scene
+  // only when the user drags it in (placePart). editPartPackage selects the 'body' root node for us.
+  // (Committing a real instance here would durably pollute the scene and the saved project.)
+  ec.editPartPackage(packageId)
+  return packageId
+}
+
+/** A new part in the project's library, without opening it: the one-box template, or `from`. Returns its id. */
+export function addNewPart(store: AuthoringDeps['store'], from?: ImportedPart): string {
   // a free package id, skipping any already registered (e.g. a reload that restored user parts)
-  let n = ec.store.getState().userPackages.length + 1
-  let packageId = `user.part-${n}`
-  while (hasPackage(packageId)) packageId = `user.part-${++n}`
+  let n = store.getState().userPackages.length + 1
+  const own = partIdSuffix()
+  let packageId = `user.part-${n}${own}`
+  while (hasPackage(packageId)) packageId = `user.part-${++n}${own}`
   const manifest: PackageManifest = {
     id: packageId,
-    name: `My Part ${n}`,
+    name: from?.name ?? `My Part ${n}`,
     category: 'Equipment',
-    geometry: { kind: 'rig', links: [{ name: 'body', shape: { kind: 'box', size: [0.6, 0.6, 0.6] }, offset: [0, 0.3, 0] }], joints: [] },
+    geometry: from?.geometry ?? { kind: 'rig', links: [{ name: 'body', shape: { kind: 'box', size: [0.6, 0.6, 0.6] }, offset: [0, 0.3, 0] }], joints: [] },
+    ...(from?.assets?.length ? { assets: from.assets } : {}),
+    ...(from?.materials?.length ? { materials: from.materials } : {}),
   }
+  // the name goes into a // comment, so a line break in it (a URDF robot's name can carry one) would end the comment
   const behavior = [
-    `// ${manifest.name} - a custom part. Its geometry (links/joints) lives in manifest.json; edit it in the`,
+    `// ${manifest.name.replace(/[\r\n\u2028\u2029]+/g, ' ')} - a custom part. Its geometry (links/joints) lives in manifest.json; edit it in the`,
     `// app (select a node → Inspector) or here. This script is the behavior, run every simulation tick.`,
     `definePart({`,
     `  params: {},`,
@@ -446,15 +579,8 @@ export function createBlankPart(ec: AuthoringDeps): string | null {
     `})`,
     ``,
   ].join('\n')
-  const pkg = buildPackage(manifest, behavior)
+  const pkg = buildPackage(manifest, from?.behavior ?? behavior)
   registerPackage(pkg)
-  ec.store.addUserPackage(pkg)
-  // Open the new package as its own scene to author it, reusing the Catalog ✎ throwaway-draft session
-  // (editPartPackage → enterPackageEdit): it stamps an origin instance so the rig-node tools are live,
-  // but that instance is a draft in the session's own scene, never the document's, and goes on Back.
-  // So a new part is added only to the catalog, never to the working scene; it reaches the scene
-  // only when the user drags it in (placePart). editPartPackage selects the 'body' root node for us.
-  // (Committing a real instance here would durably pollute the scene and the saved project.)
-  ec.editPartPackage(packageId)
+  store.addUserPackage(pkg)
   return packageId
 }

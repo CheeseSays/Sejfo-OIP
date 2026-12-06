@@ -10,6 +10,7 @@
 
 import { sameController, type Controller } from '../../core/controller'
 import { dialectRefusal, isKnownDialect } from '../../core/dialect'
+import type { ProjectModule } from '../../core/project/projectModule'
 import { controllerFor } from '../../plc'
 
 /** What the controller last tried to attach: the document's program inputs, as they were at that moment. */
@@ -26,6 +27,8 @@ export interface AttachedProgram {
   readonly bakedScanMs: number | null
   /** the program's dialect (core/dialect.ts), absent for IEC */
   readonly dialect?: string
+  /** the compiled program that ran in its place, by object; absent for none */
+  readonly module?: ProjectModule
 }
 
 /** The document fields a program attach reads. */
@@ -35,6 +38,7 @@ export interface ProgramInputs {
   readonly stScanMs: number
   /** absent = IEC */
   readonly stDialect?: string
+  readonly plcModule?: ProjectModule | null
 }
 
 /**
@@ -55,6 +59,7 @@ export function attachedProgram(doc: ProgramInputs): AttachedProgram {
     controller: doc.controller,
     bakedScanMs: baked ? doc.stScanMs : null,
     ...(doc.stDialect !== undefined ? { dialect: doc.stDialect } : {}),
+    ...(doc.plcModule ? { module: doc.plcModule } : {}),
   }
 }
 
@@ -65,6 +70,9 @@ export function attachedProgram(doc: ProgramInputs): AttachedProgram {
  */
 export function programOutOfDate(attached: AttachedProgram | null, doc: ProgramInputs): boolean {
   if (!attached) return true
+  if ((doc.plcModule ?? undefined) !== attached.module) return true
+  // the text beside a compiled program is not what runs, so an edit to it is nothing to reload
+  if (attached.module) return false
   if (doc.stProgram !== attached.source) return true
   if (doc.stDialect !== attached.dialect) return true
   if (doc.controller !== attached.controller && !sameController(doc.controller, attached.controller)) return true

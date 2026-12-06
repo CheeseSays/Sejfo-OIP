@@ -217,11 +217,11 @@ export class ExprParser extends ParserBase {
     }
     if (t.kind === 'num') {
       this.next()
-      return { node: 'num', value: t.num, real: t.real, declared: t.type, pos: t.pos }
+      return { node: 'num', value: t.num, real: t.real, declared: t.type, pos: t.pos, ...(t.big !== undefined ? { big: t.big } : {}) }
     }
     if (t.kind === 'str') {
       this.next()
-      return { node: 'str', value: t.value, pos: t.pos }
+      return { node: 'str', value: t.value, pos: t.pos, ...(t.wide ? { wide: true as const } : {}) }
     }
     if (this.isKw('TRUE')) {
       this.next()

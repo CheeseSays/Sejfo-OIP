@@ -52,7 +52,7 @@ function unusedIn(taken: readonly string[], base: string, bareFirst = false): st
 
 /**
  * Add a PROGRAM to the code and an instance of it to the table, on `task` (the first task when absent;
- * a table with no tasks runs it continuously). Returns where the new block landed, so the panel can open
+ * a table with no tasks runs it once each step). Returns where the new block landed, so the panel can open
  * its name field.
  */
 export function addProgram(
@@ -74,7 +74,7 @@ export function addProgram(
 
 /**
  * Run a PROGRAM the code already has and nothing runs yet (the organizer's "Unscheduled" group): a new instance of
- * `type`, named after it, on `task` (the first task when absent; a table with no tasks runs it continuously). The code
+ * `type`, named after it, on `task` (the first task when absent; a table with no tasks runs it once each step). The code
  * is untouched. A null type is the code outside every PROGRAM, whose instance is called `Main`.
  */
 export function scheduleProgram(controller: Controller, type: string | null, task?: string): Controller {
@@ -196,7 +196,7 @@ export function alignProgramType(source: string, controller: Controller, index: 
 }
 
 /**
- * Run program instance `index` on `task`, and so on that task's controller, or continuously (once per step, after the
+ * Run program instance `index` on `task`, and so on that task's controller, or with no task (once per step, after the
  * periodic tasks) with null, on the controller `plc` (none: the default one).
  */
 export function setProgramTask(controller: Controller, index: number, task: string | null, plc?: string): Controller {

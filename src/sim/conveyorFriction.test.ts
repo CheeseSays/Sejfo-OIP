@@ -10,7 +10,7 @@ import { SimWorld } from './world'
 
 // A conveyor's declared friction param (ConveyorDecl.frictionParam) is its grip against a carton. Proven on a stopped
 // incline, where a carton holds when that grip beats the slope (mu >= tan 20deg = 0.36) and slides when it does not.
-// Butted belts merge into one body with one friction, so a mixed pair proves each member's grip reaches its own facets.
+// Two butted belts that grip differently each keep their own grip.
 
 const Jolt = await initJolt()
 
@@ -81,14 +81,13 @@ describe('conveyor friction param', () => {
       expect(slip()).toBeGreaterThan(0.5)
     })
 
-    it(`each member of a merged deck grips as its own param says (${listener})`, () => {
+    it(`each of two butted belts grips as its own param says (${listener})`, () => {
       registerPackage(beltPkg())
-      // 'a' (lowest id) owns the merged body, whose single friction is its lowest member's: the slippery one
       const a = belt('a', [0, 2, 0], 0.2)
       const b = buttedAfter(a, 'b', 0.9)
       world = new SimWorld(Jolt, { version: SCENE_VERSION, parts: [a, b] }, { forceJsListener })
       const bodies = (world as unknown as { partGroups: Map<string, { bodies: unknown[] }> }).partGroups
-      expect(bodies.get('b')?.bodies.length ?? 0).toBe(0) // b's deck is inside a's body: the pair really merged
+      expect(bodies.get('b')?.bodies.length ?? 0).toBeGreaterThan(0) // each belt has a deck body of its own
       const onA = slide(world, a.position, 2)
       const onB = slide(world, b.position, 2)
       expect(onB()).toBeLessThan(0.02)

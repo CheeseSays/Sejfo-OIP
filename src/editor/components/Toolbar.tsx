@@ -4,6 +4,7 @@ import { DEMO_SCENE_NAME } from '../demo/demoScenes'
 import type { MouseEvent, ReactElement, ReactNode } from 'react'
 import { getCollabSnapshot, getPeers, subscribeCollab } from '../../collab/session'
 import { docNameForSecret, EDIT_PREFIX, markRoomForSeed, mintEditSecret, type SeedKind } from '../../collab/rooms'
+import { partSandboxActive } from '../../core/parts/partSandbox'
 import { enterRoomInPlace } from '../roomEntry'
 import { mintOwnerToken, noteSharedProject, ownSharedProject, setSpotlight, stopSharing } from '../project/sharedProject'
 import { currentDocumentId } from '../project/documentStore'
@@ -13,9 +14,11 @@ import { commandChord, commandEnabled, getCommand, runCommand, SIM_SPEEDS } from
 import { DESKTOP_MAC, DESKTOP_SHELL, getOipMenuApi } from '../desktop/desktopMenuBridge'
 import { keyHint, withKey } from '../keyHint'
 import type { EditorController } from '../controller'
+import { CAMERA_PARAM, formatLinkCamera } from '../controller/linkCamera'
 import type { EditorState, EditorStore } from '../store/store'
 import { ForcesStatus } from './plc/ForcesStatus'
 import { PlcLinkStatus } from './plc/PlcLinkStatus'
+import { LiveLinkStatus } from './LiveLinkStatus'
 import { ProjectMenu } from './ProjectMenu'
 import { focusFirstMenuItem, fromKeyboard, menuKeys, useDismiss } from './popover'
 import {
@@ -37,6 +40,7 @@ import {
   VRIcon,
 } from './toolbarIcons'
 import { defineMessages, t, type MessageId } from '../../core/i18n'
+import { displayedValues } from '../program/displayValues'
 
 const M = defineMessages('toolbar', {
   menuTitle: 'Menu (Alt)',
@@ -92,12 +96,12 @@ const M = defineMessages('toolbar', {
   stopSharing: 'Stop sharing',
   stopSharingSub: 'Work on {name} alone again. Links you gave out stop working.',
   stopSharingDemoSub: 'Back to the example on your own. Links you gave out stop working.',
-  stopSharingRunning: 'Stop the simulation first',
   moreActions: 'More actions',
   speedItem: 'Speed: {speed}×',
   speedItemShort: 'Speed: {speed}× (~{actual}× actual)',
   shareLive: 'Share this project',
   startShare: 'Share this project',
+  noSandbox: "A shared project runs other people's parts in a sandbox, which could not start in this browser. Update the browser or use another one.",
   startLive: 'Share this project',
   share: 'Share',
   canEdit: 'Can edit',
@@ -110,6 +114,9 @@ const M = defineMessages('toolbar', {
   forDisplaySub: 'Full screen and locked, following your run and view',
   forDisplaySubOther: 'Full screen and locked, following the owner',
   forDisplayTitle: 'For a screen nobody uses: only the scene, and it cannot be left from inside the app. Close the browser to leave it.',
+  displayValues: { one: '{count} PLC value shown · Preview and edit…', other: '{count} PLC values shown · Preview and edit…' },
+  displayValuesNone: 'Add PLC values · Preview and edit…',
+  displayValuesTitle: 'See the display as it shows, in your own window, and choose the PLC values listed beside the scene',
   displayLinkCopied: 'Display link copied',
   sharedNow: 'This project is now shared: people you invite edit it with you.',
   undoStartsOver: 'Sharing starts a new undo history. Changes made before it cannot be undone.',
@@ -186,7 +193,7 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
       stale = true
     }
   }, [controller])
-  // the "⋯" overflow: the file actions once the row is too narrow for them (and, on a phone, sim speed)
+  // the "⋯" overflow: Settings on the mobile layout (and, on a phone, sim speed)
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuButtonRef = useRef<HTMLButtonElement>(null)
@@ -270,6 +277,7 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
   // resolve to a populated scene rather than an empty one. (`&view=1` on a view link only labels it:
   // the r- doc name alone is what makes it view-only.)
   const copyShareLink = async (mode: 'edit' | 'view' | 'display') => {
+    if (!collab.room && !partSandboxActive()) return alert(t(M.noSandbox))
     const { url, room, mint } = roomLink()
     // the host's own tab always lands in edit mode; only the copied link is demoted
     const linkToCopy = new URL(url.toString())
@@ -281,6 +289,11 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
     }
     // a display opens with only the scene (components/PresentOverlay.tsx); it follows the owner like any view link
     if (mode === 'display') linkToCopy.searchParams.set('present', '1')
+    // where the sender is looking, as the visitor's opening view (controller/linkCamera.ts). lookPose, since in
+    // pilot the orbit target is not where the camera points. Not from part focus: that close-up is of one part,
+    // and the visitor opens on the scene.
+    const view = controller?.view
+    if (view && store.getState().focusedPartId === null) linkToCopy.searchParams.set(CAMERA_PARAM, formatLinkCamera(view.lookPose(), view.projectionMode() === 'orthographic'))
     try {
       await navigator.clipboard?.writeText(shareableLink(linkToCopy).toString())
       setShareLabel(mint === 'scene' ? M.linkCopiedShared : mode === 'view' ? M.viewLinkCopied : mode === 'display' ? M.displayLinkCopied : M.inviteLinkCopied)
@@ -296,7 +309,7 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
 
   const stopSharingProject = async () => {
     const shared = ownSharedProject()
-    const error = shared ? await stopSharing(store, shared) : null
+    const error = shared ? await stopSharing(store, shared, controller) : null
     if (error !== null) alert(error)
   }
 
@@ -361,7 +374,7 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
             <ChevronIcon dir="down" size={12} />
           </button>
         )}
-        <ProjectMenu state={state} />
+        <ProjectMenu store={store} state={state} />
       </div>
       <div className="toolbar-run">
         <LiveControl collab={collab} store={store} state={state} openPeople={() => setPeopleOpen(true)} />
@@ -458,6 +471,8 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
         )}
         {/* while Play hands the scene to an external PLC: the link's state, where a vendor tool shows it is online */}
         {controller && <PlcLinkStatus state={state} controller={controller} />}
+        {/* the programs connected over the live link, which may load code and stop the line when allowed */}
+        <LiveLinkStatus />
         {/* while the running program has forced variables: how many, and the way to release them */}
         {controller && <ForcesStatus controller={controller} state={state} />}
       </div>
@@ -468,8 +483,8 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
             {t(M.viewOnly)}
           </span>
         )}
-        {/* The overflow: a phone's sim speed, which it drops from the bar (CSS shows this only there). The file
-            actions are the project menu's on every layout, phones included. */}
+        {/* The overflow: what the mobile layout drops from the bar (CSS shows this only there). That is Settings,
+            and on a phone sim speed too. The file actions are the project menu's on every layout. */}
         <div className="toolbar-overflow" ref={menuRef}>
           <button
             ref={menuButtonRef}
@@ -499,6 +514,18 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
                 {speedShort
                   ? t(M.speedItemShort, { speed: state.timeScale, actual: state.speedActual ?? 0 })
                   : t(M.speedItem, { speed: state.timeScale })}
+              </button>
+              {/* the Settings button is dropped from the bar on the mobile layout (CSS), so this is its way in there */}
+              <button
+                className="overflow-item"
+                role="menuitem"
+                data-testid="overflow-settings"
+                onClick={() => {
+                  closeMenu()
+                  runCommand('view.settings')
+                }}
+              >
+                {getCommand('view.settings')?.label}
               </button>
             </div>
           )}
@@ -558,12 +585,32 @@ export function Toolbar({ store, state, controller }: ToolbarProps) {
                   </span>
                   <span className="share-option-copy">{t(M.copy)}</span>
                 </button>
+                {/* what displays list beside the scene, chosen where it shows (components/PresentValues.tsx): one's own Present */}
+                {!state.readOnly && (
+                  <button
+                    className="share-option share-sub-option share-display-edit"
+                    data-testid="share-display-edit"
+                    title={t(M.displayValuesTitle)}
+                    onClick={() => {
+                      setShareOpen(false)
+                      store.setState({ presenting: true, presentEditing: true })
+                      // full screen as a display shows it, and as the Present command opens it: no window buttons over the list
+                      void document.documentElement.requestFullscreen?.()?.catch(() => {})
+                    }}
+                  >
+                    <span className="share-option-text">
+                      <span className="share-option-sub">
+                        {displayedValues(state).length > 0 ? t(M.displayValues, { count: displayedValues(state).length }) : t(M.displayValuesNone)}
+                      </span>
+                    </span>
+                  </button>
+                )}
                 {collab.room && ownSharedProject() && (
-                  <button className="share-option share-back" data-testid="share-stop-sharing" disabled={state.running} onClick={() => void stopSharingProject()}>
+                  <button className="share-option share-back" data-testid="share-stop-sharing" onClick={() => void stopSharingProject()}>
                     <span className="share-option-text">
                       <span className="share-option-label">{t(M.stopSharing)}</span>
                       <span className="share-option-sub">
-                        {state.running ? t(M.stopSharingRunning) : ownSharedProject()!.demo ? t(M.stopSharingDemoSub) : t(M.stopSharingSub, { name: ownSharedProject()!.project })}
+                        {ownSharedProject()!.demo ? t(M.stopSharingDemoSub) : t(M.stopSharingSub, { name: ownSharedProject()!.project })}
                       </span>
                     </span>
                   </button>

@@ -3,7 +3,7 @@
 //
 // The external-PLC link (plcIo.cjs), the OPC UA client (opcUaIo.cjs), the EtherNet/IP client (eipIo.cjs) and the
 // simulator's own OPC UA server (opcUaServer.cjs) open sockets wherever the page says. The page runs the app, but it
-// can also run part code from a collab room (src/collab/codeTrust.ts), and a host and port are all that code would
+// can also run part code from a collab room (docs/part-sandbox.md), and a host and port are all that code would
 // need to drive a real PLC on the plant network. Main cannot tell the app's request from such code's. So before the
 // first connection to any endpoint off this machine it asks the user, in a native dialog the page cannot draw over,
 // and remembers the yes.

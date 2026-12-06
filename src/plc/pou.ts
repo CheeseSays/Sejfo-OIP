@@ -6,19 +6,113 @@
 // storage, which is what lets both engines share them (docs/plc-typed-storage.md).
 
 import { canonicalAddress } from '../core/io/iecAddress'
+import type { WatchRange } from '../core/watchTable'
 import { controllerTags, identKey, isScalarType, passOrder, taskTable } from './program'
-import { bool, isInt, isString, nsOf, num, roundEven, str, strLimit, wrap } from './runtime'
-import type { Ast, CompiledProgram, DataType, Decl, Expr, ScalarType, SourcePos, Stmt, TagPort, TagValue, VarInfo } from './types'
-import { isEnum, StError } from './types'
+import { bigOf, bool, is64, isInt, isString, low32, nsOf, num, roundEven, str, stringToBig, strLimit, tagOfBig, wrap, wrap64 } from './runtime'
+import type { Ast, BlockState, CompiledProgram, DataType, Decl, Expr, ScalarType, SourcePos, Stmt, TagPort, TagValue, Value, VarInfo, WatchPlan } from './types'
+import { isArray, isEnum, isStruct, StError, isStringType } from './types'
 
-/** A scalar value in the variable image, as opposed to an aggregate (array/struct record).
- *  Every surface that flattens the image - the watch table, `get`, `outputs` - filters on
+/** A stored value as a surface answers it (get, the watch table, outputs): a scalar, a 64-bit integer in the form a
+ *  TagValue carries it, or undefined for an aggregate or nothing. Every surface that flattens the image goes through
  *  this, so STRING had to land here for string variables to be visible at all. */
-/** a stored value as get answers it: a scalar, or undefined for an aggregate or nothing */
-export const tagOf = (v: unknown): TagValue | undefined => (isTagValue(v) ? v : undefined)
+export const tagOf = (v: unknown): TagValue | undefined => (typeof v === 'bigint' ? tagOfBig(v) : isTagValue(v) ? v : undefined)
 
 export function isTagValue(v: unknown): v is TagValue {
   return typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string'
+}
+
+/**
+ * Pou.varInfo for a value inside a variable, by the watch table's key for it: an array's element, a structure's field
+ * (`Line[1].Zones[0].Full`), walked down the declared type. The steps setInput walks, so what this answers for is what
+ * a write by that name reaches: never a member of a function block, and a constant's are constant. For an engine that
+ * keeps declared types (the walker); the typed engine walks its layout the same way (typed/pou.ts).
+ */
+export function placeInfo(name: string, declared: (head: string) => Decl | undefined, fieldsOf: (struct: string) => readonly { name: string; type: DataType }[] | undefined): VarInfo | undefined {
+  const head = /^[A-Za-z_][A-Za-z0-9_]*/.exec(name)?.[0] ?? ''
+  if (head === '' || head.length === name.length) return undefined
+  const root = declared(head)
+  if (!root || root.hidden) return undefined
+  let at: DataType | undefined = root.type
+  const steps = name.slice(head.length).match(/\.[A-Za-z_][A-Za-z0-9_]*|\[[^\]]*\]/g) ?? []
+  if (steps.join('') !== name.slice(head.length)) return undefined
+  for (const step of steps) {
+    if (step.startsWith('[')) {
+      if (!at || !isArray(at)) return undefined
+      const index = step.slice(1, -1).split(',').map((x) => Number(x.trim()))
+      if (index.length !== at.dims.length) return undefined
+      for (let k = 0; k < index.length; k++) {
+        const dim = at.dims[k]!
+        if (!Number.isInteger(index[k]) || index[k]! < dim.lo || index[k]! > dim.hi) return undefined
+      }
+      at = at.elem
+      continue
+    }
+    if (!at || !isStruct(at)) return undefined
+    at = fieldsOf(at.struct)?.find((f) => identKey(f.name) === identKey(step.slice(1)))?.type
+  }
+  const leaf = at && isScalarType(at) ? at : at && isEnum(at) ? 'ENUM' : null
+  return leaf === null ? undefined : { type: leaf, constant: root.constant === true }
+}
+
+/** A scalar as the walker's records hold one: a TagValue, or a 64-bit integer's bigint. */
+export function isValue(v: unknown): v is Value {
+  return typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string' || typeof v === 'bigint'
+}
+
+/** Where one watch value is in a typed program's memory, and how it is stored (core/watchTable.ts WATCH_KIND). */
+export interface WatchPlace {
+  addr: number
+  kind: number
+}
+
+/** CompiledProgram.watchPlan: the watch table as places in the program's memory, in the table's own order. A key
+ *  listed twice keeps its first position and its last place, as an object assigned twice does. Null when a POU keeps
+ *  its variables elsewhere (the walker). */
+export function planWatch(steps: readonly { pou: Pou | null; prefix: string; blocks: boolean }[]): WatchPlan | null {
+  const places = new Map<string, WatchPlace>()
+  // The arrays over the cap, by key without case. Two POUs listed under one prefix (a program and its globals) may
+  // declare the same name, and one name is one variable to a reader. An earlier POU's range goes when a later one
+  // declares the name, so a local's index out of its bounds does not read the global. A range is not added when an
+  // earlier POU declares the name, since that one's elements may be listed and the array would read as a mix of the two.
+  const ranges = new Map<string, WatchRange>()
+  const earlier: { pou: Pou; prefix: string }[] = []
+  const variableOf = (key: string, prefix: string): string => key.slice(prefix.length).split(/[.[]/)[0]!
+  let buffer: ArrayBuffer | null = null
+  for (const s of steps) {
+    if (!s.pou) continue
+    if (!s.pou.placesInto) return null
+    buffer = s.pou.placesInto(places, s.prefix, WATCH_ARRAY_MAX, s.blocks)
+    if (s.blocks) continue
+    const pou = s.pou
+    const same = earlier.filter((e) => e.prefix === s.prefix)
+    // (the names whose earlier variable was itself a range: nothing of it is listed, so the later one's is taken)
+    const replaced = new Set<string>()
+    if (same.length > 0) {
+      for (const [k, r] of ranges) {
+        const name = variableOf(r.key, s.prefix)
+        if (!r.key.startsWith(s.prefix) || pou.typeOf(name) === undefined) continue
+        ranges.delete(k)
+        replaced.add(name.toUpperCase())
+      }
+    }
+    const found: WatchRange[] = []
+    pou.rangesInto?.(found, s.prefix, WATCH_ARRAY_MAX)
+    for (const r of found) {
+      const name = variableOf(r.key, s.prefix)
+      if (replaced.has(name.toUpperCase()) || !same.some((e) => e.pou.typeOf(name) !== undefined)) ranges.set(r.key.toUpperCase(), r)
+    }
+    earlier.push({ pou, prefix: s.prefix })
+  }
+  if (!buffer) return null
+  const keys = [...places.keys()]
+  const addrs = new Uint32Array(keys.length)
+  const kinds = new Uint8Array(keys.length)
+  let i = 0
+  for (const p of places.values()) {
+    addrs[i] = p.addr
+    kinds[i++] = p.kind
+  }
+  return { layout: { keys, addrs, kinds, ...(ranges.size > 0 ? { ranges: [...ranges.values()] } : {}) }, memory: buffer }
 }
 
 /** A runnable POU: its own variable image, function-block instances included, and a body to scan. */
@@ -27,7 +121,7 @@ export interface Pou {
   scan(now: number): void
   setInput(name: string, value: TagValue): void
   /** setInput for a function-block call's argument: a plain declared name, so its setter is resolved once and kept */
-  setArg(name: string, value: TagValue): void
+  setArg(name: string, value: Value): void
   get(name: string): TagValue | undefined
   /** `name`'s setInput and get, resolved once (CompiledProgram.port) */
   port(name: string): TagPort
@@ -45,12 +139,20 @@ export interface Pou {
   watchInto(out: Record<string, TagValue>, prefix: string, maxArray: number): void
   /** its function-block instances' outputs, keyed `inst.member` under `prefix` */
   blocksInto(out: Record<string, TagValue>, prefix: string): void
+  /** Where watchInto's and blocksInto's values are, when its memory is one buffer (the typed engine's): each key's
+   *  address and kind into `out`, in the order the two list them, and the buffer. Absent on the walker. */
+  placesInto?(out: Map<string, WatchPlace>, prefix: string, maxArray: number, blocks: boolean): ArrayBuffer
+  /** The arrays placesInto leaves out for being longer than `maxArray`, each with its shape: a table read from a copy
+   *  of the buffer answers their elements by name (core/watchTable.ts). */
+  rangesInto?(out: WatchRange[], prefix: string, maxArray: number): void
   /** the declared scalar type of each key memory lists for it (CompiledProgram.memoryTypes) */
   typesInto(out: Record<string, string>, prefix: string): void
   /** Every scalar it holds (CompiledProgram.deepMemory): what memory lists, and inside every function block instance
    *  too - a user block's own variables, nested and in arrays (`T[2].Run.n`), a standard block's outputs. A whole-array
    *  or struct VAR_IN_OUT is the caller's storage, listed where the caller holds it, so not here. */
   deepInto(out: Record<string, TagValue>, prefix: string): void
+  /** every standard block instance's hidden fields (CompiledProgram.blockState). The typed engine's only. */
+  blockStateInto?(out: Record<string, BlockState>, prefix: string): void
 }
 
 // ---- the scalar store rules both scan engines share (they read nothing of a POU's own) ----
@@ -60,19 +162,36 @@ export interface Pou {
 export function fits(_t: ScalarType, _exact: number, kept: number, _pos: SourcePos | undefined): number {
   return kept
 }
+/** Whether {@link fits} does anything with what it is told. While it does not, a WebAssembly body writes neither the
+ *  test for an integer that did not fit nor the call: after every integer operation they made a body of 20,000
+ *  statements twelve times slower (scanWasm.ts `fit`). Set it when `fits` reports. */
+export const FITS_REPORTS: boolean = false
 
-export function coerceScalar(type: ScalarType, v: TagValue, maxLen?: number, pos?: SourcePos): TagValue {
+export function coerceScalar(type: ScalarType, v: Value, maxLen?: number, pos?: SourcePos): Value {
   if (type === 'BOOL') return bool(v)
   // a STRING store truncates to the place's declared capacity - silently, the way
   // MATIEC does it. Over-long text is lost, not faulted.
   if (isString(type)) return strLimit(str(v), maxLen)
+  if (is64(type)) return coerce64(type, v)
   // a fractional value narrowing into an integer rounds ties-to-even, exactly like an
   // explicit REAL_TO_INT - the two spellings of the same conversion must agree
   if (isInt(type)) {
+    // (a 64-bit integer keeps its low bits, as the typed engine's i64 does: a double would have rounded them away)
+    if (typeof v === 'bigint') return wrap(type, low32(v))
     const exact = roundEven(num(v))
     return fits(type, exact, wrap(type, exact), pos)
   }
   return wrap(type, num(v)) // REAL narrows to f32; LREAL passes through
+}
+
+/** A store into a 64-bit integer place: another whole number reinterpreted at 64 bits, a fraction rounded (ties to
+ *  even), a truth 0 or 1. Text is read as a whole number: no program stores a STRING here (the checker), but a
+ *  surface writes one for a value past what a number holds (types.ts TagValue). */
+function coerce64(type: ScalarType, v: Value): bigint {
+  if (typeof v === 'bigint') return wrap64(type, v)
+  if (typeof v === 'number') return wrap64(type, bigOf(Number.isInteger(v) ? v : roundEven(v)))
+  if (typeof v === 'string') return wrap64(type, stringToBig(v))
+  return v ? 1n : 0n
 }
 
 /** The declared STRING capacity of a place, when it has one. */
@@ -81,11 +200,12 @@ export function placeMaxLen(target: Expr): number | undefined {
 }
 
 /** Enforce a subrange place's declared bounds, or pass the value straight through. */
-export function checkRange(target: Expr, v: TagValue, pos: SourcePos): TagValue {
+export function checkRange(target: Expr, v: Value, pos: SourcePos): Value {
   const r = target.node === 'var' || target.node === 'member' || target.node === 'index' ? target.range : undefined
-  if (r && (num(v) < r.lo || num(v) > r.hi)) {
-    throw new StError(`${num(v)} is outside ${r.name} (${r.lo}..${r.hi})`, pos)
-  }
+  if (!r) return v
+  // (a bigint compares with the bounds exactly)
+  const n = typeof v === 'bigint' ? v : num(v)
+  if (n < r.lo || n > r.hi) throw new StError(`${String(n)} is outside ${r.name} (${r.lo}..${r.hi})`, pos)
   return v
 }
 
@@ -103,13 +223,14 @@ export function widthOf(t: ScalarType): (x: number) => number {
 }
 
 /** coerceScalar for one place, with the type's branch taken at compile time: a store is the hottest thing a scan does. */
-export function coercerFor(type: ScalarType, maxLen: number | undefined, _pos: SourcePos | undefined): (v: TagValue) => TagValue {
+export function coercerFor(type: ScalarType, maxLen: number | undefined, _pos: SourcePos | undefined): (v: Value) => Value {
   if (type === 'BOOL') return bool
   if (isString(type)) return (v) => strLimit(str(v), maxLen)
+  if (is64(type)) return (v) => coerce64(type, v)
   if (isInt(type)) {
     const w = widthOf(type)
     return (v) => {
-      const n = typeof v === 'number' ? v : num(v)
+      const n = typeof v === 'number' ? v : typeof v === 'bigint' ? low32(v) : num(v)
       return w(Number.isInteger(n) ? n : roundEven(n))
     }
   }
@@ -117,10 +238,12 @@ export function coercerFor(type: ScalarType, maxLen: number | undefined, _pos: S
   return (v) => wrap(type, num(v))
 }
 
-/** An array bigger than this is left out of the watch table: it is posted from the sim worker every
- *  frame, and nobody reads a thousand rows. Its elements still run; they just do not light a rung. */
-export const WATCH_ARRAY_MAX = 512 // The cost is per frame, so this is not a number to keep raising -
-// a 2000-element array of UDTs would be tens of thousands of values a frame; reading elements on demand is the way past it)
+/** An array bigger than this is left out of the watch table's keys: a table that travels as an object is built and
+ *  cloned on every send, and every reader that indexes the keys pays for each one. A 2000-element array of UDTs
+ *  would be tens of thousands of values. Its elements are read by name instead, where the table is a copy of the
+ *  program's memory (planWatch's ranges). A table that travels as an object (the walker's, several controllers') does
+ *  not hold them. */
+export const WATCH_ARRAY_MAX = 512
 
 
 export type PouBuilder = (decls: Decl[], body: Stmt[]) => Pou
@@ -165,10 +288,11 @@ const locatedKeys = (bindings: Map<string, LocatedBinding>, dir: LocatedBinding[
  * an integer at runtime, so a scene tag drives it); a STRING does not - nothing in the scene
  * produces or consumes text, so listing one here would only make the device-IO check report it as
  * an unbound tag no part could ever wire. A STRING VAR_INPUT/VAR_OUTPUT is still an ordinary
- * variable, visible in the watch table.
+ * variable, visible in the watch table. Nor does a 64-bit integer: a scene tag and every protocol client carry a
+ * number, which holds one exactly only up to 2^53, so wiring one would be right until it was silently wrong.
  */
 function tagged(d: Decl): boolean {
-  return (isScalarType(d.type) && d.type !== 'STRING') || isEnum(d.type)
+  return (isScalarType(d.type) && !isStringType(d.type) && !is64(d.type)) || isEnum(d.type)
 }
 
 /**
@@ -180,9 +304,19 @@ function wireable(d: Decl): boolean {
   return (d.section === 'VAR' || d.section === 'VAR_GLOBAL') && !d.constant && !d.location && !d.hidden && tagged(d)
 }
 
+/** A 64-bit integer a scene part would otherwise be wired to (CompiledProgram.unwirable): not a constant, not hidden. */
+function unwirable(d: Decl): boolean {
+  return d.section !== 'VAR_TEMP' && d.section !== 'VAR_IN_OUT' && d.section !== 'VAR_EXTERNAL' && !d.constant && !d.hidden && isScalarType(d.type) && is64(d.type)
+}
+/** `unwirable` of these named declarations, as the property a program carries it in (none when there are none). */
+function unwirableOf(named: readonly (readonly [string, Decl])[]): { unwirable?: Record<string, string> } {
+  const wide = named.filter(([, d]) => unwirable(d))
+  return wide.length > 0 ? { unwirable: Object.fromEntries(wide.map(([name, d]) => [name, d.type as string])) } : {}
+}
+
 /** A program with no CONFIGURATION: one program, no tasks, its variables under their bare names, and its
  *  located variables under their addresses. */
-export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: PouBuilder, globalPou: Pou | null, globalDecls: readonly Decl[]): CompiledProgram {
+export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: PouBuilder, globalPou: Pou | null, globalDecls: readonly Decl[], rewind?: () => void): CompiledProgram {
   const pou = build(main.decls, main.body)
   const located = locatedBindings([
     { pou: globalPou, decls: globalDecls },
@@ -190,12 +324,14 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
   ])
   /** the controller's clock (ns): every scan moves it on by its dt, whatever the scan calls */
   let clock = 0
+  let implicitPlan: { plan: WatchPlan | null } | null = null
   return {
     tasks: [],
     inputs: [...main.decls.filter((d) => d.section === 'VAR_INPUT' && tagged(d)).map((d) => d.name), ...locatedKeys(located, 'input')],
     outputs: [...main.decls.filter((d) => d.section === 'VAR_OUTPUT' && tagged(d)).map((d) => d.name), ...locatedKeys(located, 'output')],
     // the POU's own first: setInput and get find a local before a global of the same name
     bindable: [...new Set([...main.decls, ...globalDecls].filter(wireable).map((d) => d.name))],
+    ...unwirableOf([...globalDecls, ...main.decls].map((d) => [d.name, d] as const)),
     get watch() {
       const out: Record<string, TagValue> = {}
       // globals first, so a POU-local of the same name shadows it in the table too
@@ -205,6 +341,16 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
       pou.blocksInto(out, '')
       return out
     },
+    // the same four steps as `watch`, as places
+    watchPlan: () =>
+      (implicitPlan ??= {
+        plan: planWatch([
+          { pou: globalPou, prefix: '', blocks: false },
+          { pou, prefix: '', blocks: false },
+          { pou: globalPou, prefix: '', blocks: true },
+          { pou, prefix: '', blocks: true },
+        ]),
+      }).plan,
     get memory() {
       const out: Record<string, TagValue> = {}
       globalPou?.watchInto(out, '', Infinity)
@@ -225,6 +371,12 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
       pou.deepInto(out, '')
       return out
     },
+    get blockState() {
+      const out: Record<string, BlockState> = {}
+      globalPou?.blockStateInto?.(out, '')
+      pou.blockStateInto?.(out, '')
+      return out
+    },
     setInput(name: string, value: TagValue): void {
       const at = locatedFor(located, name)
       if (at) at.pou.setInput(at.name, value)
@@ -242,6 +394,12 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
       const at = locatedFor(located, name)
       return at ? at.pou.varInfo(at.name) : pou.varInfo(name)
     },
+    place(name: string) {
+      const at = locatedFor(located, name)
+      if (at) return at
+      // (a local before a global of its name, as setInput finds them: the POU looks in both)
+      return { pou, name }
+    },
     scan(dt: number): void {
       clock += nsOf(dt)
       pou.scan(clock)
@@ -249,6 +407,13 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
     scanTask(): void {
       throw new Error('a program with no CONFIGURATION has no tasks; scan() runs it')
     },
+    ...(rewind && {
+      restart(): void {
+        // (no value shows this: every reader of the clock takes a difference from a reading it kept)
+        clock = 0
+        rewind()
+      },
+    }),
   }
 }
 
@@ -258,7 +423,7 @@ export function implicitProgram(main: { decls: Decl[]; body: Stmt[] }, build: Po
  * host reads (inputs, outputs, watch, get, setInput); the globals and the controller's tags keep their
  * bare names, and a tag's VAR_INPUT / VAR_OUTPUT puts it on the inputs or outputs like any variable.
  */
-export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | null): CompiledProgram {
+export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | null, rewind?: () => void): CompiledProgram {
   const config = ast.configuration!
   const tags = controllerTags(ast)
   const types = new Map(ast.programDefs.map((d) => [identKey(d.name), d]))
@@ -272,10 +437,11 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
 
   const tasks = taskTable(config)
   // The clock as each task reads it (ns). A task's scans come due in release order and each moves
-  // its reading on by its dt, so a periodic task reads its scan's release time and the continuous
+  // its reading on by its dt, so a periodic task reads its scan's release time and the step
   // one the end of the step: one controller clock, read at each scan. Kept per task because only
   // the scheduler knows when a scan was released; the readings part only if one task sheds scans.
   const clocks = tasks.map(() => 0)
+  let configuredPlan: { plan: WatchPlan | null } | null = null
   const runTask = (index: number, dt: number): void => {
     clocks[index]! += nsOf(dt)
     for (const name of tasks[index]!.programs) byName.get(identKey(name))!.pou.scan(clocks[index]!)
@@ -305,6 +471,7 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
     outputs: [...qualified('VAR_OUTPUT'), ...locatedKeys(located, 'output')],
     // the controller's tags and the globals by their bare names, an instance's own variables qualified
     bindable: [...[...tags, ...ast.globals].filter(wireable).map((d) => d.name), ...instances.flatMap((i) => i.decls.filter(wireable).map((d) => `${i.name}.${d.name}`))],
+    ...unwirableOf([...[...tags, ...ast.globals].map((d) => [d.name, d] as const), ...instances.flatMap((i) => i.decls.map((d) => [`${i.name}.${d.name}`, d] as const))]),
     get watch() {
       const out: Record<string, TagValue> = {}
       globalPou?.watchInto(out, '', WATCH_ARRAY_MAX)
@@ -313,6 +480,30 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
       for (const i of instances) i.pou.blocksInto(out, `${i.name}.`)
       return out
     },
+    // `watch`'s first and third steps alone: what the instances do not own
+    sharedWatchKeys(): string[] {
+      const out: Record<string, TagValue> = {}
+      globalPou?.watchInto(out, '', WATCH_ARRAY_MAX)
+      globalPou?.blocksInto(out, '')
+      return Object.keys(out)
+    },
+    instanceDeclares(name: string): boolean {
+      const s = split(name)
+      if (!s) return false
+      // (the variable is what stands before the first member or index)
+      const end = s.rest.search(/[.[]/)
+      return s.inst.pou.typeOf(end < 0 ? s.rest : s.rest.slice(0, end)) !== undefined
+    },
+    // the same steps as `watch`, as places
+    watchPlan: () =>
+      (configuredPlan ??= {
+        plan: planWatch([
+          { pou: globalPou, prefix: '', blocks: false },
+          ...instances.map((i) => ({ pou: i.pou, prefix: `${i.name}.`, blocks: false })),
+          { pou: globalPou, prefix: '', blocks: true },
+          ...instances.map((i) => ({ pou: i.pou, prefix: `${i.name}.`, blocks: true })),
+        ]),
+      }).plan,
     get memory() {
       const out: Record<string, TagValue> = {}
       globalPou?.watchInto(out, '', Infinity)
@@ -331,6 +522,12 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
       const out: Record<string, TagValue> = {}
       globalPou?.deepInto(out, '')
       for (const i of instances) i.pou.deepInto(out, `${i.name}.`)
+      return out
+    },
+    get blockState() {
+      const out: Record<string, BlockState> = {}
+      globalPou?.blockStateInto?.(out, '')
+      for (const i of instances) i.pou.blockStateInto?.(out, `${i.name}.`)
       return out
     },
     setInput(name: string, value: TagValue): void {
@@ -363,6 +560,13 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
       const s = split(name)
       return s ? s.inst.pou.varInfo(s.rest) : globalPou?.varInfo(name)
     },
+    place(name: string) {
+      const at = locatedFor(located, name)
+      if (at) return at
+      const s = split(name)
+      if (s) return { pou: s.inst.pou, name: s.rest }
+      return globalPou ? { pou: globalPou, name } : null
+    },
     scan(dt: number): void {
       for (const i of pass) runTask(i, dt)
     },
@@ -370,5 +574,11 @@ export function configuredProgram(ast: Ast, build: PouBuilder, globalPou: Pou | 
       if (!tasks[index]) throw new Error(`no task ${index}: this controller has ${tasks.length}`)
       runTask(index, dt)
     },
+    ...(rewind && {
+      restart(): void {
+        clocks.fill(0)
+        rewind()
+      },
+    }),
   }
 }

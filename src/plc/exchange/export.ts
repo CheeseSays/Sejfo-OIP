@@ -127,10 +127,10 @@ function innerTypeXml(t: DataType, maxLen?: number): string {
   if (isArray(t) && t.named !== undefined) return `<derived name="${esc(t.named)}"/>`
   if (isArray(t)) return `<derived name="ARRAY"/>` // nested arrays are not in the subset
   if (fbTypeName(t)) return `<derived name="${esc(t)}"/>`
-  if (t === 'STRING') {
+  if (t === 'STRING' || t === 'WSTRING') {
     // PLCopen carries the capacity as an attribute rather than in the type spec: the length
     // rides along with the variable
-    return maxLen !== undefined && maxLen !== DEFAULT_STRING_LEN ? `<string length="${maxLen}"/>` : '<string/>'
+    return maxLen !== undefined && maxLen !== DEFAULT_STRING_LEN ? `<${typeTag(t)} length="${maxLen}"/>` : `<${typeTag(t)}/>`
   }
   return `<${typeTag(t)}/>`
 }
@@ -338,6 +338,8 @@ function variableXml(d: Decl, source: string, indent: string): string {
 function varSectionsXml(decls: Decl[], source: string, indent: string): string {
   const bySection = new Map<string, Decl[]>()
   for (const d of decls) {
+    // (what an edge input's lowering keeps, edgeInputs.ts: no variable of the program as written)
+    if (d.hidden && d.name.includes('#')) continue
     const el = SECTION_ELEMENT[d.section]
     bySection.set(el, [...(bySection.get(el) ?? []), d])
   }
@@ -625,7 +627,7 @@ function programBody(name: string, texts: Map<string, string>): string {
  * accessVars?, configVars?, ... so a `resource` after the globals is schema-invalid, however sensible
  * it reads. Caught by validating against PLCopen's own XSD; the structural string
  * assertions never saw it. A `resource` is task*, globalVars*, pouInstance* in turn, which is where
- * an instance with no task (the continuous one) goes.
+ * an instance with no task (which runs each step) goes.
  */
 function configurationXml(config: ConfigurationDef | null, programName: string, scanMs: number, globals: string, outsideType: string): string[] {
   /** the type an instance runs: the code outside every POU goes out as `outsideType` */
@@ -703,6 +705,17 @@ const SFC_KEYWORD_NAMES = new Set(['STEP', 'INITIAL_STEP', 'TRANSITION', 'ACTION
  * `dt : REAL`, and `tod`, `date` and both long spellings.
  */
 const CALENDAR_TYPE_WORDS = new Set(Object.keys(CALENDAR_TYPE_NAMES))
+
+/**
+ * IEC's standard function names, which this engine leaves usable as names and MATIEC does not: measured, it refused
+ * a variable named each of these, and built BCD_TO_INT and INT_TO_BCD. A timer called Limit was the demo's case. The
+ * IL operators among the standard functions (ADD, GT, ...) are in IL_OPERATOR_NAMES.
+ */
+const STANDARD_FUNCTION_NAMES = new Set([
+  'ABS', 'SQRT', 'LN', 'LOG', 'EXP', 'EXPT', 'SIN', 'COS', 'TAN', 'ASIN', 'ACOS', 'ATAN', 'TRUNC',
+  'SHL', 'SHR', 'ROL', 'ROR', 'MOVE', 'SEL', 'MAX', 'MIN', 'LIMIT', 'MUX',
+  'LEN', 'LEFT', 'RIGHT', 'MID', 'CONCAT', 'INSERT', 'DELETE', 'REPLACE', 'FIND',
+])
 
 /** Declared names that collide with one of a set of reserved words, in the author's own spelling. */
 function reservedNames(ast: Ast, reserved: Set<string>): string[] {
@@ -901,11 +914,11 @@ function someInBodies(bodies: Stmt[][], isExpr: (x: Expr) => boolean, isStmt: (s
 }
 
 /** `TIME_TO_<number>` or `<number>_TO_TIME`: a duration converted to or from a count, whose unit the toolchains disagree
- *  on (BOOL and STRING are not counts). */
+ *  on (BOOL, STRING and WSTRING are not counts). */
 const convertsTimeAndNumber = (name: string): boolean => {
   const m = /^([A-Z]+)_TO_([A-Z]+)$/.exec(name.toUpperCase())
   if (!m || (m[1] === 'TIME') === (m[2] === 'TIME')) return false
-  return !['BOOL', 'STRING'].includes(m[1] === 'TIME' ? m[2]! : m[1]!)
+  return !['BOOL', 'STRING', 'WSTRING'].includes(m[1] === 'TIME' ? m[2]! : m[1]!)
 }
 
 /** How the warnings below name the target: the compiler OpenPLC v4's editor ships, at the version measured. */
@@ -914,6 +927,20 @@ const OPENPLC_V4 = 'OpenPLC v4 (its compiler, STruC++ 0.6.2)'
 const INTEGER_TYPES = new Set(['SINT', 'INT', 'DINT', 'LINT', 'USINT', 'UINT', 'UDINT', 'ULINT', 'BYTE', 'WORD', 'DWORD', 'LWORD'])
 /** the calendar functions STruC++ 0.6.2's runtime declares none of (the operators they name build there) */
 const STRUCPP_MISSING_CALENDAR = new Set(['ADD_TOD_TIME', 'ADD_DT_TIME', 'SUB_TOD_TIME', 'SUB_DT_TIME', 'SUB_DATE_DATE', 'SUB_TOD_TOD', 'SUB_DT_DT'])
+
+/** Does any FOR in these statements write a bound (from, to or by) as a whole-number literal a double does not hold? */
+function wideLiteralBound(body: Stmt[]): boolean {
+  const wide = (e: Expr | null): boolean => e !== null && (e.node === 'unary' ? wide(e.expr) : e.node === 'num' && e.big !== undefined && !Number.isSafeInteger(e.value))
+  return body.some((s) => {
+    switch (s.node) {
+      case 'for': return wide(s.from) || wide(s.to) || wide(s.by) || wideLiteralBound(s.body)
+      case 'if': return s.branches.some((b) => wideLiteralBound(b.body)) || (s.elseBody !== null && wideLiteralBound(s.elseBody))
+      case 'case': return s.cases.some((c) => wideLiteralBound(c.body)) || (s.elseBody !== null && wideLiteralBound(s.elseBody))
+      case 'while': case 'repeat': return wideLiteralBound(s.body)
+      default: return false
+    }
+  })
+}
 
 /**
  * What OpenPLC v4 builds or runs differently, one warning per thing, each naming what to write instead.
@@ -982,6 +1009,9 @@ function strucppWarnings(ast: Ast, programBodies: Stmt[][]): string[] {
   const calendarText = named((n) => /^(DATE|TOD|DT|TIME_OF_DAY|DATE_AND_TIME)_TO_STRING$/.test(n))
   if (calendarText.length > 0) {
     out.push(`${calendarText.join(', ')}: here a calendar value prints as its literal (D#2024-02-29); ${OPENPLC_V4} prints the count it keeps (19782 days, or nanoseconds). Build the text from the parts you need, or keep the value in its own type.`)
+  }
+  if (bodies.some(wideLiteralBound)) {
+    out.push(`A FOR loop's bound is written as a whole number past 2^53. Here it is exact; ${OPENPLC_V4} reads it as the nearest number a double holds, so FOR i := 9007199254740992 TO 9007199254740995 runs one pass more there. Put the bound in a LINT variable first, which it reads exactly.`)
   }
   const taskless = ast.configuration?.programs.filter((p) => p.task === null && p.type !== null).map((p) => p.name) ?? []
   if (taskless.length > 0 && (ast.configuration?.tasks.length ?? 0) > 0) {
@@ -1137,6 +1167,16 @@ function programLinesInPriorityOrder(config: ConfigurationDef): boolean {
   return ranks.every((r, i) => i === 0 || ranks[i - 1]! <= r)
 }
 
+/** Whether the program declares a WSTRING anywhere, or computes one. */
+function usesWstring(ast: Ast, bodies: Stmt[][]): boolean {
+  const wide = (t: DataType): boolean => t === 'WSTRING' || (isArray(t) && wide(t.elem)) || (isRef(t) && wide(t.ref))
+  const decls = [...ast.decls, ...ast.globals, ...ast.fbDefs.flatMap((d) => [...d.decls, ...(d.methods ?? []).flatMap((m) => m.decls)]), ...ast.programDefs.flatMap((p) => p.decls), ...ast.funcDefs.flatMap((f) => f.decls)]
+  if (decls.some((d) => wide(d.type as DataType))) return true
+  if (ast.typeDefs.some((s) => s.fields.some((f) => wide(f.type))) || ast.funcDefs.some((f) => wide(f.ret))) return true
+  if (ast.fbDefs.some((d) => (d.methods ?? []).some((m) => m.ret !== null && m.ret !== undefined && wide(m.ret)))) return true
+  return someInBodies(bodies, (x) => x.t === 'WSTRING')
+}
+
 function exportWarnings(ast: Ast): string[] {
   const warnings: string[] = []
   const bodies = [ast.body, ...ast.programDefs.map((p) => p.body), ...ast.fbDefs.map((fb) => fb.body), ...ast.funcDefs.map((fn) => fn.body)]
@@ -1190,6 +1230,12 @@ function exportWarnings(ast: Ast): string[] {
       `${[...timeUnit].sort().join(', ')}: a conversion between a TIME and a number counts milliseconds here, as it does in STruC++ (OpenPLC v4), but MATIEC (OpenPLC v3) counts seconds, both ways: T#1500ms converts to 1 there, and 1500 to T#1500s. To run the same on every target, keep the value a TIME and compare it with a TIME literal: elapsed >= T#5s.`,
     )
   }
+  // measured by compiling small WSTRING programs through each (docs/st-conformance.md, "WSTRING")
+  if (usesWstring(ast, bodies)) {
+    warnings.push(
+      `The program uses WSTRING. MATIEC (OpenPLC v3) reads the type but stops on a double-quoted literal, and has no string function or comparison for a WSTRING. ${OPENPLC_V4} builds a WSTRING declaration, a literal, an assignment and the conversions to and from STRING, but no string function or comparison on one, and no WSTRING[n]. Keep the text in a STRING for those targets.`,
+    )
+  }
   warnings.push(...strucppWarnings(ast, bodies))
   const typeNamed = typeNamedVariables(ast)
   if (typeNamed.length > 0) {
@@ -1226,6 +1272,12 @@ function exportWarnings(ast: Ast): string[] {
   if (sfcNames.length > 0) {
     warnings.push(
       `${sfcNames.join(', ')}: this name is a Sequential Function Chart keyword, and a toolchain that also reads SFC (MATIEC does) reserves it even in ST. The program is valid here and will not build there; rename it before exporting to such a target.`,
+    )
+  }
+  const functionNames = reservedNames(ast, STANDARD_FUNCTION_NAMES)
+  if (functionNames.length > 0) {
+    warnings.push(
+      `${functionNames.join(', ')}: this name is an IEC standard function, which a strict toolchain (MATIEC) refuses as a variable name. The program is valid here and will not build there; rename it before exporting to such a target.`,
     )
   }
   const calendarNames = reservedNames(ast, CALENDAR_TYPE_WORDS)
@@ -1402,6 +1454,8 @@ export function exportProgram(source: string, target: ExportTarget, opts: Export
     // out as ST, so its rungs arrive as the logic they run as, not as rungs. The warning names each such POU.
     const mixed = [...new Set(ast.ladder.filter((s) => !s.whole).map((s) => s.pou || 'the code outside every POU'))]
     if (mixed.length > 0) warnings.push(`${mixed.join(', ')} ${mixed.length === 1 ? 'mixes' : 'mix'} Structured Text with a ladder section. A PLCopen POU is one language, so ${mixed.length === 1 ? 'it goes' : 'they go'} out as Structured Text, the rungs as the statements they run as: keep a POU all ladder or all Structured Text to export it as drawn.`)
+    const edged = ast.fbDefs.flatMap((fb) => fb.decls.filter((d) => d.edge !== undefined).map((d) => `${fb.name}.${d.name}`))
+    if (edged.length > 0) warnings.push(`${edged.join(', ')}: an R_EDGE or F_EDGE input. PLCopen XML has no place for the qualifier on a variable (only on a contact or a pin of a diagram), so the input goes out as a plain BOOL and the block reads its level there, not its edge. Export as IEC text, which keeps it, or detect the edge with an R_TRIG or F_TRIG instance.`)
     return { content: toPlcopenXml(source, o), filename: `${slug(o.projectName)}.xml`, warnings }
   }
   return { content: renderIecText(withoutLadder(source), o), filename: `${slug(o.projectName)}.st`, warnings }

@@ -54,7 +54,12 @@ carrier number instead of repeating the part's geometry.
 ## 2. Check, then make
 
 - Run `check_part` on every draft. It reports a misspelt manifest field that the bake would silently ignore, a
-  script that breaks the determinism rules (no `Math.random`, `Date`, timers), and broken rig or snap references.
+  script that breaks the determinism rules (no `Math.random`, `Date`, timers), broken rig or snap references, and
+  a `ctx.sense` or `ctx.zone` naming a beam or zone the rig lacks (the host would read it as clear or empty).
+- Read and change a large part by its pieces. `get_part_source` outlines one (a conveyor's script is 50 to 100
+  thousand characters): read the script with `part: 'behavior'` and `lines`, and change it with
+  `edit_part_definition`'s `behaviorEdits` and `links` / `joints`, not by sending the whole script or rig back.
+  `get_part_sdk({ symbol: 'PartContext.sense' })` reads one member of the `ctx` surface.
 - Declare params in `definePart`, never in the manifest. A tag param needs its direction (`in` = the PLC drives
   the part) and its ST type, or the wiring check cannot help the line that uses it.
 - `create_part` and `edit_part_definition` refuse a draft with problems and list them, so a part in the project's parts

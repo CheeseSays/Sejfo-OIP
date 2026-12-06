@@ -62,7 +62,7 @@ export function onPointerDown(pp: PointerPress, ec: EditorController, e: Pointer
   // chip is the hit target. Without the opt-out this press would capture the pointer on the viewport and
   // swallow the click, so the note could never be selected by clicking the thing that represents it. The agent chip
   // (AgentActivity.tsx) is the same: its Review, Keep and Revert buttons sit in the viewport's corner.
-  if (e.target instanceof Element && e.target.closest('.viewport-toolbar-wrap, .context-menu, .context-backdrop, .note-chip, .agent-activity, .present-bar, .present-back')) return
+  if (e.target instanceof Element && e.target.closest('.viewport-toolbar-wrap, .context-menu, .context-backdrop, .note-chip, .agent-activity, .present-bar, .present-back, .present-values')) return
   // a display link (locked Present): a visitor may move the camera, which the canvas handles, but not act on the design
   if (ec.store.getState().presentLocked) return
   // right-click aborts an in-flight transform ("Transform Aborted"),
@@ -218,13 +218,20 @@ export function onPointerDown(pp: PointerPress, ec: EditorController, e: Pointer
   // the part being the selection: the pose gizmo on a palletizer inside a "cell" group would never
   // appear. Doubling on the drag branch below would break dragging a
   // group by its body, so the drill-in is its own gesture.
-  const picked = dblClick(pp, ec, e) && rawPick !== null && root !== rawPick ? rawPick : root
+  const dbl = dblClick(pp, ec, e)
+  const picked = dbl && rawPick !== null && root !== rawPick ? rawPick : root
   if (picked) {
     if (e.shiftKey) {
       ec.store.toggleSelect(picked)
       return
     }
     if (s.selectedIds.length === 1 && s.selectedIds[0] === picked) {
+      // a double-click on the selected custom part opens it in the Part Editor. Not while running: opening stops
+      // the run, which a double-click aimed at a part should not do. Inside the editor the part is already open.
+      if (dbl && !s.running && s.focusedPartId === null && s.scene.parts.find((p) => p.id === picked)?.type === 'part') {
+        ec.openPartScene(picked)
+        return
+      }
       // re-grabbing the already-selected part body free-translates it on the
       // camera-facing plane; axis-lock keys constrain it
       if (s.tool === 'move' || s.tool === 'transform') dragOps.beginGizmoDrag(ec, e, 'view', s)
@@ -293,18 +300,26 @@ export function onPointerMove(pp: PointerPress, ec: EditorController, e: Pointer
     return
   }
   if (e.pointerId !== drag.pointerId) return
+  // Every drag here is made with a button held, so a move with none means the release was lost (Alt-Tab mid-drag
+  // swallows the pointerup). Cancel, as Escape does, rather than keep moving the part with no button down.
+  if (e.buttons === 0) {
+    dragOps.cancelActiveDrag(ec)
+    return
+  }
+  // the snap-invert modifier: Ctrl, or Cmd on a Mac, the way the keymap reads "ctrl" (core/keymap.ts matchesChord)
+  const snapKey = e.ctrlKey || e.metaKey
   switch (drag.kind) {
     case 'band':
       dragOps.moveBand(ec, drag, e)
       break
     case 'gizmo':
-      dragOps.moveGizmo(ec, drag, e.clientX, e.clientY, e.ctrlKey, e.altKey, e.shiftKey)
+      dragOps.moveGizmo(ec, drag, e.clientX, e.clientY, snapKey, e.altKey, e.shiftKey)
       break
     case 'rigNode':
-      dragOps.moveRigNode(ec, drag, e.clientX, e.clientY, e.ctrlKey, e.shiftKey)
+      dragOps.moveRigNode(ec, drag, e.clientX, e.clientY, snapKey, e.shiftKey)
       break
     case 'rotate':
-      dragOps.moveRotate(ec, drag, e.clientX, e.clientY, e.ctrlKey, e.shiftKey, e.altKey)
+      dragOps.moveRotate(ec, drag, e.clientX, e.clientY, snapKey, e.shiftKey, e.altKey)
       break
     case 'resize':
       dragOps.moveResize(ec, drag, e)

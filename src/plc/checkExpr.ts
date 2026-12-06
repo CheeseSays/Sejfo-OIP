@@ -1,15 +1,15 @@
 // Expression typing for the type checker (checker.ts): infers each expression's IEC type and writes it onto the
 // node, including the operator rules for numbers, durations, dates and strings.
 
-import { builtinResultType, calendarOperatorType, isBuiltinFunc, orderStandardArgs } from './builtins'
-import { checkStore, isLiteralTree, retypeLiteralTree } from './checkAssign'
+import { builtinResultType, calendarOperatorType, isBuiltinFunc, orderStandardArgs, typedByArgs } from './builtins'
+import { checkStore, isLiteralTree, retypeLiteralTree, widenLiteralReal } from './checkAssign'
 import { checkMcall, isNull, pointerOf } from './checkCalls'
 import { become, declTypeName, exprEnum, lookup, placeText, sameDataType, type Scope, typeName } from './checkScope'
 import { LD_ROLES, ladderRole } from './ladder/ladder'
 import { type EnumDefMap, fbDecls, type FbDefMap, identKey, isFb, isScalarType } from './program'
-import { FB_POSITIONAL, fbMemberType, isBitString, isCalendar, isInt, isReal, isString, isTime, widen, wrap } from './runtime'
+import { FB_POSITIONAL, fbMemberType, is64, isBitString, isCalendar, isInt, isReal, isString, isTime, stringMixFix, widen, wrap, wrap64 } from './runtime'
 import type { DataType, Decl, DeclType, Expr, FbArg, ScalarType, SourcePos, UserFbRef } from './types'
-import { isArray, isEnum, isInterface, isRef, isStruct, isUserFb, StError } from './types'
+import { isArray, isEnum, isInterface, isRef, isStruct, isUserFb, StError, isStringType } from './types'
 
 /**
  * Reject a place that a graphical dialect's element requires to be BOOL, in that dialect's words.
@@ -53,7 +53,7 @@ function fbOutput(ref: UserFbRef, member: string, fbDefs: FbDefMap): { name: str
  *
  * The parser cannot do this: it does not know the instance's TYPE, so it does not know what
  * the block's parameters are. Naming them here, before any of the checks below run, means
- * everything downstream - the type checks, the interpreter, the emitter, both exporters -
+ * everything downstream - the type checks, both scan engines, both exporters -
  * keeps seeing an ordinary named call and needs no case of its own.
  *
  * A short list is allowed, leaving the trailing parameters unwritten, because a formal call
@@ -136,12 +136,28 @@ export function inferType(e: Expr, scope: Scope): DataType {
       // at DINT width instead of wrapping at INT's 16 bits. (The lexer only produces
       // non-negative literals; `-` is a unary op on top.)
       if (e.declared) {
+        if (is64(e.declared)) {
+          // a 64-bit integer is judged by its exact value, which `value` may have rounded
+          const exact = e.real || !Number.isInteger(e.value) ? null : BigInt(e.big ?? e.value)
+          if (exact === null || wrap64(e.declared, exact) !== exact) throw new StError(`${exact ?? e.value} does not fit in ${e.declared}`, e.pos)
+          e.t = e.declared
+          e.big = exact.toString()
+          return e.declared
+        }
         if (isInt(e.declared) && (!Number.isInteger(e.value) || wrap(e.declared, e.value) !== e.value)) {
-          throw new StError(`${e.value} does not fit in ${e.declared}`, e.pos)
+          throw new StError(`${e.big ?? e.value} does not fit in ${e.declared}`, e.pos)
         }
         e.t = e.declared
         e.value = wrap(e.declared, e.value) // a REAL literal is stored at f32
         return e.declared
+      }
+      // past 32 bits a whole number is a 64-bit integer: LINT while it fits, ULINT up to 2^64 - 1
+      if (!e.real && e.value > 4294967295) {
+        const exact = BigInt(e.big ?? e.value)
+        if (exact > 0xffff_ffff_ffff_ffffn) throw new StError(`${exact} does not fit in any integer type: the widest (LINT, ULINT, LWORD) hold 64 bits`, e.pos)
+        e.big = exact.toString()
+        e.t = exact <= 0x7fff_ffff_ffff_ffffn ? 'LINT' : 'ULINT'
+        return e.t
       }
       // not rounded to the inferred type: literal typing here is by magnitude, not by
       // context, so pre-rounding an untyped `0.1` to REAL would silently throw away the
@@ -156,8 +172,8 @@ export function inferType(e: Expr, scope: Scope): DataType {
       e.t = 'BOOL'
       return 'BOOL'
     case 'str':
-      e.t = 'STRING'
-      return 'STRING'
+      e.t = e.wide ? 'WSTRING' : 'STRING'
+      return e.t
     case 'var': {
       // `Mode#Idle` always means the member, whatever else shares its name; a bare member name is
       // an enumeration constant too, unless a variable of that name shadows it
@@ -267,8 +283,8 @@ export function inferType(e: Expr, scope: Scope): DataType {
         return out.type
       }
       // IEC gives a STRING no members at all, so the program is told what it has instead
-      if (ot === 'STRING') {
-        throw new StError(`'.${e.field}': a STRING has no members in IEC 61131-3 - read its length with LEN() and its characters with MID()`, e.pos, e.field.length)
+      if (isStringType(ot)) {
+        throw new StError(`'.${e.field}': a ${ot} has no members in IEC 61131-3 - read its length with LEN() and its characters with MID()`, e.pos, e.field.length)
       }
       if (!isStruct(ot)) throw new StError(`'.${e.field}' on a value that is not a struct`, e.pos, e.field.length)
       const f = scope.structs.get(identKey(ot.struct))?.fields.find((x) => identKey(x.name) === identKey(e.field))
@@ -287,7 +303,7 @@ export function inferType(e: Expr, scope: Scope): DataType {
       if (!isScalarType(ot) || !isInt(ot) || exprEnum(e.obj)) {
         throw new StError(`'${text}' addresses a bit, and '${placeText(e.obj)}' is ${typeName(ot)}: only an integer (SINT, INT, DINT, BYTE, WORD, DWORD...) has bits`, e.pos, text.length)
       }
-      const width = ot === 'SINT' || ot === 'USINT' || ot === 'BYTE' ? 8 : ot === 'INT' || ot === 'UINT' || ot === 'WORD' ? 16 : 32
+      const width = ot === 'SINT' || ot === 'USINT' || ot === 'BYTE' ? 8 : ot === 'INT' || ot === 'UINT' || ot === 'WORD' ? 16 : is64(ot) ? 64 : 32
       if (e.bit >= width) throw new StError(`'${text}': ${ot} has bits 0..${width - 1}`, e.pos, text.length)
       e.t = 'BOOL'
       return 'BOOL'
@@ -353,6 +369,8 @@ export function inferType(e: Expr, scope: Scope): DataType {
         const argTypes = e.args.map((a) => infer(a, scope))
         e.name = upper // the standard function library is spelled upper case
         e.t = builtinResultType(upper, argTypes, e.pos)
+        // an untyped argument beside an LREAL one is an LREAL, as it is beside an operator
+        if (e.t === 'LREAL' && typedByArgs(upper, e.args)) e.args.forEach(widenLiteralReal)
         return e.t
       }
       const def = scope.funcs.get(upper)
@@ -363,7 +381,6 @@ export function inferType(e: Expr, scope: Scope): DataType {
       e.name = def.name
       const inputs = def.decls.filter((d) => d.section === 'VAR_INPUT')
       if (e.names) orderFormalArgs(e, inputs, def.name)
-      if (e.slots) def.omittable = true
       // a positional call gives every input (MATIEC also takes one that stops short, which this engine does not)
       if (!e.slots && e.args.length !== inputs.length) throw new StError(`'${e.name}' expects ${inputs.length} argument(s), got ${e.args.length}`, e.pos)
       e.args.forEach((arg, k) => {
@@ -473,23 +490,24 @@ function needBitString(op: string, t: ScalarType, side: Expr): void {
 /** The mirror: arithmetic is `ANY_NUM`, so a bit string has to be converted to do sums. */
 function needNumeric(op: string, t: ScalarType, side: Expr): void {
   if (!isBitString(t) || isLiteralTree(side)) return
-  const asNum = t === 'BYTE' ? 'USINT' : t === 'WORD' ? 'UINT' : 'UDINT'
+  const asNum = t === 'BYTE' ? 'USINT' : t === 'WORD' ? 'UINT' : t === 'LWORD' ? 'ULINT' : 'UDINT'
   throw new StError(
     `${op} is arithmetic; '${t}' is a bit string, which IEC does not do arithmetic on (convert it: ${t}_TO_${asNum}(...))`,
     side.pos,
   )
 }
 
-/** STRING is ordered but not arithmetic: the six comparisons work (lexicographic, by
- *  character code) and nothing else does. IEC has no string `+`, so accepting one would
+/** STRING and WSTRING are ordered but not arithmetic: the six comparisons work (lexicographic, by
+ *  character code) between two of the same kind, and nothing else does. IEC has no string `+`, so accepting one would
  *  build here and fail on the target - the exact portability defect to refuse. */
 function inferStringBinary(e: Extract<Expr, { node: 'binary' }>, lt: ScalarType, rt: ScalarType, isCompare: boolean): ScalarType {
   if (!(isString(lt) && isString(rt))) {
-    throw new StError(`cannot ${isCompare ? 'compare' : 'combine'} ${lt} with ${rt}; both sides must be STRING`, e.pos)
+    throw new StError(`cannot ${isCompare ? 'compare' : 'combine'} ${lt} with ${rt}; both sides must be ${isString(lt) ? lt : rt}`, e.pos)
   }
+  if (lt !== rt) throw new StError(`cannot ${isCompare ? 'compare' : 'combine'} ${lt} with ${rt}; ${stringMixFix(lt, rt)}`, e.pos)
   if (isCompare) return 'BOOL'
   const fix = e.op === '+' ? '; use CONCAT(a, b) to join strings' : ''
-  throw new StError(`${e.op} is not defined on STRING operands${fix}`, e.pos)
+  throw new StError(`${e.op} is not defined on ${lt} operands${fix}`, e.pos)
 }
 
 function inferBinary(e: Extract<Expr, { node: 'binary' }>, scope: Scope): ScalarType {
@@ -521,6 +539,8 @@ function inferBinary(e: Extract<Expr, { node: 'binary' }>, scope: Scope): Scalar
   } else if (isLiteralTree(e.right) && !isLiteralTree(e.left)) {
     if (retypeLiteralTree(e.right, lt)) rt = lt
   }
+  if (lt === 'LREAL' && widenLiteralReal(e.right)) rt = lt
+  else if (rt === 'LREAL' && widenLiteralReal(e.left)) lt = rt
   const op = e.op
   const isCompare = op === '=' || op === '<>' || op === '<' || op === '>' || op === '<=' || op === '>='
   if (isCalendar(lt) || isCalendar(rt)) return inferCalendarBinary(e, lt, rt, isCompare)

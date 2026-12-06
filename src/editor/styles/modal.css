@@ -54,33 +54,6 @@
   line-height: 1.5;
 }
 
-/* asks before a room's part code runs here (components/RoomCodePrompt.tsx, collab/codeTrust.ts) */
-.room-code-dialog {
-  width: min(480px, 100%);
-}
-
-.room-code-list {
-  margin: 0 0 4px;
-  padding: 0 0 0 18px;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.room-code-name {
-  font-weight: 600;
-  margin-right: 6px;
-}
-
-.room-code-note {
-  color: var(--text-dim);
-}
-
-.room-code-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
 /* amber, not the autosave banner's red: nothing is being lost, something is being withheld on purpose */
 .room-code-banner {
   border-color: #7a5a2b;
@@ -237,6 +210,133 @@
 /* what a breaking change breaks in this project (plc/updateImpact.ts): the project's facts, not the part's */
 .part-updates-impact {
   color: var(--text-dim);
+}
+
+/* a xacro robot's on/off arguments, asked before it imports (components/RobotOptionsDialog.tsx) */
+.robot-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.robot-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.robot-options-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* a product model read as an assembly (components/ProductImportDialog.tsx): its pieces, base first, in build order */
+.author-dialog.product-import {
+  width: min(560px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.product-import .name-dialog-row {
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.product-import-heading {
+  font-weight: 600;
+  margin: 0 0 6px;
+}
+
+.product-import-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 14px;
+  max-height: 32vh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+.product-import-row {
+  display: grid;
+  grid-template-columns: auto 64px 1fr 132px auto auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+
+.product-import-row.is-off .product-import-node,
+.product-import-row.is-off .product-import-size {
+  opacity: 0.5;
+}
+
+/* what a piece is in the product: said in words, with the fixture and the base set apart from the steps */
+.product-import-role {
+  font-size: 11px;
+  text-align: center;
+  padding: 1px 0;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+}
+
+.product-import-role.is-fixture,
+.product-import-role.is-base {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.product-import-role.is-off {
+  border-color: transparent;
+}
+
+.product-import-node {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* a piece's name, which can be changed from the model's */
+.product-import-row .product-import-name {
+  min-width: 0;
+  font: inherit;
+  padding: 2px 6px;
+}
+
+.product-import-size,
+.product-import-note,
+.product-import-hint {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.product-import-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.product-import-hint {
+  margin: -2px 0 2px 24px;
+}
+
+.product-import-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.product-import-file + .product-import-hint {
+  margin-left: 0;
+}
+
+.product-import-note {
+  margin-right: auto;
+  align-self: center;
 }
 
 /* the one-field naming dialog (components/NameDialog.tsx): window.prompt throws in the Electron shell */

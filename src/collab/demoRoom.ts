@@ -1,3 +1,4 @@
+import { PLC_MODULE_META } from './schema'
 import * as Y from 'yjs'
 import type { SceneJSON, SimRate } from '../core/types'
 import type { Controller } from '../core/controller'
@@ -124,7 +125,7 @@ function clearContent(ydoc: Y.Doc): void {
   const text = stProgramText(ydoc)
   if (text.length > 0) text.delete(0, text.length)
   const meta = metaMap(ydoc)
-  for (const key of ['version', ST_SCAN_MS_META, ST_CONTROLLER_META, ST_DIALECT_META, SIM_HZ_META, DEMO_SEED_META]) {
+  for (const key of ['version', ST_SCAN_MS_META, ST_CONTROLLER_META, ST_DIALECT_META, PLC_MODULE_META, SIM_HZ_META, DEMO_SEED_META]) {
     if (meta.has(key)) meta.delete(key)
   }
 }

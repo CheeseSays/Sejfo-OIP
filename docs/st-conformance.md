@@ -20,7 +20,7 @@ document is the ledger behind that claim: the subset boundary, the divergences, 
 |-------|----------------|-------|
 | Unit suite | Behaviour of each language feature | [src/plc/plc.test.ts](../src/plc/plc.test.ts) |
 | Golden corpus | Expected values derived by hand from IEC 61131-3 and checked against the open-source oracles below, never taken from running our own engine | [src/plc/conformanceCases.ts](../src/plc/conformanceCases.ts) |
-| Differential | The AST interpreter and the ST→TS emitter agree scan-for-scan, so "shown == executed" | [src/plc/conformance.test.ts](../src/plc/conformance.test.ts) |
+| Differential | The typed engine every program runs on and the AST walker, its reference, agree on everything each holds after every scan | [src/plc/scanEngines.test.ts](../src/plc/scanEngines.test.ts), [docs/plc-typed-storage.md](plc-typed-storage.md) |
 | **External oracle (2nd ed.)** | The goldens themselves are right: the corpus is replayed through MATIEC (`iec2c`), a real IEC compiler | [scripts/oracle-matiec.mjs](../scripts/oracle-matiec.mjs), [.github/workflows/st-oracle.yml](../.github/workflows/st-oracle.yml) |
 | **External oracle (3rd ed.)** | The edition boundary: a 3rd-edition compiler builds what MATIEC refuses only for being old; with `--execute`, every case it compiles is built with g++, run scan by scan and diffed against the goldens, its known gaps listed in `RUN_GAPS` | [scripts/oracle-strucpp.mjs](../scripts/oracle-strucpp.mjs), [src/plc/oracleStrucpp.ts](../src/plc/oracleStrucpp.ts) |
 | **External oracle (interchange)** | Every exported document is valid against PLCopen's own TC6 schema | [scripts/oracle-plcopen.mjs](../scripts/oracle-plcopen.mjs) |
@@ -37,6 +37,16 @@ The MATIEC oracle can, in two tiers, both blocking in CI:
 - **Tier 2, semantic diff.** The generated C is built and stepped with the corpus inputs, and the variable image
   is diffed against the goldens: a wrong answer rather than a wrong program. A case with a `divergence` note is
   reported against that note rather than failed.
+- **Every other value.** A golden names only what its author thought to check, so a case whose goldens agree is
+  then compared on every value no golden names, against what this engine holds there after the same scan
+  ([scripts/lib/engine-image.mjs](../scripts/lib/engine-image.mjs)): each variable, array element, structure field
+  and member of a block instance that the compiler's own program also holds under that name, an enumeration as its
+  member's number. A standard block's kept inputs are compared too, with an edge's memory and a timer's last `IN`
+  under the library's names for them (`M`, `PREV_IN`). A timer's running flag and start time are not: the library
+  keeps a state number and its own clock reading there, with no value of one meaning on both sides. A `FOR` variable read one
+  less here than on every compiler asked until this was added (the corpus had 22 loops and no golden that listed
+  one's variable), and a `TP` held `ET` at `PT` one scan longer. A run that compares fewer such values than its
+  floor fails, so the check cannot go quiet. The STruC++ run does the same.
 
 Run it with `npm run st-oracle` (needs `iec2c` on PATH or `IEC2C=`), or `npm run st-oracle:dry` to render the
 programs with no toolchain. On Windows, [scripts/oracle-wsl.sh](../scripts/oracle-wsl.sh) builds CI's pinned
@@ -103,8 +113,9 @@ the generated code, not an OpenPLC runtime. STruC++ 0.6.2's gaps are in `RUN_GAP
 - different answers: `REAL_TO_INT` rounding a tie away from zero (pinned at every integer width and from
   `LREAL`), `NOT` of an integer literal as a logical NOT, `CTD` / `CTUD` counting on the falling edge of `CD`, a
   PROGRAM's array and expression-valued `CONSTANT` losing their starting value (a function block's and a
-  FUNCTION's keep theirs), `DATE - DATE` as days, a calendar value printed as its count, and a PROGRAM with no
-  task put on the first task.
+  FUNCTION's keep theirs), `DATE - DATE` as days, a calendar value printed as its count, a PROGRAM with no
+  task put on the first task, and a `FOR` bound written as a literal past 2^53 read as the nearest double (one
+  pass too many; the same bound in a `LINT` variable is read exactly).
 
 These are gaps in what OpenPLC's newer editor builds, not in this engine, so the engine keeps its answers and the
 export warns where a program meets one (`export.ts` `strucppWarnings`, "OpenPLC v4 (its compiler, STruC++
@@ -124,6 +135,15 @@ spelling. A `TYPE Str16 : STRING[16]` hoist is no workaround (MATIEC's `simple_s
 string type name). So the renderer emits what the author wrote, the corpus uses unsized `STRING` wherever capacity
 is not the subject, and the one capacity case is withheld from both oracles with the diagnosis.
 
+**Neither compiler can check a `WSTRING` beyond its declaration.** Measured by compiling small programs through
+each. MATIEC parses the type and a double-quoted literal, then stops on the literal with an internal compiler
+error (`generate_c_base.cc`), and its string functions and comparisons take no WSTRING. STruC++ 0.6.2 compiles a
+declaration, a literal with its escapes, an assignment and the two conversions to and from `STRING`, and its
+output builds; it refuses a `STRING` stored into a `WSTRING`. Its runtime has no string function or comparison
+for the type, so those programs compile and then fail to build, and it reads no `WSTRING[n]`. MATIEC refuses
+the two mixing cases that hold no literal, which stay in the replay. Every other WSTRING case is withheld
+with this diagnosis and held to its goldens on both scan engines, and export warns when a program uses the type.
+
 ### BCD: the standard disagrees with itself
 
 This engine has the signed pair `BCD_TO_INT` / `INT_TO_BCD`. IEC's normative conversion table defines BCD over
@@ -136,31 +156,19 @@ STruC++ 0.6.2 builds the case. So it is an `editionReject`, checked both ways on
 provide the unsigned names, so no single BCD spelling compiles both here and on a strict 2nd-edition toolchain:
 **a program bound for such a toolchain needs its BCD calls changed to the unsigned names by hand.**
 
-### Interpreter and emitted TypeScript
+### What no external compiler can be asked
 
-The differential layer holds the interpreter and the emitted TypeScript ([emit.ts](../src/plc/emit.ts)) to the
-same answers, so the emitted module calls runtime helpers wherever JS would differ:
-
-- BOOL `AND` / `OR` through `andB` / `orB`, which evaluate both operands (divergence 11); `XOR` stays an
-  operator, and a bit-string `AND` / `OR` combines every bit.
-- Subscripts through `elemAt` / `elemSet`, with the bounds and the interpreter's message. An indexed place is
-  never a JS lvalue: the last index goes through `elemSet`, earlier ones through `elemAt`, in `assignPlace`'s
-  order, covering all three store sites (assignment, `VAR_IN_OUT` copy-back, output binding).
-- A subrange store through `inRange`, after the width coercion and before the store, mirroring `checkRange`.
-- `WHILE` / `REPEAT` past `MAX_LOOP_ITERATIONS`, and `FOR ... BY 0`, fault. The cap lives in `runtime.ts` so both
-  backends count to the same number; `loopGuard` and `forStep` carry it into the emitted module.
-
-The emitted TypeScript is an export and teaching artifact, not the execution path. Checks that cannot go to an
-external compiler (an out-of-range store is undefined behaviour in C; a runaway loop hangs the replay binary) are
-pinned on the helpers in `builtins.test.ts` and on the emitter in `plc.test.ts`, as is the side effect of a call
-on the decided side of an `AND` (it needs a FUNCTION reaching a global, permissiveness 1). A corpus case whose
-golden is a fault reaches the external run by shape: `npm run st-oracle` reports "expected 0 scan lines, got 1"
-against its `divergence` field and stays green.
+Some checks cannot go to an external compiler: an out-of-range store is undefined behaviour in C, and a runaway
+loop hangs the replay binary. Those are pinned in-process, on both engines: a loop past `MAX_LOOP_ITERATIONS`, a
+`FOR ... BY 0`, a store outside a subrange and a write outside an array in `builtins.test.ts` ("faults that stop a
+scan"), and the side effect of a call on the decided side of an `AND` in `plc.test.ts` (it needs a FUNCTION
+reaching a global, permissiveness 1). A corpus case whose golden is a fault reaches the external run by shape:
+`npm run st-oracle` reports "expected 0 scan lines, got 1" against its `divergence` field and stays green.
 
 ### Object orientation and references: METHOD, EXTENDS, INTERFACE, REF_TO
 
 IEC's 3rd edition put methods, interfaces and inheritance on function blocks, and added references (`REF_TO`).
-They are implemented in the checker, both scan engines and the emitted TypeScript. MATIEC refuses all of it, so
+They are implemented in the checker and both scan engines. MATIEC refuses all of it, so
 every OOP case is an `editionReject`; STruC++ 0.6.2 builds each case but the interface variables and the gaps below,
 and `--execute` runs what it builds. Interface variables are checked in-process only.
 
@@ -299,9 +307,10 @@ must be a variable of exactly the declared type, since the block writes through 
 (`END_IF`) is read as a tolerated input form and written back with it on export
 ([Known permissiveness](#known-permissiveness) item 5).
 
-**Types.** `BOOL`; signed (`SINT`/`INT`/`DINT`), unsigned (`USINT`/`UINT`/`UDINT`) and bit-string
-(`BYTE`/`WORD`/`DWORD`) integers kept apart; `REAL`, `LREAL`, `TIME`, `DATE`, `TIME_OF_DAY`/`TOD`,
-`DATE_AND_TIME`/`DT` (see [Dates and times of day](#dates-and-times-of-day)), `STRING`; with width-correct
+**Types.** `BOOL`; signed (`SINT`/`INT`/`DINT`/`LINT`), unsigned (`USINT`/`UINT`/`UDINT`/`ULINT`) and bit-string
+(`BYTE`/`WORD`/`DWORD`/`LWORD`) integers kept apart, the 64-bit ones exact over their whole range (see
+[64-bit integers](#64-bit-integers)); `REAL`, `LREAL`, `TIME`, `DATE`, `TIME_OF_DAY`/`TOD`,
+`DATE_AND_TIME`/`DT` (see [Dates and times of day](#dates-and-times-of-day)), `STRING`, `WSTRING`; with width-correct
 two's-complement wrapping, IEC widening, ties-to-even narrowing, truncating integer division and `MOD` taking the
 dividend's sign.
 
@@ -311,7 +320,7 @@ shifts/rotates on bit strings. `aByte + 1`, `NOT anInt` and `SHR(anInt, 1)` are 
 `w AND 255` and `nw := NOT 0` are ordinary ST.
 
 **`REAL` is single precision**, as on every target (MATIEC maps it to C `float`): it rounds to f32 after every
-operation through the one `wrap()` both the interpreter and the emitter call, so `0.4` reads `0.4000000059604645`.
+operation, so `0.4` reads `0.4000000059604645`.
 
 **`TIME` is a distinct type carrying milliseconds.** `PT` and `ET` are `TIME`, so `PT := 300` does not compile and
 `T#1s + 1` is not 1001. Durations add, subtract, scale by a number and compare, and never mix with numbers
@@ -340,13 +349,26 @@ yielding 0 for nonsense (this engine's rule).
 1-based, `MID` is `(IN, L, P)`. A `STRING` shows in the watch table and value overlay but does not drive the scene
 (tag bindings stay numeric/boolean).
 
+**`WSTRING` is a type of its own.** `w : WSTRING[20]` is declared, bounded, truncated and defaulted to 80 as a
+`STRING` is, and it is a struct field, an array element, a function result, a `VAR_IN_OUT` and the target of a
+`REF_TO` on the same terms. Its literal is double-quoted (`"wide"`), with the escapes `$"`, `$$`,
+`$L`/`$N`/`$P`/`$R`/`$T` and a four-hex-digit code unit (`$00E9`); a STRING literal keeps its two-digit `$0D`.
+A single quote is an ordinary character in a WSTRING literal, and a double quote in a STRING literal. The string
+library, the comparisons, `MIN`/`MAX`/`LIMIT` and `SEL`/`MUX` take either kind and answer the kind they were
+given. The two never mix: an assignment, a comparison or a call holding one of each is refused, and the message
+names `WSTRING_TO_STRING` or `STRING_TO_WSTRING`. The `<src>_TO_<dst>` family includes `WSTRING` at both ends
+with the same formats and parsing as `STRING`, and a conversion reads text only of the kind its name says
+(`STRING_TO_INT` of a WSTRING is refused). Length and position count UTF-16 code units, so a character outside
+the basic plane counts as two. That count, and refusing the wrong kind of text in a conversion, are this
+engine's rules.
+
 **`&` is `AND`**, both in IEC's operator table and used by Annex F; it lexes to `AND` everywhere, and export keeps
 the author's spelling. **`0` and `1` are `BOOL` literals** beside `FALSE`/`TRUE` (the standard's examples write
 `Q : BOOL := 0;`), bare literals only: `INT#1`, an integer variable or `2` still need a conversion.
 
 **Literals.** Decimal, based (`16#FF`, `2#1010_1010`, `8#17`), typed (`INT#5`, `REAL#1.5`, `WORD#16#FF`), duration
 (`T#1m30s`, `TIME#500ms`) and exponent (`1.0E-3`), `_` as a digit separator. An untyped literal takes its type from
-context (`si : SINT := 127`, `rsi := si + 1`); a typed literal that does not fit (`INT#40000`) is rejected.
+context (`si : SINT := 127`, `rsi := si + 1`), through a standard function too (`lr := SQRT(2.0)` is an `LREAL` root); a typed literal that does not fit (`INT#40000`) is rejected.
 
 **Assignments and arguments are type-checked** (stores, initialisers, function arguments, block inputs). Only
 IEC's safe widenings are implicit: up a signed chain, up a bit-string chain, any integer into a real, `REAL`→
@@ -359,8 +381,25 @@ its inputs between calls, as a user block does: an input a call leaves out has t
 (`FALSE`, `0` or `T#0s` before any call gave one), so `t(IN := go, PT := T#2s);` then `t(IN := go);` still times
 2 s. Timers: [Timers read the controller clock](#timers-read-the-controller-clock).
 
-**Standard functions.** `ABS`, `MIN`, `MAX`, `LIMIT`, `SEL`, `MUX`, the REAL math set
-(`SQRT`/`LN`/`LOG`/`EXP`/`EXPT`/trig), `TRUNC`, `SHL`/`SHR`/`ROL`/`ROR`, the `<src>_TO_<dst>` family,
+**Typed counters.** `CTU_DINT`, `CTU_LINT`, `CTU_UDINT`, `CTU_ULINT` and the same four of `CTD` and `CTUD`: each is
+its plain counter with `PV` and `CV` of the type it names, and the same inputs and outputs. The count stops at the
+limits of that type, as the plain ones stop at an `INT`'s: a `CTU` at the greatest value, a `CTD` at 0, and a
+`CTUD` at the greatest and the least (0 for an unsigned type). A 64-bit one counts exactly
+([64-bit integers](#64-bit-integers)). The ladder catalogue lists them with the counters; the OPC UA server
+publishes a `CV` in its own type and leaves a 64-bit one out, as it does a 64-bit variable.
+
+**Edge-detecting inputs.** `VAR_INPUT Go : BOOL R_EDGE; END_VAR` in a `FUNCTION_BLOCK` (and `F_EDGE`): inside the
+block `Go` is TRUE only on a call whose argument rose (fell) since the call before, as an `R_TRIG` (`F_TRIG`) of
+its own on that input would say. The first call compares with FALSE. A call that leaves the input out sees no
+edge, since the input keeps what the last call gave it. It is lowered when the block is parsed
+([edgeInputs.ts](../src/plc/edgeInputs.ts)), so both engines run ordinary statements. A METHOD of the block reads
+the edge its body last worked out. A block that EXTENDS one with an edge input is refused by name: the edge is
+worked out once at the head of the base's body, which a derived body replaces and may or may not run through
+`SUPER^()`. The qualifier is refused anywhere but on a `BOOL` in `VAR_INPUT` of a function block. IEC text export keeps
+it; PLCopen XML has no place for it on a variable, so that export writes a plain `BOOL` and warns.
+
+**Standard functions.** `ABS`, `MIN`, `MAX`, `LIMIT`, `SEL`, `MUX`, the real math set
+(`SQRT`/`LN`/`LOG`/`EXP`/`EXPT`/trig, each answering in its input's type: an `LREAL` in an `LREAL`), `TRUNC`, `SHL`/`SHR`/`ROL`/`ROR`, the `<src>_TO_<dst>` family,
 `BCD_TO_INT` / `INT_TO_BCD`, and the functional operators (`ADD`, `SUB`, `MUL`, `DIV`, `MOVE`, and the comparison
 chains `GT`/`GE`/`EQ`/`LE`/`LT`/`NE`, `GT(a, b, c)` meaning `a > b AND b > c`). On a duration or a date they take the
 operators' rules (`ADD(t, 5)` refused like `t + 5`; `DIV` truncates like `/`). `ADD` and `MUL` with three or more
@@ -377,12 +416,42 @@ value (known gap `omitted-input-no-initial`). A positional call gives every inpu
 short).
 
 **Identifiers are case-insensitive**: names colliding only in case are duplicates, and the declared spelling is
-what the watch table, emitter and tag bindings see.
+what the watch table and tag bindings see.
+
+### 64-bit integers
+
+`LINT`, `ULINT` and `LWORD` are exact over their whole range: literals, arithmetic, comparisons, bit operations,
+shifts, bit access (`w.63`), conversions, `CASE`, `FOR`, arrays, structures, function blocks and functions. A
+JavaScript number holds a whole number exactly only up to 2^53, so a value of one of these types is never a number
+inside the engine: it is a bigint in the walker and an `i64` in a WebAssembly body, and the oracle holds the two
+together ([int64.test.ts](../src/plc/int64.test.ts), which also runs programs made at random on both).
+
+- **Literals.** A whole-number literal past 32 bits is a `LINT`, and a `ULINT` past 2^63 - 1. One past 2^64 - 1 is
+  refused. `LINT#`, `ULINT#` and `LWORD#` typed literals and based literals (`16#FFFF_FFFF_FFFF_FFFF`) keep every
+  digit.
+- **Overflow wraps** at 64 bits, as it does at every width. The least `LINT` divided by -1 wraps to itself.
+- **Widening.** Each family gains its 64-bit member (`DINT` into `LINT`, `UDINT` into `ULINT`, `DWORD` into
+  `LWORD`), and a 64-bit integer goes into a real without a conversion, rounding to the nearest value the real
+  holds. Narrowing needs the conversion and keeps the low bits (`LINT_TO_DINT`).
+- **Outside the engine a value is a number or its digits.** The watch table, `get`, a saved value and an agent's
+  read give a 64-bit integer as a number while a number holds it exactly, and as its decimal digits in a string past
+  2^53, so nothing meets a bigint (which JSON refuses). `BigInt(value)` is exact from either form, and a write takes
+  either. The editor shows the digits unquoted. A value typed into the Watch dock or held by a force travels to the
+  simulation as a number, so it is exact up to 2^53 and refused past it.
+- **A 64-bit variable is not wired to a part or a protocol client.** A scene tag and every protocol here carry a
+  number. Such a variable is left out of the program's inputs, outputs and wirable tags, the Inspector and the
+  Problems panel say why a tag naming one connects to nothing, the OPC UA server does not publish it, and a
+  long-word address (`%IL0`) is refused. Convert it into a `DINT` or an `LREAL` variable and wire that.
+
+Three rules are this engine's own, where IEC asks for a conversion and so defines nothing (divergences 13 to 15).
+
+MATIEC builds and agrees with every replayed case. STruC++ agrees with all but one, a `FOR` bound written as a
+literal past 2^53 (known gap `for-bound-literal-past-2-53`; export warns).
 
 ### Timers read the controller clock
 
 The engine keeps a controller clock in whole nanoseconds (MATIEC's resolution), moved on each scan by its `dt`,
-rounded the way the tier-2 harness steps `__CURRENT_TIME`; the emitted TypeScript keeps it on `S.__now`. `TON`,
+rounded the way the tier-2 harness steps `__CURRENT_TIME`. `TON`,
 `TOF` and `TP` follow IEC's bodies: the starting call notes the clock (`START_TIME`) and evaluates nothing else, so
 `ET` is 0 on that scan, and later calls measure `CURRENT_TIME - START_TIME`. A `TON` with `PT := T#0.3s` at 0.1 s
 fires on the fourth scan, and `TP`'s completion scan sets `Q := FALSE` and `ET := PT` together.
@@ -458,7 +527,7 @@ A file can declare `PROGRAM`s and a `CONFIGURATION` that runs them.
   it is not. It declares no storage.
 
 **Checked against MATIEC** (tiers 1 and 2): a two-rate controller, tasks due together running by `PRIORITY`, a
-continuous program after the periodic ones, a slow task's timer advancing by its period. It also refuses what this
+program with no task after the periodic ones, a slow task's timer advancing by its period. It also refuses what this
 engine refuses: a `VAR_EXTERNAL` of the wrong type, a non-`CONSTANT` external of a `CONSTANT` global, a write
 through `VAR_EXTERNAL CONSTANT`, an instance of a `FUNCTION_BLOCK`, a `TASK` with no `PRIORITY` or arguments out of
 order, two instances with one name. Recorded on the cases:
@@ -526,11 +595,11 @@ both; the tier-2 harness backs each address with storage in `LOCATED_VARIABLES.h
 
 | Area | Missing |
 |------|---------|
-| Types | `WSTRING` (a double-quoted literal is rejected by name, so the message says which type is missing rather than "unexpected character"); `LDATE`/`LTOD`/`LDT`; `LINT`, `ULINT`, `LWORD` (64-bit needs exact arithmetic a JS number cannot give; the checker says so by name rather than reporting "unknown type"); a default value on an alias, enumeration or array `TYPE` declaration (`TYPE Count : INT := 5;`; a `STRUCT` field's default is supported) |
-| Declarations | `VAR_ACCESS`, `VAR_CONFIG`, `RETAIN`/`NON_RETAIN` (accepted, no effect), 64-bit (`L`) located variables, and a direct address used in code (see [Located variables](#located-variables)) |
+| Types | `WCHAR` and `CHAR`; `LDATE`/`LTOD`/`LDT` and `LTIME` (the type and an `LTIME#` / `LT#` literal are each refused by name); a default value on an alias, enumeration or array `TYPE` declaration (`TYPE Count : INT := 5;`; a `STRUCT` field's default is supported) |
+| Declarations | `VAR_ACCESS`, `VAR_CONFIG`, `RETAIN`/`NON_RETAIN` (accepted, no effect), 64-bit (`L`) located variables (no I/O point here is 64 bits wide: see [64-bit integers](#64-bit-integers)), and a direct address used in code (see [Located variables](#located-variables)) |
 | Configuration | event tasks (`SINGLE`), instance wiring in the `CONFIGURATION`, more than one `RESOURCE`, `WITH` on a function-block instance (see [Tasks and programs](#tasks-and-programs)) |
 | Statements | FB calls as expressions; leaving an input out of a formal call to a standard function (MATIEC takes it; every input is asked for here) |
-| Library | `SEMA`, a function that reads the date (IEC has none), and the case-mapping/trim string extensions vendors add on top of IEC's nine |
+| Library | `SEMA`, `RTC` and any function that reads the date (the simulator runs on simulated time and never reads the wall clock, and IEC has no such function), and the case-mapping/trim string extensions vendors add on top of IEC's nine |
 | 3rd edition | `CLASS`, `NAMESPACE`, an `ARRAY OF REF_TO`, a reference or an interface in a struct field, and a FUNCTION declaring a `REF_TO`. Each is rejected by name with a substitute where one exists, rather than as a syntax error. `METHOD`, `EXTENDS`/`IMPLEMENTS`, `INTERFACE`, `ABSTRACT`/`FINAL` and `REF_TO` are implemented: see [Object orientation](#object-orientation-and-references-method-extends-interface-ref_to) |
 | Vendor extensions | `PROPERTY`, `VAR_INST`, `REFERENCE TO` / `REF=` / `__ISVALIDREF`, `POINTER TO`, `THIS^`, `AND_THEN`, `OR_ELSE` and `STRUCT EXTENDS`: refused by name, each message naming the IEC form (same section) |
 
@@ -581,6 +650,32 @@ Each is exercised by a corpus case carrying a `divergence` note.
     otherwise; MATIEC checks neither and reads past the array, which hides the bug until much later. The
     read and the subrange store are corpus cases; the out-of-range write is pinned in `builtins.test.ts` (undefined
     behaviour in C).
+13. **An operation whose result is a 64-bit integer converts both operands to that type first.** IEC does not
+    define an operation across the signed and unsigned families. The result type is the wider one (rule 1 for a
+    tie), and at 64 bits there is nothing wider to work in, so each operand is reinterpreted as the result type and
+    the operation is that type's: a `ULINT` divided by a `DINT` of -1 divides by 2^64 - 1. This is what C does.
+    Sums and products are the same either way; only `/` and `MOD` can tell.
+14. **Two whole numbers compare by their values, whatever their types.** A `LINT` of -1 is less than a `ULINT` of
+    2^64 - 1, though the two are the same 64 bits. A 64-bit integer beside a `REAL`, an `LREAL` or a `TIME` is
+    converted to a number first, so it compares as the nearest value a double holds.
+15. **A `FOR` over a 64-bit counter counts in the counter's own type.** Its bounds are converted to that type and
+    its step to a `LINT`, and the loop also ends where the next value would leave the type's range. A narrower
+    counter counts on in wider numbers and wraps only what it stores; at 64 bits there is nothing wider. A narrower
+    counter with a 64-bit bound is refused when the program is checked.
+16. **An `LWORD` shifted by 64 or more is 0**, as a narrower bit string shifted by its whole width is. MATIEC
+    writes a C shift, which is undefined at the full width of a 64-bit value (built for x86 it leaves the word
+    unchanged), so that case is withheld from it.
+17. **Where a counter stops is this engine's rule.** A `CTU` counts up to the greatest value its type holds, a
+    `CTD` counts down to 0, and a `CTUD` counts up to the greatest value and down to the least (0 for an unsigned
+    type). The typed counters follow the same rule at their own type's limits. Implementations differ here:
+    MATIEC's library `CTUD` counts up only while `CV` is below `PV` and down only while it is above 0. The corpus
+    cases stay in the range where both agree, so a program that counts past `PV`, or below 0, should not assume a
+    target does the same.
+18. **A `STRING` holds any character.** An IEC `STRING` is single-byte and a `WSTRING` double-byte. Here both hold
+    UTF-16 code units, so a `STRING` keeps text a single-byte target would not, and `WSTRING_TO_STRING` and
+    `STRING_TO_WSTRING` copy the text unchanged. A program that puts a character past one byte in a `STRING` should
+    not assume a target keeps it; write such text in a `WSTRING`. Case: "WSTRING_TO_STRING and STRING_TO_WSTRING
+    carry the text across".
 
 ## Known permissiveness
 

@@ -117,7 +117,7 @@ function partsUnderPointer(view: PickHost, clientX: number, clientY: number, fir
   view.setPointerRay(clientX, clientY)
   const hits = view.raycaster.intersectObjects(view.raycastParts(), true)
   if (!view.running) {
-    hits.push(...view.raycaster.intersectObjects([view.boxes.group], true))
+    hits.push(...view.raycaster.intersectObjects([view.boxes.group, view.boxes.glass], true))
     hits.sort((a, b) => a.distance - b.distance)
   }
   const ids: string[] = []

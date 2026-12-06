@@ -15,6 +15,7 @@
 // left, samples the same texels, so neither is flipped here.
 import * as THREE from 'three'
 import { getOipModelApi } from './desktop/desktopModelBridge'
+import { ImportCancelled, throwIfCancelled } from './importCancel'
 import { usdToGlb, type UsdImage, type UsdMaterial, type UsdPiece, type UsdTextureRef, type UsdToGlbStats, type UsdWrap } from '../core/usdToGlb'
 
 export type UsdDetail = 'full' | 'reduced'
@@ -24,9 +25,11 @@ export interface UsdImportOptions {
   detail: UsdDetail
   /** the longest side of an imported texture, in pixels */
   maxTextureSize: number
+  /** one mesh per material, or (false) a node per prim, so moving parts can be split out and jointed */
+  mergeByMaterial: boolean
 }
 
-export const DEFAULT_USD_OPTIONS: UsdImportOptions = { detail: 'full', maxTextureSize: 1024 }
+export const DEFAULT_USD_OPTIONS: UsdImportOptions = { detail: 'full', maxTextureSize: 1024, mergeByMaterial: true }
 export const USD_TEXTURE_SIZES = [512, 1024, 2048] as const
 
 export const isUsdFile = (name: string): boolean => /\.(usd|usda|usdc|usdz)$/i.test(name)
@@ -99,22 +102,30 @@ interface Patch {
 /**
  * Convert the USD model whose root layer is `root` (a key of `files`) to a GLB. `files` holds every file the model
  * may read, keyed by its path relative to the others (a picked folder's webkitRelativePath, or one .usdz).
+ * `signal` cancels: the reader's worker is ended and the promise rejects with ImportCancelled.
  */
 export async function importUsd(
   files: ReadonlyMap<string, Blob>,
   root: string,
   options: UsdImportOptions,
   onProgress?: (fraction: number) => void,
+  signal?: AbortSignal,
 ): Promise<{ glb: Uint8Array; stats: UsdImportStats }> {
   const { loadUsd } = await import('@huggingface/usd-web-viewer')
+  throwIfCancelled(signal)
+  // the reader rejects with its own error when the signal aborts; the caller is told it was a cancel
+  const cancelled = (e: unknown): never => {
+    throw signal?.aborted ? new ImportCancelled() : e
+  }
   const loaded = await loadUsd(root, {
     files,
     textures: 'full',
     maxTextureSize: options.maxTextureSize,
+    signal,
     onProgress: onProgress ? (p) => onProgress(p.fraction * 0.9) : undefined,
-  })
+  }).catch(cancelled)
   try {
-    await loaded.complete
+    await loaded.complete.catch(cancelled)
     loaded.root.updateMatrixWorld(true)
     const simplifier = options.detail === 'reduced' ? await loadSimplifier() : null
     const textures = new TextureBaker(options.maxTextureSize)
@@ -146,6 +157,7 @@ export async function importUsd(
     })
     const instanceMatrix = new THREE.Matrix4()
     for (const mesh of meshes) {
+      throwIfCancelled(signal)
       let geometry = mesh.geometry
       if (!geometry.getAttribute('normal')) {
         geometry = geometry.clone()
@@ -153,6 +165,8 @@ export async function importUsd(
       }
       const instanced = (mesh as THREE.InstancedMesh).isInstancedMesh ? (mesh as THREE.InstancedMesh) : null
       const copies = instanced ? instanced.count : 1
+      // the reader names a mesh by its prim path. It draws many copies of one mesh as one instanced mesh named by the
+      // first copy's prim, so the others are filed beside it, numbered.
       for (let k = 0; k < copies; k++) {
         const world = mesh.matrixWorld.clone()
         if (instanced) world.multiply(instanceMatrix.fromArray(instanced.instanceMatrix.array, k * 16))
@@ -163,12 +177,13 @@ export async function importUsd(
           const piece = pieceOf(geometry, group, world, await materialFor(material), uvChannelOf(material))
           if (!piece) continue
           sourceTriangles += piece.idx.length / 3
-          pieces.push(simplifier ? simplify(piece, simplifier) : piece)
+          const path = copies > 1 && k > 0 ? `${mesh.name}#${k + 1}` : mesh.name
+          pieces.push({ ...(simplifier ? simplify(piece, simplifier) : piece), path })
         }
       }
     }
     onProgress?.(0.95)
-    const { glb, stats } = usdToGlb(pieces, materials, textures.images)
+    const { glb, stats } = usdToGlb(pieces, materials, textures.images, { mergeByMaterial: options.mergeByMaterial })
     onProgress?.(1)
     const warnings = loaded.info.warnings.map((w) => ({ code: w.code, message: w.message }))
     return { glb, stats: { ...stats, parts, sourceTriangles, layers: loaded.info.stats.layers, warnings } }

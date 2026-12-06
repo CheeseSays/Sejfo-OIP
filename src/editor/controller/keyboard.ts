@@ -3,6 +3,7 @@
 // each area through the controller's entry points.
 
 import { resolveKeyAction } from '../../core/keymap'
+import { isElement, keyBelongsToTarget } from '../dialogHost'
 import * as dragOps from './drag'
 import * as placementOps from './placement'
 import type { EditorController } from '../controller'
@@ -16,16 +17,9 @@ function isPlainUseKey(e: KeyboardEvent): boolean {
 
 export function onKeyDown(ec: EditorController, e: KeyboardEvent): void {
   if (ec.view.isNavigating()) return
-  const t = e.target
-  // Don't steal keystrokes meant for a focused text field. isContentEditable also
-  // covers the ST editor (CodeMirror renders its buffer as a contenteditable div,
-  // not a <textarea>), so typing there doesn't trigger 3D-editor shortcuts.
-  if (
-    t instanceof HTMLElement &&
-    (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
-  ) {
-    return
-  }
+  // a key meant for the focused field or control (dialogHost.ts): typing, the ST editor and its find bar, Space on a
+  // checkbox. A control keeps only the keys it uses, so Ctrl+Z still undoes after clicking an Inspector checkbox.
+  if (keyBelongsToTarget(e)) return
   // keyboard edits interleaved with an in-flight transient drag would corrupt history
   if (ec.drag) {
     if (e.key === 'Escape') {
@@ -93,6 +87,14 @@ export function onKeyDown(ec: EditorController, e: KeyboardEvent): void {
   // flight", so it can't be a single table entry. It's listed there as `fixed` - documented in
   // the shortcuts panel, never routed through the resolver, never remappable.
   if (e.key === 'Escape') {
+    // one press backs out one level. Without this, holding Escape to cancel a drag (handled above)
+    // or a camera move (the view stops only the first press) lets the auto-repeats walk on through
+    // the ruler, placing and guard mode to the selection.
+    if (e.repeat) {
+      e.preventDefault()
+      return
+    }
+    // editing the display's values included: each change is saved as it is made, so leaving loses nothing
     if (s.presenting) ec.store.setState({ presenting: false })
     else if (ec.rulerVisible) ec.clearRuler()
     else if (s.mode === 'placing') ec.store.cancelPlacing()
@@ -154,6 +156,16 @@ export function onKeyDown(ec: EditorController, e: KeyboardEvent): void {
       ec.store.setLocked(s.selectedIds, false)
       e.preventDefault()
       return
+    case 'edit.toggleVisible': {
+      // the scene-tree menu's Hide / Show rule: hide when all of the selection is visible,
+      // otherwise show all of it, so a mixed selection resolves the same from either place
+      if (s.selectedIds.length === 0) return
+      const sel = new Set(s.selectedIds)
+      const allVisible = s.scene.parts.every((p) => !sel.has(p.id) || p.visible !== false)
+      ec.store.setVisible(s.selectedIds, !allVisible)
+      e.preventDefault()
+      return
+    }
     case 'edit.group':
       ec.store.setGrouped(s.selectedIds, true)
       e.preventDefault()
@@ -234,6 +246,21 @@ export function onKeyDown(ec: EditorController, e: KeyboardEvent): void {
       if (!ec.store.toggleSideGuardMode() && !s.sideGuardMode)
         ec.store.flashViewportHint(s.readOnly ? 'View only: guard openings cannot be edited' : 'Select one conveyor with side guards to edit its openings')
       return
+    case 'part.editor': {
+      // Tab is also how the keyboard moves between controls, so it opens the Part Editor only while no control holds
+      // the focus (a viewport click blurs whatever had it, controller/pointer.ts onPointerDown)
+      if (e.key === 'Tab' && isElement(e.target) && e.target !== e.target.ownerDocument.body && e.target.tagName !== 'CANVAS') return
+      e.preventDefault()
+      if (e.repeat) return
+      if (s.focusedPartId !== null) {
+        ec.closePartScene()
+        return
+      }
+      const one = s.selectedIds.length === 1 ? s.scene.parts.find((p) => p.id === s.selectedIds[0]) : undefined
+      if (one?.type === 'part') ec.openPartScene(one.id)
+      else ec.store.flashViewportHint('Select one custom part to open it in the Part Editor')
+      return
+    }
     case 'snap.live':
       // N: toggle live (part) snap; Shift+N: toggle just the generic face snap (boxes flushing onto
       // neighbour faces) - the declared snaps (conveyor mates, device mounts) stay on the master toggle

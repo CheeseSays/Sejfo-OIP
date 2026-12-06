@@ -4,12 +4,13 @@
 
 import { blankScene, serializeScene, validateScene } from '../../core/scene/scene'
 import { DEFAULT_SIM_HZ } from '../../core/types'
-import { getRoomCodeGate } from '../../collab/session'
 import { DEFAULT_SCAN_MS } from '../program/stProgram'
 import type { EditorController } from '../controller'
 import type { EditorState, EditorStore, SceneFileContents } from '../store/store'
 import { documentSceneOf } from '../store/store'
 import { sceneToProject } from '../../core/project/project'
+import type { ProjectJSON } from '../../core/project/project'
+import { missingPartsText, partsWithoutDefinition } from './roomUnread'
 import { definitionsUsedBy } from '../../core/parts/partPackage'
 import { getPackage } from '../../core/parts/partRegistry'
 import { canCreateProject, createProjectFrom } from './newProject'
@@ -91,24 +92,15 @@ export function sceneFileText(state: EditorState): string {
 }
 
 /**
- * Say so when a file leaves this client without the part code a room is holding back (collab/codeTrust.ts).
- *
- * A held part reaches the store carrying a stand-in, and nothing downstream is ever handed the author's
- * source (an export included), so what is written to the file is the stand-in. The file explains that about
- * itself (INERT_BEHAVIOR), but the person exporting is the only one who can still fix it (allow the room's
- * code, export again), so they are told at the moment it happens. Without the notice, a part saved
- * this way is indistinguishable from a part that genuinely does nothing. Called by every path that writes a
- * file out of the app: the project export (projectFile.downloadProject), the one export since format 4.
+ * Say so when a file leaves this client without all of the room: its compiled program, not allowed to run here, or a
+ * part whose definition is not here (roomUnread.ts). Called by every path that writes a file out of the app: the
+ * project export (projectFile.downloadProject), the one export since format 4.
  */
-export function noticeHeldCodeInExport(store: EditorStore): void {
-  const held = getRoomCodeGate()?.getHeld() ?? []
-  if (held.length === 0) return
-  store.showSaveNotice(
-    'Saved without some part code',
-    held.length === 1
-      ? `“${held[0]!.name}” isn't running its own code here, so it was saved without it.`
-      : `${held.length} part types in this shared project aren't running their own code here, so they were saved without it.`,
-  )
+export function noticeLeftOutOfExport(store: EditorStore, project: ProjectJSON): void {
+  const compiled = store.getState().plcModuleHeld
+  if (compiled) store.showSaveNotice('Saved without the compiled program', `“${compiled.name}” isn't allowed to run here, so it was saved without it.`)
+  const missing = store.getState().collab ? partsWithoutDefinition(project) : []
+  if (missing.length > 0) store.showSaveNotice('Saved without some parts', `${missingPartsText(missing)} Export again once they are here, or the file may not open.`)
 }
 
 const PROJECT_PICKED =

@@ -16,7 +16,7 @@ import type { LiveSetpoints } from '../../controller/setpoints'
 import { paramDesc } from '../paramDescriptions'
 import { ColorListField, NumberGrid, RowSetField, WallRuleArray } from './arrays'
 import { ProgramField } from './program'
-import { joinNames, removeTableRow, splitNames } from './programLogic'
+import { joinNames, moveTableRow, removeTableRow, splitNames } from './programLogic'
 import { ColorField } from './color'
 import { BitsField, BoolRow, DisplayUnitsContext, Fold, GuardOpeningsModeContext, NumberField, RevertButton, RevertSlot, TextField } from './fields'
 import type { OpenCtx } from './menu'
@@ -24,11 +24,13 @@ import {
   bitCount,
   buildParamTooltip,
   coercePaste,
+  defaultsDiffer,
   displayScale,
   formatQuantity,
+  anyModified,
   isArrayKind,
-  isModified,
   knownMarks,
+  ownSpec,
   normalizeNumber,
   rowsEqual,
   sharedParam,
@@ -70,6 +72,7 @@ const M = defineMessages('inspector.paramField', {
   editInViewport: 'Edit in viewport',
   closest: '{error}. Closest: {names}',
   notInProgram: 'The program does not declare {tag}, so it neither reads nor drives it. Usually a typo, or a variable not written yet.',
+  wideInProgram: 'The program declares {tag} as a {type}, and a 64-bit integer is not wired to a part: a tag carries a number, which is exact only up to 2^53. Convert it into a DINT or an LREAL variable and wire that.',
   wrongType: 'The program declares {tag} as {programType}, and this field carries {fieldType}.',
   notDriven: 'The program does not drive {tag}, so this part reads it as {zero}.',
   notDrivenSetpoint: 'The program does not drive {tag}, so while the scene runs this part uses 0 in place of its {param}.',
@@ -133,46 +136,36 @@ export function ParamField({
   const system = useContext(DisplayUnitsContext)
   const guardMode = useContext(GuardOpeningsModeContext)
   const controllerRow = useContext(ControllerRowContext)
-  const tooltip = buildParamTooltip(spec, titleCase(spec.label), spec.desc ?? paramDesc(part.type, spec.key), system)
+  const tooltip = buildParamTooltip(spec, titleCase(spec.label), spec.desc ?? paramDesc(part.type, spec.key), system, defaultsDiffer(parts, spec))
   const { value: shared, mixed } = sharedParam(parts, spec.key)
-  const setParam = (value: ParamValue) =>
-    update(
-      `Edit ${spec.label}`,
-      spec.key,
-      (p) => ({ ...p, params: { ...p.params, [spec.key]: value } }) as PartInstance,
-    )
+  const writeParam = (p: PartInstance, value: ParamValue) => ({ ...p, params: { ...p.params, [spec.key]: value } }) as PartInstance
+  const setParam = (value: ParamValue) => update(`Edit ${spec.label}`, spec.key, (p) => writeParam(p, value))
   // a declarative `stamps` enum (a shape preset) writes the chosen option's rows into its numberList target
-  const setEnum = (value: string): void => {
-    if (spec.kind !== 'enum' || !spec.stamps) {
-      setParam(value)
-      return
-    }
+  const writeEnum = (p: PartInstance, value: string): PartInstance => {
+    if (spec.kind !== 'enum' || !spec.stamps) return writeParam(p, value)
     const tgt = spec.stamps
     const opt = spec.options.find((o) => o.value === value)
-    update(`Edit ${spec.label}`, spec.key, (p) => ({
-      ...p,
-      params: { ...p.params, [spec.key]: value, ...(opt?.rows ? { [tgt]: opt.rows.map((r) => r.slice()) } : {}) },
-    }) as PartInstance)
+    return { ...p, params: { ...p.params, [spec.key]: value, ...(opt?.rows ? { [tgt]: opt.rows.map((r) => r.slice()) } : {}) } } as PartInstance
   }
+  const setEnum = (value: string): void => update(`Edit ${spec.label}`, spec.key, (p) => writeEnum(p, value))
   // A numberList write. A shape-preset enum that stamps this list drifts to the matching option (or the
   // row-less 'custom' one) whenever the list changes by any route: the grid, a paste, a revert.
-  const setRows = (next: number[][]): void =>
-    update(`Edit ${spec.label}`, spec.key, (p) => {
-      const params: Record<string, ParamValue> = { ...p.params, [spec.key]: next }
-      const en = partParamSpecs(p).find((s): s is EnumParamSpec => s.kind === 'enum' && s.stamps === spec.key)
-      if (en) {
-        const match = en.options.find((o) => o.rows && rowsEqual(o.rows, next)) ?? en.options.find((o) => !o.rows)
-        if (match) params[en.key] = match.value
-      }
-      return { ...p, params } as PartInstance
-    })
-  const setAny = (v: ParamValue): void => {
-    if (spec.kind === 'enum') setEnum(v as string)
-    else if (spec.kind === 'numberList') setRows(v as number[][])
-    else setParam(v)
+  const writeRows = (p: PartInstance, next: number[][]): PartInstance => {
+    const params: Record<string, ParamValue> = { ...p.params, [spec.key]: next }
+    const en = partParamSpecs(p).find((s): s is EnumParamSpec => s.kind === 'enum' && s.stamps === spec.key)
+    if (en) {
+      const match = en.options.find((o) => o.rows && rowsEqual(o.rows, next)) ?? en.options.find((o) => !o.rows)
+      if (match) params[en.key] = match.value
+    }
+    return { ...p, params } as PartInstance
   }
-  const showRevert = !disabled && (mixed || isModified(spec, shared))
-  const revertFn = () => setAny(spec.default as ParamValue)
+  const setRows = (next: number[][]): void => update(`Edit ${spec.label}`, spec.key, (p) => writeRows(p, next))
+  const writeAny = (p: PartInstance, v: ParamValue): PartInstance =>
+    spec.kind === 'enum' ? writeEnum(p, v as string) : spec.kind === 'numberList' ? writeRows(p, v as number[][]) : writeParam(p, v)
+  const setAny = (v: ParamValue): void => update(`Edit ${spec.label}`, spec.key, (p) => writeAny(p, v))
+  // Each part goes back to its own default: a selection of different kinds may declare different ones (sharedSpecs).
+  const showRevert = !disabled && (mixed || anyModified(parts, spec))
+  const revertFn = () => update(`Edit ${spec.label}`, spec.key, (p) => writeAny(p, ownSpec(p, spec).default as ParamValue))
   // the arrow, or its reserved space (RevertSlot): a row's control keeps one width whether or not it can revert
   const revertSlot = isArrayKind(spec.kind) ? undefined : <RevertSlot />
   const revertArrow = showRevert && !isArrayKind(spec.kind) ? <RevertButton onClick={revertFn} title={t(M.revert)} /> : revertSlot
@@ -273,7 +266,8 @@ export function ParamField({
             onToggle={(bit, on) =>
               update(`Edit ${spec.label}`, spec.key, (p) => {
                 const cur = (p.params as Record<string, unknown>)[spec.key]
-                const was = Math.max(0, Math.round(typeof cur === 'number' ? cur : spec.default))
+                const own = ownSpec(p, spec)
+                const was = Math.max(0, Math.round(typeof cur === 'number' ? cur : own.kind === 'number' ? own.default : spec.default))
                 return { ...p, params: { ...p.params, [spec.key]: normalizeNumber(spec, on ? was | (1 << bit) : was & ~(1 << bit)) } } as PartInstance
               })
             }
@@ -366,8 +360,10 @@ export function ParamField({
           .sort((a, b) => a.name.localeCompare(b.name))
         const dangling = current !== '' && !products.some((p) => p.id === current)
         // choosing another product clears the settings kept for the last one (they name its params, not this one's)
-        const setProduct = (v: string): void =>
-          update(`Edit ${spec.label}`, spec.key, (p) => ({ ...p, params: { ...p.params, [spec.key]: v, ...(spec.settings ? { [spec.settings]: '' } : {}) } }) as PartInstance)
+        const writeProduct = (p: PartInstance, v: string) =>
+          ({ ...p, params: { ...p.params, [spec.key]: v, ...(spec.settings ? { [spec.settings]: '' } : {}) } }) as PartInstance
+        const setProduct = (v: string): void => update(`Edit ${spec.label}`, spec.key, (p) => writeProduct(p, v))
+        const revertProduct = () => update(`Edit ${spec.label}`, spec.key, (p) => writeProduct(p, String(ownSpec(p, spec).default)))
         const chosen = !mixed && spec.settings ? products.find((p) => p.id === current) : undefined
         const settingsRows = chosen && spec.settings ? (
           <Suspense fallback={null}>
@@ -403,7 +399,7 @@ export function ParamField({
                       </option>
                     ))}
                   </select>
-                  {showRevert ? <RevertButton onClick={() => setProduct(spec.default)} title={t(M.revert)} /> : revertSlot}
+                  {showRevert ? <RevertButton onClick={revertProduct} title={t(M.revert)} /> : revertSlot}
                 </span>
               </label>,
             )}
@@ -641,6 +637,10 @@ export function ParamField({
               : undefined
           }
           onRemoveRow={spec.rows === undefined ? (i) => setMany(removeTableRow(specs, params, spec.key, i)) : undefined}
+          onMoveRow={(i, dir) => {
+            const patch = moveTableRow(specs, params, spec.key, i, dir)
+            if (patch) setMany(patch)
+          }}
           onPreviewRow={canCapture && previewPose ? (i) => previewPose(rows[i]!) : undefined}
         />
       )
@@ -818,8 +818,9 @@ function useProgramVerdicts(parts: readonly PartInstance[], check: ProgramCheck 
     if (!check || fresh) return
     let live = true
     const timer = setTimeout(() => {
-      void import('../../program/tagVerdicts').then(({ programTagVerdicts }) => {
-        if (verdictsFor?.parts !== parts || verdictsFor.check !== check) verdictsFor = { parts, check, verdicts: programTagVerdicts(parts, check) }
+      void import('../../program/tagVerdicts').then(async ({ programTagVerdicts }) => {
+        // the program is compiled in a worker (program/programWorkerClient.ts), so the answer comes a moment later
+        if (verdictsFor?.parts !== parts || verdictsFor.check !== check) verdictsFor = { parts, check, verdicts: await programTagVerdicts(parts, check) }
         if (live) setHeld(verdictsFor.verdicts)
       }).catch((e: unknown) => console.warn('[oip] checking the tag against the program failed', e))
     }, VERDICT_DELAY_MS)
@@ -887,7 +888,7 @@ function useProgramTagWord(tag: string, spec: TagMarkSpec, replaces: string | un
   if (tag === '' || !check || controllerOf(tag) !== null) return null
   // with an external PLC on, the part is wired to the PLC's tags, so an empty program says nothing about it
   if (!verdict) return check.source.trim() === '' && !sources.external ? { status: { kind: 'no-program', why: t(M.noProgram, { tag }) } } : null
-  if (!verdict.declared) return { warn: { kind: 'undeclared', why: t(M.notInProgram, { tag }) } }
+  if (!verdict.declared) return { warn: { kind: 'undeclared', why: verdict.wide ? t(M.wideInProgram, { tag, type: verdict.wide }) : t(M.notInProgram, { tag }) } }
   const { stType } = spec
   if (stType && verdict.type && (verdict.type === 'BOOL') !== (stType === 'BOOL')) {
     return { warn: { kind: 'type', why: t(M.wrongType, { tag, programType: verdict.type, fieldType: stType }) } }

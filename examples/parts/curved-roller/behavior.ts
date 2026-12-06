@@ -65,11 +65,9 @@ function driveFeedbackParams(speedMs, group) {
   }
 }
 
-/** What a conveyor remembers between steps for its ramp, its pulse and its encoder. Make one at the top level. */
+/** What a conveyor remembers between steps for its ramp. Make one at the top level. */
 function conveyorDrive() {
   return {
-    pulseTravel: 0, // surface travel since the last pulse (in)
-    odo: 0, // encoder odometer: surface travel (m), signed with the direction of travel
     driven: 0, // what the drive is actually doing (m/s): the command, through the accel/decel ramp
     rampStarted: false, // past the first step, from which every change of command ramps
   }
@@ -110,14 +108,19 @@ function publishDrive(ctx, drive, cmd, v) {
   // the velocity as a share of the speed at 30
   const at30 = cmd.fpm ? ctx.params.speedAt30Fpm * FPM_MS : ctx.params.speedAt30
   if (ctx.params.velocityTag) ctx.writeNumber(ctx.params.velocityTag, at30 > 0 ? (v / at30) * 30 : 0)
-  // the encoder pulse
-  const pitch = ctx.params.inchesPerPulse > 0 ? ctx.params.inchesPerPulse : 1
-  drive.pulseTravel += (Math.abs(v) * ctx.dt) / 0.0254
-  const pulse = drive.pulseTravel >= pitch - 1e-9 // (a hair of tolerance: twelve twelfths of an inch do not sum to exactly one)
-  if (pulse) drive.pulseTravel = Math.max(0, drive.pulseTravel - pitch * Math.max(1, Math.floor(drive.pulseTravel / pitch + 1e-9)))
-  if (ctx.params.pulseTag) ctx.writeTag(ctx.params.pulseTag, pulse)
-  drive.odo += v * ctx.dt
-  if (ctx.params.encoderTag) ctx.writeNumber(ctx.params.encoderTag, drive.odo)
+  // the pulse and the encoder: the host counts the travel at this speed, on this step and on each one until the
+  // next call, so nothing here keeps the conveyor awake to count
+  if (ctx.params.pulseTag || ctx.params.encoderTag) {
+    const inches = ctx.params.inchesPerPulse > 0 ? ctx.params.inchesPerPulse : 1
+    ctx.countTravel({ speed: v, encoderTag: ctx.params.encoderTag, pulseTag: ctx.params.pulseTag, pulseEvery: inches * 0.0254 })
+  }
+}
+
+/** In react(), last: ask for the next tick while the drive ramps toward `target` (the command, gates applied, as
+ *  handed to rampedSpeed). A conveyor at its commanded speed waits for a tag to change: its surface keeps the speed
+ *  it was last given, and the host goes on counting its pulse and its encoder (publishDrive). */
+function driveAgain(ctx, drive, target) {
+  if (drive.driven !== target) ctx.again()
 }
 
 // ---- from examples/parts/_shared/conveyorFriction.js ----
@@ -126,6 +129,32 @@ function frictionParam(carton) {
   return {
     friction: { type: 'number', default: carton, min: 0, step: 0.01, label: 'Friction', desc: 'Grip between the running surface and a standard carton, the figure a belt datasheet quotes. A smooth PVC belt is about 0.4, a rough-top incline belt about 0.9 and a low-friction plastic modular belt about 0.2, made for product to slide while it accumulates. Bare steel rollers are about 0.4. Other cargo grips by its own friction against the same surface.' },
   }
+}
+
+// ---- from examples/parts/_shared/guardHeight.js ----
+/** the guard height every conveyor had before it was a setting (core GUARD_HEIGHT), and the default */
+const GUARD_HEIGHT = 0.15
+/** A photo eye seated on a guard stands this far above the conveying surface (its housing is 0.16 m tall, seated
+ *  0.02 m below the surface, plus 5 mm). A guard lower than this has its top return left off where an eye stands, or
+ *  the return would pass through the eye's housing. */
+const EYE_CLEAR = 0.145
+
+function guardHeightParam(group) {
+  return {
+    guardHeight: { type: 'number', default: GUARD_HEIGHT, min: 0.06, max: 0.5, step: 0.01, label: 'Guard height (m)', ...(group ? { group } : {}), desc: 'How far the side guards stand above the conveying surface. Lower them to see and reach a small product, raise them for tall cartons on a fast line. Each conveyor keeps its own height, so two that meet with different heights show a step at the joint. A photo eye mounted on a guard looks across 0.08 m above the surface: over a guard lower than that, through a hole in a taller one.' },
+  }
+}
+
+/** The guard height at these params, rounded to a tenth of a millimetre so the default is the literal 0.15 the pooled
+ *  guard templates are shared by. */
+function guardHeightOf(p) {
+  var h = typeof p.guardHeight === 'number' && p.guardHeight > 0 ? p.guardHeight : GUARD_HEIGHT
+  return Math.round(h * 1e4) / 1e4
+}
+
+/** The underside of the guard's 5 mm top return, rounded so the default is the literal 0.145. */
+function guardLipUnder(gh) {
+  return Math.round((gh - 0.005) * 1e6) / 1e6
 }
 
 // ---- from examples/parts/_shared/guardHolePanel.js ----
@@ -149,8 +178,11 @@ function frictionParam(carton) {
 // `lip`: draw the top return over the panel. A family whose guard SHEET carries its return (the belt's swept L
 // section, split around the hole with it) needs it; one whose return is its own continuous part (the spurs' lip
 // boxes) must not, or the two coincide face to face and z-fight.
-function holePanel(g, holeY, lip) {
-  var H = 0.15, T = 0.005, LIP = 0.025, LIP_T = 0.005, R = 0.02, PW = 0.1
+//
+// `H`: the guard's height (the part's guardHeight; 0.15 when left out).
+function holePanel(g, holeY, lip, H) {
+  if (typeof H !== 'number') H = 0.15
+  var T = 0.005, LIP = 0.025, LIP_T = 0.005, R = 0.02, PW = 0.1
   var hole = []
   for (var k = 0; k < 16; k++) { var a = (k * Math.PI) / 8; hole.push([R * Math.cos(a), holeY + R * Math.sin(a)]) }
   var sheet = g.extrude([[-PW / 2, -0.005], [PW / 2, -0.005], [PW / 2, H], [-PW / 2, H]], 0, T, { axis: 'z', holes: [hole] })
@@ -188,9 +220,10 @@ function arcGuard(g, section, r, rFace, side, holes, sweep, n, stub, panels) {
   }
   return out
 }
-function arcHolePanels(g, panels) {
+// `gh`: the guard's height. A panel carries its top return unless the guard is lower than an eye's housing.
+function arcHolePanels(g, panels, gh) {
   return Object.keys(panels).sort().map(function (k) {
-    var base = holePanel(g, panels[k].y, true)
+    var base = holePanel(g, panels[k].y, !(gh < EYE_CLEAR), gh)
     var placed = panels[k].at.map(function (e) {
       var phi = e.t + e.side * Math.PI / 2
       return g.transform(base, { rotate: [0, Math.sin(phi / 2), 0, Math.cos(phi / 2)], translate: [e.rFace * Math.cos(e.t), 0, -e.rFace * Math.sin(e.t)] })
@@ -288,6 +321,16 @@ function rollerTemplate(g) {
   for (var k = ROLLER_PROFILE.length - 1; k >= 0; k--) walk.push([ROLLER_PROFILE[k][0], ROLLER_PROFILE[k][1]])
   return g.lathe(walk, { axis: 'z', segments: 18, startAngle: Math.PI / 18 })
 }
+// A TAPERED tube, for a curve: the same profile with every radius scaled from `fIn` at the -Z hub to `fOut` at the +Z
+// hub (fractions of the template radius), so the tube is a cone and its hubs keep their proportions.
+function taperedTemplate(g, fIn, fOut) {
+  var zMax = ROLLER_PROFILE[0][1]
+  function at(rad, z) { return [rad * (fIn + (fOut - fIn) * (z + zMax) / (2 * zMax)), z] }
+  var walk = []
+  for (var i = 0; i < ROLLER_PROFILE.length; i++) walk.push(at(ROLLER_PROFILE[i][0], -ROLLER_PROFILE[i][1]))
+  for (var k = ROLLER_PROFILE.length - 1; k >= 0; k--) walk.push(at(ROLLER_PROFILE[k][0], ROLLER_PROFILE[k][1]))
+  return g.lathe(walk, { axis: 'z', segments: 18, startAngle: Math.PI / 18 })
+}
 // an axle stub: a capped unit cylinder along Z, centred
 function stubTemplate(g) {
   return g.lathe([[0, -0.5], [1, -0.5], [1, 0.5], [0, 0.5]], { axis: 'z', segments: 16 })
@@ -358,6 +401,9 @@ function layoutRollerBands(rollers, bands, fullAxle, radius) {
 //   o.dropSlivers  skip rollers of length <= ROLLER_SLIVER
 //   o.bandMaterial the package material id the bands are drawn in (default 'band')
 //   o.speed  the reported value (ctx.report) that turns the rollers, m/s at the tube surface (default 'speed')
+//   o.taper  { inner, outer }: the tube radius at its -Z and +Z ends, for a curve's rollers (every roller the same
+//            length). `radius` is then the radius at mid length. Each axle tips down toward its thick end by the
+//            cone's half angle, so the top of every tube lies in the conveying plane; the stubs follow the axle
 // A positive speed turns the tubes the way that carries cargo toward +X on a bed whose axles run along Z: about -Z.
 function rollerBed(g, rollers, o) {
   var R = o.radius, y = o.y || 0
@@ -365,20 +411,27 @@ function rollerBed(g, rollers, o) {
   var spin = { axis: [0, 0, -1], radius: R }
   if (o.speed) spin.speed = o.speed
   var bodies = [], stubs = [], drawn = []
+  var taper = o.taper && rollers.length ? o.taper : null
+  // the cone's half angle, which is also how far the axle tips: sin and cos of half of it, for the quaternion
+  var tilt = taper ? Math.atan2(taper.outer - taper.inner, Math.max(0.01, rollers[0].length)) : 0
+  var sh = Math.sin(tilt / 2), ch = Math.cos(tilt / 2), drop = Math.sin(tilt), flat = Math.cos(tilt)
   for (var i = 0; i < rollers.length; i++) {
     var r = rollers[i]
     if (o.dropSlivers && r.length <= ROLLER_SLIVER) continue
     drawn.push(r)
     var q = yawQuat(r.yaw)
+    // yaw, then the tip about the roller's own X: the +Z (thick) end goes down
+    if (taper) q = [q[3] * sh, q[1] * ch, -q[1] * sh, q[3] * ch]
     bodies.push({ position: [r.x, y, r.z], quaternion: q, scale: [sxy, sxy, Math.max(0.01, r.length) / ROLLER_TEMPLATE_BODY] })
     if (o.stub) {
       var ax = Math.sin(r.yaw), az = Math.cos(r.yaw), so = r.length / 2 + o.stub.protrude
       var ss = [o.stub.radius, o.stub.radius, o.stub.length]
-      stubs.push({ position: [r.x + ax * so, y, r.z + az * so], quaternion: q, scale: ss })
-      stubs.push({ position: [r.x - ax * so, y, r.z - az * so], quaternion: q, scale: ss })
+      stubs.push({ position: [r.x + ax * so * flat, y - so * drop, r.z + az * so * flat], quaternion: q, scale: ss })
+      stubs.push({ position: [r.x - ax * so * flat, y + so * drop, r.z - az * so * flat], quaternion: q, scale: ss })
     }
   }
-  var out = [{ desc: rollerTemplate(g), finish: 'roller', instances: bodies, spin: spin }]
+  var tube = taper ? taperedTemplate(g, taper.inner / R, taper.outer / R) : rollerTemplate(g)
+  var out = [{ desc: tube, finish: 'roller', instances: bodies, spin: spin }]
   if (o.stub) out.push({ desc: stubTemplate(g), finish: 'roller', instances: stubs, spin: spin, castShadow: false })
   if (o.bands) {
     var full = typeof o.fullAxle === 'number' ? o.fullAxle : (rollers.length ? rollers[0].length : 0)
@@ -425,6 +478,9 @@ function frameBottom(p) {
   return -Math.round((fh + 0.005) * 1e6) / 1e6
 }
 
+const ROLLER_PITCH = 0.075 // centre to centre at the centreline, the straight roller bed's pitch
+const END_INSET = ROLLER_PITCH / 2 // each end axle's distance in from its end, along the centreline
+
 const drive = conveyorDrive() // the ramp, the pulse and the encoder, remembered between steps
 
 definePart({
@@ -446,6 +502,7 @@ definePart({
     reverse: { type: 'boolean', default: false, hidden: true, label: 'Reversed (snap-owned)' },
     innerGuard: { type: 'boolean', default: true, label: 'Inner guard', group: 'Guards', desc: 'Guard wall along the INNER edge of the curve. A real barrier, so turning it off lets cargo cut the corner and leave the bed.' },
     outerGuard: { type: 'boolean', default: true, label: 'Outer guard', group: 'Guards', desc: 'Guard wall along the OUTER edge, which is the one centrifugal drift pushes product against. A real barrier - turning it off is how you let product leave on the outside of a turn.' },
+    ...guardHeightParam('Guards'),
     // sensor-beam holes as [θ rad, y m, side ±1] rows: arc angle from the inlet, height above the deck, side −1 the
     // inner guard / +1 the outer. HOST-FED (core/guardHoles.ts works them out from the scene's beams), so hidden.
     guardHoles: { type: 'numberList', arity: 3, default: [], hidden: true, label: 'Guard holes [θ rad, y m, side ±1]', group: 'Guards', desc: 'Where sensor beams cross the side guards. Worked out by the host from the scene; not for editing.' },
@@ -500,7 +557,8 @@ definePart({
       var path = edgePath(sign)
       var z1 = sign * 0.01, z2 = sign * 0.03
       var wall = g.sweep([[FB, 0], [FB, z1], [-0.005, z1], [-0.005, 0]], path, { caps: true })
-      var flange = g.sweep([[-0.005, z1], [-0.005, z2], [0, z2], [0, z1]], path, { caps: true })
+      // from the wall's inner face out, over its top: the guard sheet stands inside the flange, sharing no face with it
+      var flange = g.sweep([[-0.005, 0], [-0.005, z2], [0, z2], [0, 0]], path, { caps: true })
       return g.merge(wall, flange)
     }
     var frame = { desc: g.merge(sideRail(-1), sideRail(1)), finish: 'frame' }
@@ -512,9 +570,10 @@ definePart({
     // turned OUTWARD (away from the bed) into a 20 mm return so it reads as formed sheet steel. Concave (an L);
     // the capped sweep triangulates it. Visual only: the host builds the arc guard colliders from the shared
     // guard constants (core/curvedGuards.ts), never from this profile.
+    var GH = guardHeightOf(p), GHU = guardLipUnder(GH) // the guard's top, and the underside of its return
     function guardSection(zIn, sign) {
       var z1 = zIn + sign * 0.005, z2 = zIn + sign * 0.025
-      return [[-0.005, zIn], [-0.005, z1], [0.145, z1], [0.145, z2], [0.15, z2], [0.15, zIn]]
+      return [[-0.005, zIn], [-0.005, z1], [GHU, z1], [GHU, z2], [GH, z2], [GH, zIn]]
     }
     // each guard is swept along its own bed edge (edgePath's arc), broken around its sensor-beam holes (host-fed
     // 'guardHoles' rows; the panels that fill the gaps are appended last, below)
@@ -525,22 +584,32 @@ definePart({
 
     // 3. ROLLERS (render-only, spinning) — a bank laid on the arc: one roller per roller pitch of centreline arc
     // length. Each is yawed t+π/2 so its axle points radially (across flow) and spins about it at the bed speed.
-    var R = 0.024, PITCH = 0.075 // rendered roller radius + centre-to-centre pitch
+    // They are TAPERED, as a curve's rollers are: the radius grows with the distance from the arc's centre, R at the
+    // centreline. So the gap between neighbours is the same share of the pitch from the inner rail to the outer one
+    // (straight tubes at this pitch run into each other at the inner rail), and every point of a tube's surface
+    // moves at the speed the arc gives it there.
+    var R = 0.024, PITCH = ROLLER_PITCH // rendered roller radius + centre-to-centre pitch
     var rollerLen = Math.max(w - 0.004, 0.01) // body recessed just behind the inner/outer frame walls
     var WALL = 0.01, STUB_PROT = 0.02, STUB_ANCHOR = 0.015 // frame wall thickness / stub poke past it / anchor into the bed
     var stubR = R * 0.34
     var stubOff = hw + (WALL + STUB_PROT - STUB_ANCHOR) / 2 // stub centre outside the bed edge
     var stubLen = WALL + STUB_PROT + STUB_ANCHOR
     var dtheta = PITCH / Math.max(rc, 0.01) // centreline pitch → angular step (density matches a straight neighbour)
-    var count = Math.max(2, Math.ceil(sweep / dtheta) + 1)
+    // The first and last axles stand half a pitch of centreline arc in from the ends, as a real bed's do. Every tube
+    // is then inside the bed (a tapered tube's edges are radial lines R / rc of angle either side of its axle, less
+    // than half a step), and two beds butted together make one pitch across the joint between them.
+    var edge = Math.min(END_INSET / Math.max(rc, 0.01), sweep / 2)
+    var span = Math.max(sweep - 2 * edge, 0)
+    var count = span > 1e-6 ? Math.max(2, Math.ceil(span / dtheta - 1e-9) + 1) : 1
     var insts = []
-    // rollers span exactly the arc [0, sweep] — no tangent lead-in/out overhang, so a roller curve butts flush.
+    // the axles are spread evenly over what is left, at the pitch or a little under it
     for (var ri = 0; ri < count; ri++) {
-      var a = (sweep * ri) / (count - 1)
+      var a = count > 1 ? edge + (span * ri) / (count - 1) : sweep / 2
       insts.push({ x: rc * Math.cos(a), z: -rc * Math.sin(a), yaw: a + Math.PI / 2, length: rollerLen })
     }
     // axles at y = -R (the tube tops are the conveying plane); the stubs centred stubOff out from the bed's centreline
-    var rollers = rollerBed(g, insts, { radius: R, y: -R, stub: { radius: stubR, length: stubLen, protrude: stubOff - rollerLen / 2 } })
+    var taper = { inner: R * (rc - rollerLen / 2) / rc, outer: R * (rc + rollerLen / 2) / rc }
+    var rollers = rollerBed(g, insts, { radius: R, y: -R, taper: taper, stub: { radius: Math.min(stubR, taper.inner * 0.6), length: stubLen, protrude: stubOff - rollerLen / 2 } })
 
     // 4. SUPPORT LEGS (steel trestles) — dual-post legs (posts + foot plates + collars + sleeves + clamps +
     // crossbar braces + hex bolts), built leg-local then yawed to each arc station's sweep angle and dropped
@@ -601,13 +670,13 @@ definePart({
     parts.push(legs, bolts)
     parts.push.apply(parts, rollers)
     // hole panels LAST (they come and go with the sensors in the scene); VISUAL ONLY, no collision
-    parts.push.apply(parts, arcHolePanels(g, holePanels))
+    parts.push.apply(parts, arcHolePanels(g, holePanels, GH))
     return parts
   },
-  step(ctx) {
+  react(ctx) {
     // Tag precedence: speedTag (REAL in) replaces the speed param as the commanded speed; runTag (BOOL)
     // gates it to 0, but ONLY while a controller actually drives the tag (ctx.tagDriven, output ownership) —
-    // undriven, the authored speed rules; runningTag (BOOL out) = effective speed ≠ 0, written every step.
+    // undriven, the authored speed rules; runningTag (BOOL out) = effective speed ≠ 0, written on every call.
     // the unit the conveyor is set up in: everything below this line is m/s
     const cmd = commandedSpeed(ctx)
     const fpm = cmd.fpm, commanded = cmd.commanded
@@ -626,5 +695,7 @@ definePart({
     const rc = (ctx.params.innerRadius > 0 ? ctx.params.innerRadius : 0.825) + (ctx.params.width > 0 ? ctx.params.width : 1.524) / 2
     const omega = speed / Math.max(rc, 1e-3)
     ctx.setArcSurfaceVelocity({ center: { x: ctx.position.x, z: ctx.position.z }, omega })
+    // the next tick is needed only while the drive ramps or counts travel (conveyorDrive.js)
+    driveAgain(ctx, drive, running ? commanded : 0)
   },
 })

@@ -5,9 +5,17 @@
 // live in conveyorContacts.ts.
 import type Jolt from 'jolt-physics'
 import type { ConveyorEntry } from '../core/geometry/collisionShapes'
-import { allocFacets, CONVEYOR_TAG, createConveyorContactListener, FACET_CAPACITY, FACET_STRIDE, FLANK_PROTECT_COS, freeFacets, FRICTION_COUPLING, GHOST_MIN_SEPARATION, GHOST_RAM_DEPTH, GHOST_RAM_UP_DOT, GHOST_SPEC_UP_DOT, SURFACE_GATE_COS, syncFacetBlock, writeFacetAxes } from './conveyorContacts'
+import { allocFacets, CONVEYOR_TAG, createConveyorContactListener, FACET_CAPACITY, FACET_STRIDE, FLANK_PROTECT_COS, freeFacets, pressureCenterOn, FRICTION_COUPLING, GHOST_MIN_SEPARATION, GHOST_RAM_DEPTH, GHOST_RAM_UP_DOT, GHOST_SPEC_UP_DOT, SEAM_EDGE_DEPTH, SEAM_EDGE_FLAT_COS, seamEdgeNormalCos, SURFACE_GATE_COS, syncFacet, syncFacetBlock, writeFacetAxes } from './conveyorContacts'
 import type { FacetAxes } from './conveyorContacts'
 import type { JoltModule } from './worldTypes'
+
+/** What {@link ConveyorFacets.syncPart} reads of a behavior record, and the lookup it keeps on it. */
+export interface FacetOwner {
+  entry?: ConveyorEntry
+  conveyorEntries?: ConveyorEntry[]
+  copyDecks?: { entries: ConveyorEntry[] }[]
+  facetSlots?: { rev: number; entries: ConveyorEntry[]; slots: number[] }
+}
 
 export class ConveyorFacets {
   // body id -> surface-velocity entries. A single-shape conveyor body maps to a
@@ -19,6 +27,8 @@ export class ConveyorFacets {
   // registration rather than re-synced per step; see SURFACE_GATE_COS / FLANK_PROTECT_COS.
   private readonly conveyorAxes = new Map<number, (FacetAxes | null)[]>()
   private readonly listener: Jolt.ContactListenerJS
+  /** the dynamic bodies (by pointer) the JS listener saw a running entry drive this step; see keepConveyedAwake */
+  private readonly conveyed = new Set<number>()
   /** forked build's native conveyor listener (null = stock build / ?jsconveyor / ?joltraw) */
   private readonly nativeConveyor: Jolt.ConveyorContactListener | null
   /** Float64 view over the native listener's facet table (see FACET_* constants) */
@@ -36,12 +46,12 @@ export class ConveyorFacets {
    */
   constructor(
     private readonly J: JoltModule,
-    system: Jolt.PhysicsSystem,
+    private readonly system: Jolt.PhysicsSystem,
     private readonly surfaceVel: Jolt.Vec3,
     private readonly angularVel: Jolt.Vec3,
     opts: { benchRaw: boolean; forceJsListener: boolean },
   ) {
-    this.listener = createConveyorContactListener(J, this.conveyors, this.conveyorAxes, surfaceVel, angularVel)
+    this.listener = createConveyorContactListener(J, this.conveyors, this.conveyorAxes, surfaceVel, angularVel, this.conveyed)
     // Prefer the forked build's native conveyor listener: the JS listener's per-contact WASM→JS
     // crossings dominate step cost at industrial contact counts (~12 ms/step @1000 boxes) and are
     // fundamentally incompatible with the multithreaded build (contact callbacks fire on pthread
@@ -54,9 +64,15 @@ export class ConveyorFacets {
       : null
     if (this.nativeConveyor) {
       this.nativeConveyor.SetFrictionCoupling(FRICTION_COUPLING)
+      // an older fork lacks this; a box sliding on two decks at once is then turned (FRICTION_AT_PRESSURE_CENTER)
+      ;(this.nativeConveyor as { SetFrictionAtPressureCenter?: (on: boolean) => void }).SetFrictionAtPressureCenter?.(pressureCenterOn())
       // older forks lack these setters; they then convey every contact and gate every flank
       this.nativeConveyor.SetSurfaceGateCos?.(SURFACE_GATE_COS)
       this.nativeConveyor.SetFlankProtectCos?.(FLANK_PROTECT_COS)
+      // an older fork lacks this; a turned box then hops a few millimetres at every seam (SEAM_EDGE_NORMAL_COS)
+      ;(this.nativeConveyor as { SetSeamEdgeGate?: (normalCos: number, flatCos: number, depth: number) => void }).SetSeamEdgeGate?.(seamEdgeNormalCos(), SEAM_EDGE_FLAT_COS, SEAM_EDGE_DEPTH)
+      // an older fork lacks this too; its cargo then sleeps on a slow deck (see keepConveyedAwake)
+      this.nativeConveyor.SetKeepConveyedAwake?.(system)
       const heap = (J as unknown as { HEAPF64: Float64Array }).HEAPF64
       this.facetTable = new Float64Array(heap.buffer, this.nativeConveyor.GetFacetTablePtr(), FACET_CAPACITY * FACET_STRIDE)
       this.facetFree = [{ base: 0, count: FACET_CAPACITY }]
@@ -74,6 +90,7 @@ export class ConveyorFacets {
    * participates in ghost gating only (a conveying rig's frame rail). `key` is the body's bodyKey.
    */
   register(body: Jolt.Body, key: number, entries: ConveyorEntry[], axes?: readonly (FacetAxes | null)[]): void {
+    this.rev++
     this.conveyors.set(key, entries)
     if (axes) this.conveyorAxes.set(key, [...axes])
     if (!this.nativeConveyor) return
@@ -99,6 +116,7 @@ export class ConveyorFacets {
 
   /** forget a conveyor body that is being destroyed, and hand its facet block back */
   release(key: number): void {
+    this.rev++
     this.conveyors.delete(key)
     this.conveyorAxes.delete(key)
     const block = this.facetBlocks.get(key)
@@ -124,9 +142,69 @@ export class ConveyorFacets {
     }
   }
 
+  /** moves when a body is registered or released: a part's kept slots (syncPart) are looked up again */
+  private rev = 0
+
+  /**
+   * Push one part's entries into the native facet table. SimWorld calls it for the parts whose scripts ran this
+   * step: only they can have driven an entry (deckDrive.ts), and a line's surfaces are mostly at a steady speed.
+   * Writing all 2,700 of a large line's every step took longer than its physics. Where the part's entries are in
+   * the table is looked up once and kept on `b.facetSlots` until a body is registered or released.
+   */
+  syncPart(b: FacetOwner): void {
+    const t = this.facetTable
+    if (!this.nativeConveyor || !t) return
+    let at = b.facetSlots
+    if (!at || at.rev !== this.rev) {
+      // every slot that holds one of the part's entries: an entry can stand in more than one registered body
+      at = b.facetSlots = { rev: this.rev, entries: [], slots: [] }
+      const own = new Set<ConveyorEntry>(b.conveyorEntries)
+      if (b.entry) own.add(b.entry)
+      if (b.copyDecks) for (const cd of b.copyDecks) for (const e of cd.entries) own.add(e)
+      if (own.size > 0) {
+        for (const [key, arr] of this.conveyors) {
+          const block = this.facetBlocks.get(key)
+          if (!block) continue
+          for (let i = 0; i < arr.length; i++) {
+            const e = arr[i]
+            if (e && own.has(e)) {
+              at.entries.push(e)
+              at.slots.push(block.base + i)
+            }
+          }
+        }
+      }
+    }
+    const { entries, slots } = at
+    for (let i = 0; i < entries.length; i++) syncFacet(t, entries[i]!, slots[i]!)
+  }
+
   /** drop every registration (the world's bodies are going) */
   clear(): void {
+    this.rev++
     this.conveyors.clear()
+  }
+
+  /**
+   * Call after every physics step. A box riding a running deck starts its sleep test again, so it does not fall
+   * asleep there. Jolt calls a body at rest when it travels under 3 cm in half a second, which a box on a deck
+   * slower than 0.06 m/s does: a slow belt, or the first moments of a drive's ramp. Asleep it gets no contact
+   * callbacks, so the deck's surface velocity never reaches it again. A box held against a stop on a running deck
+   * stays awake too, since the deck is still pushing it. A box on a stopped deck sleeps as before, and the deck's
+   * start wakes it (SimWorld.wakeCargoOn). The listener notes the bodies and this resets them, because a contact
+   * callback may not change a body.
+   */
+  keepConveyedAwake(): void {
+    if (this.nativeConveyor) {
+      this.nativeConveyor.KeepConveyedAwake?.(this.system)
+      return
+    }
+    if (this.conveyed.size === 0) return
+    for (const ptr of this.conveyed) {
+      const body = this.J.wrapPointer(ptr, this.J.Body)
+      if (body.IsActive()) body.ResetSleepTimer()
+    }
+    this.conveyed.clear()
   }
 
   /** destroy the listeners and the temporaries; after the world's JoltInterface is gone */

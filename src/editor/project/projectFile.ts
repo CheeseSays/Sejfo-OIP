@@ -37,7 +37,8 @@ import { storedDialect } from '../../core/dialect'
 import { isZipData, oipBytesToProject, projectToOipBytes } from '../../core/project/projectArchive'
 import { bakePart } from '../parts/bakePart'
 import { bundledPartById } from '../parts/bundledExamples'
-import { noticeHeldCodeInExport } from './sceneFile'
+import type { ProjectModule } from '../../core/project/projectModule'
+import { noticeLeftOutOfExport } from './sceneFile'
 // the legacy single-key program buffer, read only by the one-time migration below
 import { readStProgram, readStScanMs } from '../program/stProgram'
 import type { EditorStore } from '../store/store'
@@ -114,6 +115,8 @@ export interface LoadedProject {
   controller?: Controller
   /** that program's dialect, when it is not IEC (core/dialect.ts) */
   stDialect?: string
+  /** the compiled program that runs in its place (core/project/projectModule.ts) */
+  module?: ProjectModule
   /** the physics step rate */
   simHz: SimRate
   /** the authored library only (userPackages), to seed the catalog - never placement snapshots */
@@ -130,7 +133,7 @@ function safeGet(key: string): string | null {
 }
 
 function split(project: ProjectJSON, splitOff?: ProjectJSON[]): LoadedProject {
-  const { scene, stProgram, stScanMs, controller, stDialect, simHz } = projectToScene(project)
+  const { scene, stProgram, stScanMs, controller, stDialect, module, simHz } = projectToScene(project)
   return {
     project,
     ...(splitOff && splitOff.length > 0 ? { splitOff } : {}),
@@ -139,6 +142,7 @@ function split(project: ProjectJSON, splitOff?: ProjectJSON[]): LoadedProject {
     ...(stScanMs !== undefined ? { stScanMs } : {}),
     ...(controller !== undefined ? { controller } : {}),
     ...(stDialect !== undefined ? { stDialect } : {}),
+    ...(module ? { module } : {}),
     simHz,
     library: project.packages ?? [],
   }
@@ -836,8 +840,8 @@ export async function downloadProject(store: EditorStore, leaveOut: ExportLeaveO
   await warmShippedAssets(project.packages ?? [])
   const bytes = await projectToOipBytes(project, FOLDER_OPTIONS)
   saveBlob(new Blob([bytes as BlobPart], { type: 'application/zip' }), `${fileStem(project.name)}.oip`)
-  // the library travels in the .oip too, so a room's held code is left out of this one the same way
-  noticeHeldCodeInExport(store)
+  // in a room, say what of it this file left out
+  noticeLeftOutOfExport(store, project)
 }
 
 /**

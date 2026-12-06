@@ -5,9 +5,11 @@ import { definitionsUsedBy } from '../core/parts/partPackage'
 import { sameController, type Controller } from '../core/controller'
 import { carryCargoPose, carryingAncestor, cargoPoseOf, isCargoPart, sameCargoPose, withCargoPose } from '../core/frame'
 import { getPackage } from '../core/parts/partRegistry'
-import { PackageGate } from './codeTrust'
 import { applySceneDiff } from './diff'
 import { onRoomAssetsArrived } from './roomAssets'
+import { ModuleGate } from './moduleTrust'
+import { moduleKey, type ProjectModule } from '../core/project/projectModule'
+import type { HeldModule } from '../core/project/projectModule'
 import {
   appendEditEvent,
   claimRoomBuild,
@@ -23,13 +25,16 @@ import {
   readPackages,
   readRoomBuild,
   readSimHz,
+  readPlcModule,
   readStDoc,
   ST_CONTROLLER_META,
   PLCS_META,
+  DISPLAY_META,
   UNITS_META,
   LENGTH_UNIT_META,
   stProgramText,
   writePackage,
+  writePlcModule,
   writeSimHz,
   writeStDoc,
 } from './schema'
@@ -118,7 +123,10 @@ export interface BridgeStore {
   /** hand the store the room's edit feed for the History dock (called on every feed change). */
   applyRemoteEditFeed(events: FeedEventView[]): void
   /** install the writer that keeps a program change (room mode: the shared Y.Text + meta). */
-  setStProgramSink(sink: ((doc: { source: string; scanMs: number; controller: Controller | null; dialect?: string }) => void) | null): void
+  setStProgramSink(sink: ((doc: { source: string; scanMs: number; controller: Controller | null; dialect?: string; module?: ProjectModule | null }) => void) | null): void
+  /** hand the store the room's compiled program, or what names the one this browser may not run. Optional so a test
+   *  store that does not care need not stub it. */
+  applyRemoteModule?(module: ProjectModule | null, held: HeldModule | null): void
   /** install the transaction a program edit runs in, so the room's undo reverts it as one step. See store.commitProgram. */
   setProgramTransaction(run: ((apply: () => void) => void) | null): void
   /** hand the store the room's shared PLC program (join + every later change). See store. `dialect` null = IEC. */
@@ -210,7 +218,7 @@ export function authoredCargoView(local: SceneJSON, doc: SceneJSON, prevLocal?: 
     let pose = cargoPoseOf(authored)
     const was = prevById?.get(p.id)
     if (was && localById && !sameCargoPose(cargoPoseOf(was), cargoPoseOf(p))) {
-      const by = carryingAncestor(p.id, local.parts, prevById!, localById, skip)
+      const by = carryingAncestor(p.id, prevById!, localById, skip)
       if (by) pose = carryCargoPose(pose, by.before, by.after)
     }
     const kept = withCargoPose(p, pose)
@@ -230,6 +238,58 @@ export function withRunLocalCargo(doc: SceneJSON, local: SceneJSON): SceneJSON {
   const known = new Set(doc.parts.map((p) => p.id))
   const runLocal = local.parts.filter((p) => !known.has(p.id) && isCargoPart(p))
   return runLocal.length === 0 ? doc : { ...doc, parts: [...doc.parts, ...runLocal] }
+}
+
+/**
+ * This client's change (`before` -> `after`, both the store's scene) applied to `base`, the room's scene.
+ *
+ * The store's scene is not always the room's: it shows a peer's unfinished drag at its live pose, and during this
+ * client's own drag it misses what the room changed meanwhile. Diffing such a scene against the room would write
+ * the peer's drag as an edit, or undo their change. So only the parts this change touched (a new object, by the
+ * store's immutability) are taken from it. A part a peer is dragging keeps the room's pose (`drags`), and a part
+ * the room deleted meanwhile stays deleted.
+ */
+export function rebaseLocalChange(base: SceneJSON, before: SceneJSON, after: SceneJSON, drags: ReadonlyMap<string, DragPose> | null): SceneJSON {
+  const was = new Map(before.parts.map((p) => [p.id, p]))
+  const changed = new Map<string, PartInstance>()
+  const here = new Set<string>()
+  for (const p of after.parts) {
+    here.add(p.id)
+    if (was.get(p.id) !== p) changed.set(p.id, p)
+  }
+  const parts: PartInstance[] = []
+  for (const p of base.parts) {
+    if (was.has(p.id) && !here.has(p.id)) continue // deleted here
+    const mine = changed.get(p.id)
+    if (mine === undefined) {
+      parts.push(p)
+      continue
+    }
+    changed.delete(p.id)
+    if (!drags?.has(p.id)) {
+      parts.push(mine)
+      continue
+    }
+    const kept = { ...mine, position: p.position, rotationY: p.rotationY } as PartInstance
+    if (p.rotationX) kept.rotationX = p.rotationX
+    else delete kept.rotationX
+    if (p.rotationZ) kept.rotationZ = p.rotationZ
+    else delete kept.rotationZ
+    parts.push(kept)
+  }
+  for (const p of changed.values()) if (!was.has(p.id)) parts.push(p) // added here
+  const out: SceneJSON = { ...base, parts }
+  // the scene's settings (schema.ts keeps them in `meta`), where this change set one
+  const take = <K extends 'units' | 'lengthUnit' | 'plcs' | 'display'>(k: K): void => {
+    if (after[k] === before[k]) return
+    if (after[k] === undefined) delete out[k]
+    else out[k] = after[k]
+  }
+  take('units')
+  take('lengthUnit')
+  take('plcs')
+  take('display')
+  return out
 }
 
 /** The line as the store holds it: the scene, or the scene parked while the Part Editor is open. */
@@ -283,6 +343,10 @@ export class CollabBridge {
   // true while the view is showing a remote peer's in-progress drag (a transient override of
   // the committed scene); cleared back to the authoritative scene when the drag ends
   private overriding = false
+  /** the peer drags the store's scene shows while `overriding` */
+  private shownDrags: ReadonlyMap<string, DragPose> | null = null
+  /** the room's scene changed while this client was dragging, and the store has not taken it yet */
+  private missedRemote = false
   /**
    * Memo of `docToScene(ydoc)`, dropped whenever the doc changes. A peer's drag re-renders the
    * committed scene with their live poses on top at 60 Hz. The doc does not change during the drag,
@@ -297,7 +361,6 @@ export class CollabBridge {
   // deep observer on the packages map: a peer's authored/edited custom-part package (geometry + behavior)
   private readonly packagesObserver: (events: Array<Y.YEvent<Y.AbstractType<unknown>>>, txn: Y.Transaction) => void
   private readonly unsubAssets: () => void
-  private readonly unsubGate: () => void
   // observer on the shared edit feed - fires for local AND remote appends (both update the History dock)
   private readonly feedObserver: () => void
   // observers on the shared PLC program (its Y.Text) and its scan time (a `meta` key). Both flow
@@ -307,6 +370,10 @@ export class CollabBridge {
   private readonly stObserver: () => void
   /** the scan time the store held right after it last took the room's in: a program write compares with this */
   private adoptedScanMs: number | undefined
+  /** the module the store was last handed (null while the room's is held): a program write that carries any other is
+   *  this client's own change, and one that carries this leaves the room's alone */
+  private adoptedModule: ProjectModule | null = null
+  private unsubModules: () => void = () => {}
   // observer on the room's physics step rate (the `meta` simHz key), mirrored into store state
   private readonly simHzObserver: () => void
 
@@ -320,12 +387,11 @@ export class CollabBridge {
     readOnly = false,
     // the local display name stamped onto feed events at write time (defaults keep tests terse)
     private readonly getActor: () => string = () => 'Someone',
-    // decides whose part CODE may run here (see codeTrust.ts). Every package the doc hands the store goes
-    // through it. The default trusts no code but this client's own, so a caller that omits it gets the safe behaviour.
-    private readonly gate: PackageGate = new PackageGate(),
     // this build's stamp (vite.config.ts __BUILD_TIME__): given, an editor claims the room for its build and goes
     // view-only when a newer build has claimed it (see ROOM_BUILD_META). Absent (tests, a build without git), no check.
     build?: number,
+    // whether the room's compiled program may run here (moduleTrust.ts); the default allows only this client's own
+    private readonly modules: ModuleGate = new ModuleGate(),
   ) {
     this.prevScene = documentOf(store.getState())
     this.prevRaw = this.prevScene
@@ -343,14 +409,14 @@ export class CollabBridge {
     // viewport work. That includes the typist's own machine, because CodeMirror's binding writes under
     // its own origin, not LOCAL_ORIGIN, so the echo guard below does not catch it.
     const sceneTypes = [partsMap(ydoc), orderArray(ydoc), packagesMap(ydoc)]
-    // ...plus three keys of `meta`, the scene's Units, Length and controllers (schema.ts UNITS_META, LENGTH_UNIT_META,
-    // PLCS_META); the rest
+    // ...plus four keys of `meta`, the scene's Units, Length, controllers and display list (schema.ts UNITS_META,
+    // LENGTH_UNIT_META, PLCS_META, DISPLAY_META); the rest
     // of meta has its own observers
     const meta = metaMap(ydoc)
     const movedScene = (txn: Y.Transaction): boolean => {
       for (const t of txn.changedParentTypes.keys()) if ((sceneTypes as readonly unknown[]).includes(t)) return true
       // (a loop, not a spread: this runs on every transaction, one per keystroke in the room's program)
-      for (const [t, keys] of txn.changed) if ((t as unknown) === meta && (keys.has(UNITS_META) || keys.has(LENGTH_UNIT_META) || keys.has(PLCS_META))) return true
+      for (const [t, keys] of txn.changed) if ((t as unknown) === meta && (keys.has(UNITS_META) || keys.has(LENGTH_UNIT_META) || keys.has(PLCS_META) || keys.has(DISPLAY_META))) return true
       return false
     }
     this.afterTxn = (txn: Y.Transaction): void => {
@@ -374,7 +440,6 @@ export class CollabBridge {
 
     // doc -> store for custom-part PACKAGES (geometry + behavior script). Set up regardless of readOnly:
     // a viewer must still receive peers' authored parts to render them. Ignores our own (LOCAL_ORIGIN) writes.
-    // A package arrives ADMITTED: its code only if this client trusts it (codeTrust.ts), viewers included.
     this.packagesObserver = (_events, txn): void => {
       if (txn.origin === LOCAL_ORIGIN) {
         this.lastEdited = editedPackageIds(this.ydoc) // our own part is a delete to notice later, our own delete not news
@@ -385,24 +450,15 @@ export class CollabBridge {
     packagesMap(ydoc).observeDeep(this.packagesObserver)
     this.syncPackagesFromDoc() // adopt any packages already in the doc at join time
 
-    // The user allowed the room's code: register what was held, then re-materialize the scene so its embedded
-    // packages carry the real code too (the sim reads those when the registry lacks one).
-    let trusted = gate.trusted
-    this.unsubGate = gate.subscribe(() => {
-      if (trusted || !gate.trusted) return
-      trusted = true
-      this.docSceneCache = null
-      this.syncPackagesFromDoc()
-      this.applyDisplay(true)
-    })
-
     // A package whose model was not here yet was left out of the room's read (roomAssets.ts); when the bytes land,
     // read the packages and the scene again so its parts appear.
     this.unsubAssets = onRoomAssetsArrived(() => {
       this.docSceneCache = null
       this.syncPackagesFromDoc()
       this.applyDisplay(true)
+      this.syncModuleFromDoc()
     })
+    this.unsubModules = this.modules.subscribe(() => this.syncModuleFromDoc())
 
     // doc -> store for the shared PLC program. Set up regardless of readOnly (a viewer runs its own
     // private sim off the room's logic) and NOT filtered on origin: a local keystroke reaches the
@@ -453,7 +509,7 @@ export class CollabBridge {
     // share a room. A table this client cannot read (a newer build's) would be adopted as none and written back as
     // none, deleting it for everyone on the next unrelated program edit. A readable one would lose the fields this
     // build does not know. A scan time would lose whatever the store rounds away on adopting it (2.5 ms back as 3).
-    store.setStProgramSink(({ source, scanMs, controller, dialect }) => {
+    store.setStProgramSink(({ source, scanMs, controller, dialect, module }) => {
       const room = readStDoc(this.ydoc)
       // a table the room holds that this client cannot read is not this client's to replace, whatever it holds
       const unreadable = metaMap(this.ydoc).get(ST_CONTROLLER_META) !== undefined && room.controller === null
@@ -463,7 +519,17 @@ export class CollabBridge {
       // the dialect only when this client changed it: every client reads any dialect string, so the store's copy is
       // the room's until a wholesale load here replaces the program (null takes the room back to IEC)
       const lang = (dialect ?? undefined) === room.dialect ? undefined : (dialect ?? null)
-      writeStDoc(this.ydoc, source, scan, undefined, table, lang)
+      // The compiled program only when this client changed it. A held one is null in the store, and a program edit here
+      // must not take it out of the room.
+      const compiled = module === undefined || module === this.adoptedModule ? undefined : module
+      this.ydoc.transact(() => {
+        if (compiled !== undefined) {
+          if (compiled) this.modules.noteOwn(moduleKey(compiled))
+          this.adoptedModule = compiled
+          writePlcModule(this.ydoc, compiled)
+        }
+        writeStDoc(this.ydoc, source, scan, undefined, table, lang)
+      }, LOCAL_ORIGIN)
     })
     // store -> doc for the scene's step rate (the Inspector's scene properties)
     store.setSimHzSink((hz) => writeSimHz(this.ydoc, hz))
@@ -483,11 +549,12 @@ export class CollabBridge {
     // packagesMap is tracked too, so Ctrl+Z reverts a custom-part behavior/geometry edit in a room exactly
     // like a scene edit. The revert is a non-LOCAL_ORIGIN transaction, so it flows back through the packages
     // observer → syncPackagesFromDoc → registry, and propagates to peers like any other doc change.
-    // (`sceneTypes` is the same list the rebuild filter above uses: what the scene is decoded from.)
+    // (`movedScene` is the rebuild filter above: what the scene is decoded from, so a change to the scene's settings
+    // in meta, such as the display list, is a step too.)
     this.undoManager = new Y.UndoManager([...sceneTypes, stProgramText(ydoc), metaMap(ydoc)], {
       trackedOrigins: new Set([LOCAL_ORIGIN]),
       captureTimeout: 0,
-      captureTransaction: (tr) => tr.meta.get(PROGRAM_EDIT) === true || [...tr.changedParentTypes.keys()].some((t) => (sceneTypes as readonly unknown[]).includes(t)),
+      captureTransaction: (tr) => tr.meta.get(PROGRAM_EDIT) === true || movedScene(tr),
     })
     // a program edit's code, table and rewiring land in one marked transaction: one step for the undo above
     store.setProgramTransaction((apply) =>
@@ -535,26 +602,31 @@ export class CollabBridge {
     if (raw === this.prevRaw) return
     const prevRaw = this.prevRaw
     this.prevRaw = raw
+    // The store's scene is not the room's while it shows a peer's drag, or after this client's own drag missed a
+    // change: then only what this commit touched goes to the room (rebaseLocalChange).
+    const missed = this.missedRemote
+    const rebase = missed || this.overriding
+    const prev = rebase ? this.docScene() : this.prevScene
+    const local = rebase ? rebaseLocalChange(prev, prevRaw, raw, this.overriding ? this.shownDrags : null) : raw
     // prevRaw lets a box carried by a group moved mid-run follow it into the doc (see authoredCargoView)
-    const next = running ? authoredCargoView(raw, this.docScene(), prevRaw) : raw
-    const prev = this.prevScene
+    const next = running ? authoredCargoView(local, this.docScene(), prevRaw) : local
     this.prevScene = next
     this.ydoc.transact(() => {
       applySceneDiff(this.ydoc, prev, next)
       this.syncReferencedPackages(next)
     }, LOCAL_ORIGIN)
+    // the drag is over and its commit is in the room: take what the room changed during it
+    if (missed) {
+      this.missedRemote = false
+      this.overriding = false
+      this.applyAuthoritative(true)
+    }
   }
 
   /** store -> doc: write one committed package (only its changed fields). LOCAL_ORIGIN so we ignore the echo. */
   private pushPackage(pkg: PartPackage): void {
-    // A held package's stand-in code is swapped back for its author's, so a data edit made here can't erase it.
-    const out = this.gate.docForm(pkg)
-    // Code this client AUTHORED (a new part, or a script it changed) is its own from now on, so a peer's later copy
-    // of it is nothing new to trust. A data edit re-sends code someone else wrote, which stays theirs.
-    const inRoom = packagesMap(this.ydoc).get(pkg.id)?.get('behavior')
-    if (out === pkg && pkg.behavior !== inRoom) this.gate.noteOwn(pkg.behavior)
     // an edit, not a snapshot: for a built-in part it is a fork, and must win over every peer's own copy
-    this.ydoc.transact(() => writePackage(packagesMap(this.ydoc), out, { edited: true }), LOCAL_ORIGIN)
+    this.ydoc.transact(() => writePackage(packagesMap(this.ydoc), pkg, { edited: true }), LOCAL_ORIGIN)
   }
 
   /**
@@ -589,6 +661,22 @@ export class CollabBridge {
     // null, not undefined, for a room with none: an IEC room makes an IEC program here, never "keep what you had"
     this.store.applyRemoteStProgram(source, scanMs, controller, dialect ?? null)
     this.adoptedScanMs = this.store.getState().stScanMs
+    this.syncModuleFromDoc()
+  }
+
+  /** doc -> store: the room's compiled program when this browser may run it, else what names it */
+  private syncModuleFromDoc(): void {
+    const room = readPlcModule(this.ydoc)
+    const key = room.state === 'here' ? moduleKey(room.module) : null
+    const allowed = room.state === 'here' && this.modules.allows(key!)
+    this.adoptedModule = allowed ? room.module : null
+    const held: HeldModule | null =
+      room.state === 'none' || allowed
+        ? null
+        : room.state === 'here'
+          ? { name: room.module.name, key }
+          : { name: room.name, key: null, ...(room.state === 'bad' ? { error: room.error } : {}) }
+    this.store.applyRemoteModule?.(this.adoptedModule, held)
   }
 
   /** doc -> store: hand the panel the feed, with each entry's clientID resolved to actor + mine */
@@ -611,25 +699,21 @@ export class CollabBridge {
     for (const pkg of definitionsUsedBy(scene.parts, getPackage)) {
       const id = pkg.id
       if (map.has(id)) continue
-      const out = this.gate.docForm(pkg) // never a held package's stand-in
-      // a part this client brought (its project's parts, a parts folder), not a room package it is restoring
-      if (out === pkg && !this.gate.cameFromRoom(id)) this.gate.noteOwn(pkg.behavior)
       // a part from this client's own library (authored, or a built-in it forked) is an edit; anything else placed
       // here is a snapshot, which a peer's own copy of a built-in beats
       const mine = this.store.getState().userPackages?.some((u) => u.id === id) ?? false
-      writePackage(map, out, { edited: mine })
+      writePackage(map, pkg, { edited: mine })
     }
   }
 
   /**
-   * doc -> store: register the packages whose ADMITTED form actually differs from what's registered locally. The
+   * doc -> store: register the packages that actually differ from what's registered locally. The
    * id-keyed JSON compare keeps a peer's no-op or our own already-applied change from re-registering (which
    * would needlessly rebuild every instance's visual), and guarantees convergence - once applied, the
-   * registry holds the exact object we compared against, so the next observation is a no-op. Comparing the
-   * admitted form (not the doc's) is what keeps a held package from re-registering on every observation.
+   * registry holds the exact object we compared against, so the next observation is a no-op.
    */
   private syncPackagesFromDoc(): void {
-    const changed = this.gate.review(readPackages(this.ydoc)).filter((p) => {
+    const changed = readPackages(this.ydoc).filter((p) => {
       const cur = getPackage(p.id)
       return cur === undefined || JSON.stringify(cur) !== JSON.stringify(p)
     })
@@ -647,8 +731,16 @@ export class CollabBridge {
    * selection of any deleted parts.
    */
   private applyDisplay(structural: boolean): void {
-    // a live local drag already drives the view via the controller's own transients
-    if (this.presence?.isLocalDragging()) return
+    // a live local drag already drives the view via the controller's own transients. A change to the room is taken
+    // when the drag ends: by its commit (pushToDoc), or here on the next tick after a cancelled one.
+    if (this.presence?.isLocalDragging()) {
+      if (structural) this.missedRemote = true
+      return
+    }
+    if (this.missedRemote) {
+      this.missedRemote = false
+      structural = true
+    }
     // the Part Editor shows the part alone: a peer's drag has nothing to draw there, and their edits go to the parked line
     if (this.store.getState().packageEdit) {
       if (structural) this.applyAuthoritative(true)
@@ -666,6 +758,9 @@ export class CollabBridge {
       this.lastDragKey = key
       this.store.setTransient(overrideScene(this.runMerged(this.docScene()), drags))
       this.overriding = true
+      this.shownDrags = drags
+      // the scene now in the store is this display, not an edit: an unrelated store change (a click) must not diff it
+      this.prevRaw = documentOf(this.store.getState())
       return
     }
     this.lastDragKey = ''
@@ -726,9 +821,9 @@ export class CollabBridge {
     })
   }
 
-  /** the committed scene as the doc holds it (its embedded packages admitted), decoded at most once per doc change */
+  /** the committed scene as the doc holds it, decoded at most once per doc change */
   private docScene(): SceneJSON {
-    if (this.docSceneCache === null) this.docSceneCache = this.gate.admitScene(docToScene(this.ydoc))
+    if (this.docSceneCache === null) this.docSceneCache = docToScene(this.ydoc)
     return this.docSceneCache
   }
 
@@ -772,8 +867,8 @@ export class CollabBridge {
     if (this.presenceRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.presenceRaf)
     this.ydoc.off('afterTransaction', this.afterTxn)
     packagesMap(this.ydoc).unobserveDeep(this.packagesObserver)
-    this.unsubGate()
     this.unsubAssets()
+    this.unsubModules()
     eventsArray(this.ydoc).unobserve(this.feedObserver)
     stProgramText(this.ydoc).unobserve(this.stObserver)
     metaMap(this.ydoc).unobserve(this.stObserver)

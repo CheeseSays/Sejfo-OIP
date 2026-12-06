@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import * as Y from 'yjs'
 import { createPart, createSdkPart, serializeScene } from '../core/scene/scene'
 import { SCENE_VERSION } from '../core/types'
@@ -7,8 +7,11 @@ import { CollabBridge } from '../collab/bridge'
 import { docToScene, editedPackageIds, packagesMap, sceneToDoc } from '../collab/schema'
 import { PACKAGE_FORMAT } from '../core/parts/partPackage'
 import type { PartPackage } from '../core/parts/partPackage'
-import { getPackage, registerPackage } from '../core/parts/partRegistry'
+import { clearPackages, getPackage, registerPackage } from '../core/parts/partRegistry'
 import { EditorStore } from './store/store'
+
+// the two stores share this process's registry, and a part left in it by one test is no news to the next
+afterEach(clearPackages)
 
 /** the Part Editor and deleting parts in a shared project: two stores joined by two relayed Y.Docs, as two tabs */
 

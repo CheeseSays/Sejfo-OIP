@@ -24,7 +24,7 @@ import { HistoryPanel } from './components/HistoryPanel'
 import { ProblemsPanel } from './components/ProblemsPanel'
 import { Inspector } from './components/Inspector'
 import { PopoutWindow } from './components/PopoutWindow'
-import { inDialogOrMenu, isEditableTarget, useKeydownEverywhere, useKeyupEverywhere } from './dialogHost'
+import { inDialogOrMenu, keyBelongsToTarget, useKeydownEverywhere, useKeyupEverywhere } from './dialogHost'
 import { PresenceOverlay } from './components/PresenceOverlay'
 import { PresentOverlay } from './components/PresentOverlay'
 import { ModelLoadingIndicator } from './components/ModelLoadingIndicator'
@@ -39,8 +39,8 @@ import { SceneTree } from './components/SceneTree'
 import { PlcPanel } from './components/plc/PlcPanel'
 import type { SettingsTab } from './components/SettingsOverlay'
 import { ProjectsOverlay } from './components/ProjectsOverlay'
-import { FolderLinkBanner } from './components/FolderLinkBanner'
-import { beginFolderLink, reconnectProjectFolder, restoreFolderLink, saveProjectToFolderHandle, unlinkProjectFolder } from './project/projectFolderLink'
+import { FolderLinkBannerHost } from './components/FolderLinkBannerHost'
+import { beginFolderLink, restoreFolderLink, saveProjectToFolderHandle, unlinkProjectFolder } from './project/projectFolderLink'
 import { resolveFolderConflict, restoreFolderSync, syncFolderNow, syncedFolderPath } from './project/projectFolderSync'
 import { splitFiling } from './project/projectSplit'
 import { connectDesktopOpenRequests } from './desktop/desktopProjectBridge'
@@ -63,7 +63,7 @@ import { AutosaveBanner } from './components/AutosaveBanner'
 import { UnopenedProjectBanner } from './components/UnopenedProjectBanner'
 import { OtherTabBanner } from './components/OtherTabBanner'
 import { NewerBuildBanner } from './components/NewerBuildBanner'
-import { RoomCodePrompt } from './components/RoomCodePrompt'
+import { RoomModulePrompt } from './components/RoomModulePrompt'
 import { NameDialogHost } from './components/NameDialog'
 import { PartChangeDialogHost } from './components/PartChangeDialog'
 import { ExportProjectDialog } from './components/ExportProjectDialog'
@@ -73,6 +73,7 @@ import { ViewportToolbar } from './components/ViewportToolbar'
 import { GuardOpeningsBanner } from './components/GuardOpeningsBanner'
 import { EditorController } from './controller'
 import { connectDesktopAgent } from './agent/desktopAgent'
+import { connectLiveLink } from './links/liveLink'
 import type { AgentSession } from './agent/agentSession'
 import { discardUnopenedProject, downloadProject, downloadUnopenedProject, savedWorkingCopyText } from './project/projectFile'
 import { DEMO_SCENE_NAME } from './demo/demoScenes'
@@ -124,6 +125,7 @@ import type { EditorStore } from './store/store'
 import type { ProjectJSON } from '../core/project/project'
 import { RestoreIcon } from './components/toolbarIcons'
 import { importPartFiles, partFilesOf } from './parts/importPartFiles'
+import { handToPartsDock, readPartDrop } from './parts/partDrop'
 import { defineMessages, t } from '../core/i18n'
 
 // Lazy so Monaco + its TS worker stay OUT of the main bundle and only download when the editor is opened.
@@ -131,7 +133,7 @@ import { defineMessages, t } from '../core/i18n'
 // The import lives in behaviorEditorChunk so the </> / Edit-script triggers can preload it on hover.
 const BehaviorEditor = lazy(importBehaviorEditor)
 // Lazy for the same reason as the panels' own chunks: Controller Properties is a dialog opened on demand (the
-// organizer's Controller node, the toolbar's link status, Simulation > PLC Controllers…), never before the first frame
+// organizer's Controller node, the toolbar's link status, Simulation > Controller Properties…), never before the first frame
 const ControllerDialog = lazy(() => import('./components/plc/ControllerDialog').then((m) => ({ default: m.ControllerDialog })))
 const AssignControllerDialog = lazy(() => import('./components/plc/AssignControllerDialog').then((m) => ({ default: m.AssignControllerDialog })))
 // Settings and the test results are opened on demand too; lazy, they kept the eager-JS budget (scripts/lib/eager-js.mjs)
@@ -380,6 +382,9 @@ function nullView(): IRenderView {
     partsInRect: () => [],
     cargoBodiesInRect: () => [],
     setRigNodeHighlight() {},
+    setGripArea() {},
+    setGripAreaShown() {},
+    gripAreaShown: true,
     refreshPackage() {},
     rigLinkGizmo: () => null,
     rigJointPose: () => null,
@@ -418,6 +423,7 @@ function nullView(): IRenderView {
     cameraPose: () => ({ px: 0, py: 0, pz: 0, tx: 0, ty: 0, tz: 0 }),
     lookPose: () => ({ px: 0, py: 0, pz: 0, tx: 0, ty: 0, tz: 0 }),
     zoomWheel() {},
+    restingPose: () => ({ px: 0, py: 0, pz: 0, tx: 0, ty: 0, tz: 0 }),
     pointerDownThrough() {},
     setCameraPose() {},
     setProjection() {},
@@ -446,7 +452,7 @@ function nullView(): IRenderView {
     setPilotAimLive() {},
     setPilotAvatars() {},
     showRotationFeedback() {},
-    getStats: () => ({ drawCalls: 0, drawPath: null, triangles: 0, cpuMs: 0, cpuTotalMs: 0, frames: 0, gpuMs: null, missedFrames: 0, backend: 'WebGL', matrixLiveParts: 0, textures: 0, geometries: 0 }),
+    getStats: () => ({ drawCalls: 0, drawPath: null, triangles: 0, cpuMs: 0, cpuTotalMs: 0, frames: 0, gpuMs: null, gpuTotalMs: null, gpuFrames: 0, refreshMs: null, missedFrames: 0, backend: 'WebGL', matrixLiveParts: 0, textures: 0, geometries: 0 }),
     dispose() {},
   }
 }
@@ -648,7 +654,7 @@ export function App({ store, sim }: AppProps) {
   // Listens in every window the app has open (dialogHost.ts), so it works from a popped-out panel too.
   useKeydownEverywhere((e) => {
     if (resolveKeyAction(e, 'editor') !== 'ui.commands') return
-    if (isEditableTarget(e.target)) return
+    if (keyBelongsToTarget(e)) return
     e.preventDefault()
     setPaletteOpen((v) => !v)
   }, true)
@@ -680,7 +686,7 @@ export function App({ store, sim }: AppProps) {
   const transportAction = (e: KeyboardEvent): 'sim.playPause' | 'sim.stop' | 'sim.step' | null => {
     const action = resolveKeyAction(e, 'editor')
     if (action !== 'sim.playPause' && action !== 'sim.stop' && action !== 'sim.step') return null
-    if (isEditableTarget(e.target) || inDialogOrMenu(e.target)) return null
+    if (keyBelongsToTarget(e, { spaceOnButton: false }) || inDialogOrMenu(e.target)) return null
     // free fly, not walk mode: in walk mode Space is free, so it pauses the run and the user can look at the line
     if (controller?.view.isNavigating() && state.mode !== 'pilot') return null
     return action
@@ -761,19 +767,14 @@ export function App({ store, sim }: AppProps) {
   // Esc restores. Deliberately its own capture-phase listener rather than the controller's
   // keydown, which bails the moment focus is in a text field - and a maximized PLC editor is
   // exactly that, so routing it there would make the key work everywhere except where it's
-  // needed. The same guard is applied here, so Esc still means "escape" inside CodeMirror /
-  // an input and only restores when you're not typing.
+  // needed. It asks keyBelongsToTarget first, so Esc still means "escape" inside CodeMirror, its
+  // find panel, the ladder find bar or an input, and only restores when nothing there uses it.
   useEffect(() => {
     if (!maxPanel) return
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
-      const t = e.target
-      if (
-        t instanceof HTMLElement &&
-        (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
-      ) {
-        return
-      }
+      // the find bars own Escape (it closes them), on their buttons too; this listener runs first, in capture
+      if (keyBelongsToTarget(e)) return
       e.preventDefault()
       e.stopPropagation()
       restoreDock()
@@ -786,7 +787,7 @@ export function App({ store, sim }: AppProps) {
   // the dialog is App state, and the controller bails while a drag or a text field owns the keys —
   // "what are the shortcuts?" should answer from anywhere except mid-typing.
   useKeydownEverywhere((e) => {
-    if (isEditableTarget(e.target)) return
+    if (keyBelongsToTarget(e)) return
     if (resolveKeyAction(e, 'editor') !== 'ui.shortcuts') return
     e.preventDefault()
     // toggles, and always on the keyboard tab: ? is a question about the keys
@@ -973,6 +974,7 @@ export function App({ store, sim }: AppProps) {
       const pkgSource = connectDesktopPackages(store)
       // Desktop only: serve the agent tools to the shell's MCP server (agent/desktopAgent.ts, docs/agent-tools.md)
       const stopAgent = connectDesktopAgent(store, ctrl, setAgentSession)
+      const stopLiveLink = connectLiveLink(() => ctrl.liveSource(), ctrl.liveChanges())
       if (import.meta.env.DEV || new URLSearchParams(location.search).has('hook')) {
         const hook = (window.__oip ??= {})
         Object.assign(hook, {
@@ -1090,6 +1092,7 @@ export function App({ store, sim }: AppProps) {
       teardown = () => {
         pkgSource?.disconnect()
         stopAgent()
+        stopLiveLink()
         stopOpenRequests()
         stopFileOpens()
         stopDemoFork()
@@ -1193,7 +1196,9 @@ export function App({ store, sim }: AppProps) {
       case 'tree':
         return (
           <div className="left-panel">
-            <SceneTree store={store} state={state} controller={controller} />
+            {/* keyed on scene loads: opening a project or the demo swaps the scene in place, and the tree's filter,
+                collapsed groups and rename belong to the scene they were made in (part ids repeat across scenes) */}
+            <SceneTree key={store.sceneLoads} store={store} state={state} controller={controller} />
           </div>
         )
       case 'inspector':
@@ -1268,7 +1273,7 @@ export function App({ store, sim }: AppProps) {
       <ResizeGutter
         key={`${spec.gridArea}-gut`}
         className="gutter"
-        style={{ gridArea: spec.gutterArea, cursor: 'col-resize' }}
+        style={{ gridArea: spec.gutterArea, cursor: 'ew-resize' }}
         {...widthResize(spec.widthKey, sign)}
       />
     )
@@ -1322,21 +1327,23 @@ export function App({ store, sim }: AppProps) {
         className="viewport"
         ref={viewportRef}
         style={maxPanel ? { visibility: 'hidden' } : undefined}
-        // A part file dropped here is imported and placed where it landed. Any file drag is taken (names aren't readable
-        // until the drop), so a drop with no part file does nothing rather than the browser opening the file.
+        // A part file dropped here is imported and placed where it landed; a model or a robot goes to the Parts dock. Any
+        // file drag is taken (names aren't readable until the drop), so the browser never opens a dropped file.
         onDragOver={(e) => {
           if (!state.readOnly && e.dataTransfer.types.includes('Files')) e.preventDefault()
         }}
         onDrop={(e) => {
           if (state.readOnly || !e.dataTransfer.types.includes('Files')) return
           e.preventDefault()
-          const files = partFilesOf(e.dataTransfer.files)
-          if (controller && files.length > 0) void importPartFiles(controller, files, { x: e.clientX, y: e.clientY })
+          const drop = readPartDrop(e)
+          const files = partFilesOf(drop.files)
+          if (handToPartsDock(drop)) store.revealPanel('catalog')
+          else if (controller && files.length > 0) void importPartFiles(controller, files, drop.at)
         }}
       >
         {viewError && <div className="viewport-fallback">{t(M.rendererUnavailable, { error: viewError })}</div>}
         {state.mode !== 'pilot' && !isPhone && !presenting && <ViewportToolbar store={store} state={state} controller={controller} />}
-        {presenting && <PresentOverlay store={store} state={state} />}
+        {presenting && <PresentOverlay store={store} state={state} controller={controller} />}
         {state.showStats && !presenting && (
           <StatsOverlay frameStats={frameStats} controller={controller} view={view} running={state.running} simHz={state.simHz} timeScale={state.timeScale} />
         )}
@@ -1364,7 +1371,7 @@ export function App({ store, sim }: AppProps) {
           </Suspense>
         )}
         {!viewError && <ViewportLoadingCover />}
-        {view && getCollabContext() && !presenting && <PresenceOverlay view={view} />}
+        {view && getCollabContext() && !presenting && <PresenceOverlay view={view} store={store} />}
       </div>
       {/* The maximized panel: same grid cell as the viewport, painted over it (see the CSS).
           Rendered here - after the viewport, before the right columns - so DOM order alone
@@ -1446,7 +1453,7 @@ export function App({ store, sim }: AppProps) {
           {mobilePanel === 'tree' && (
             <div className="mobile-drawer left">
               <div className="left-panel">
-                <SceneTree store={store} state={state} controller={controller} />
+                <SceneTree key={store.sceneLoads} store={store} state={state} controller={controller} />
               </div>
             </div>
           )}
@@ -1578,12 +1585,12 @@ export function App({ store, sim }: AppProps) {
       {/* the project's own pass/fail criteria, run in-tab (Simulation → Run Project Tests) */}
       {testProject && (
         <Suspense fallback={null}>
-          <TestResultsOverlay project={testProject} onClose={() => setTestProject(null)} />
+          <TestResultsOverlay project={testProject} held={state.plcModuleHeld} onClose={() => setTestProject(null)} />
         </Suspense>
       )}
       {/* every command, searchable - and the only path to the ones with no button (Ctrl+Shift+P) */}
       {paletteOpen && <CommandPalette store={store} state={state} controller={controller} onClose={() => setPaletteOpen(false)} />}
-      {/* where the program and the PLCs run (Simulation > PLC Controllers…), and which one parts' tags go to (Assign to Controller…) */}
+      {/* where the program and the PLCs run (Simulation > Controller Properties…), and which one parts' tags go to (Assign to Controller…) */}
       <Suspense fallback={null}>
         {controllerPropsOpen && controller && <ControllerDialog store={store} state={state} controller={controller} onClose={() => setControllerPropsOpen(false)} />}
         {assignControllerOpen && <AssignControllerDialog store={store} state={state} onClose={() => setAssignControllerOpen(false)} />}
@@ -1620,8 +1627,8 @@ export function App({ store, sim }: AppProps) {
       <NameDialogHost />
       <PartChangeDialogHost />
       {exportChoices && <ExportProjectDialog store={store} project={exportChoices} onClose={() => setExportChoices(null)} />}
-      {/* in a room: asks before other people's part code runs here (the gate already holds it back) */}
-      <RoomCodePrompt parts={state.scene.parts} />
+      {/* in a room: asks before someone else's compiled program runs here */}
+      <RoomModulePrompt held={state.plcModuleHeld} />
       {/* sticky "autosave is failing" warning (usually localStorage quota, e.g. a large imported model) - or,
           while a stored project could not be opened, the banner that explains THAT refusal and its way out */}
       {state.unopenedProject ? (
@@ -1648,16 +1655,7 @@ export function App({ store, sim }: AppProps) {
       )}
       {/* sticky "the linked folder no longer loads" warning - the folder is the source of truth while
           linked, so a failed sweep means the screen and the disk have diverged */}
-      <FolderLinkBanner
-        folder={state.linkedFolder}
-        error={state.folderError}
-        note={state.folderNote}
-        paused={state.pausedFolder}
-        conflict={state.folderConflict}
-        onReconnect={() => void reconnectProjectFolder(store, controller)}
-        onResolve={(side) => void resolveFolderConflict(side)}
-        onUnlink={() => unlinkProjectFolder(store)}
-      />
+      <FolderLinkBannerHost store={store} controller={controller} state={state} />
       {/* "new version available - Reload" toast; also owns SW registration + update polling. Not in the
           desktop app: it carries its build and is updated as an app, and a service worker there would be
           a second cache able to serve the build an update just replaced */}

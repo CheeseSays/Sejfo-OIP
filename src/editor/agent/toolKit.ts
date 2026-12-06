@@ -2,6 +2,7 @@
 // readers and the lookups several tools make. tools.ts holds the list; the tools live in it and in the modules
 // beside it (partTools.ts, programTools.ts, viewTools.ts).
 
+import { plcModuleOf } from '../program/plcModule'
 import { UNLISTED_BUILT_INS, sameAsBuiltIn } from '../../core/builtInVersion'
 import type { PartPackage } from '../../core/parts/partPackage'
 import type { PartInstance, SceneJSON } from '../../core/types'
@@ -15,7 +16,7 @@ import { collectProblems } from '../problems'
 
 /** The slice of the controller the tools use, so a test can hand in a stand-in (null = no viewport mounted yet). */
 export type AgentController = Pick<EditorController, 'run' | 'stop' | 'plcWatch' | 'writePlcValue' | 'plcFault'> &
-  Partial<Pick<EditorController, 'sim' | 'view' | 'lastFrame' | 'plcScanTimes' | 'plcForces' | 'forcePlcValue' | 'releasePlcForces' | 'setPaused' | 'stepBy' | 'externalPlcAvailable'>>
+  Partial<Pick<EditorController, 'sim' | 'view' | 'lastFrame' | 'plcScanTimes' | 'plcForces' | 'forcePlcValue' | 'forceHolds' | 'releasePlcForces' | 'setPaused' | 'stepBy' | 'externalPlcAvailable'>>
 
 /** A rectangle of the editor window in CSS pixels. */
 export interface CaptureRect {
@@ -168,6 +169,14 @@ export function agentResultText(value: unknown): string {
   return JSON.stringify(value ?? null, null, 2).replace(/\[\n\s+([^[\]{}]*?)\n\s*\]/g, (_m, inner: string) => `[${inner.split(/,\n\s+/).join(', ')}]`)
 }
 
+/** The program text is what runs, so a tool that edits it changes the line. Refused while a compiled program runs in
+ *  its place: the edit would be reported done and change nothing. */
+export function assertTextRuns(store: AgentToolContext['store']): void {
+  const s = store.getState()
+  const name = s.plcModule?.name ?? s.plcModuleHeld?.name
+  if (name !== undefined) throw new AgentToolError(`this project runs the compiled program "${name}" in place of its program text, so editing the text would change nothing that runs. The user can take it out with Remove Compiled Program`)
+}
+
 export function needController(ctx: AgentToolContext): AgentController {
   if (!ctx.controller) throw new AgentToolError('the viewport is still loading; try again in a moment')
   return ctx.controller
@@ -177,11 +186,14 @@ export function needController(ctx: AgentToolContext): AgentController {
 export function problems({ store, controller }: AgentToolContext, candidate?: string): ReturnType<typeof collectProblems> {
   const s = store.getState()
   const source = candidate ?? s.stProgram
+  const compiled = plcModuleOf(s)
   const fault = controller?.plcFault ?? null
   return collectProblems({
     parts: s.scene.parts,
     stProgram: source,
     stDialect: s.stDialect,
+    // (a candidate text is asked about for itself, whatever runs)
+    ...(candidate !== undefined || !compiled ? {} : compiled.state === 'ready' ? { module: compiled.module } : { moduleProblem: compiled.message }),
     controller: isKnownDialect(s.stDialect) ? controllerFor(source, s.controller, s.stScanMs) : null,
     runtime: allPartDiagnostics(),
     buildErrors: s.packageBuildErrors,

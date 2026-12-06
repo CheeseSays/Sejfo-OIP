@@ -3,14 +3,32 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 import { computeAssetVersions } from './scripts/lib/asset-versions.mjs'
 import { bundledLicenses } from './scripts/lib/bundled-licenses.mjs'
 import { monacoDompurify } from './scripts/lib/monaco-dompurify.mjs'
+import { sitemapXml } from './scripts/lib/sitemap.mjs'
 
 const entry = (p: string): string => fileURLToPath(new URL(p, import.meta.url))
+
+/** writes dist/sitemap.xml from the build's html inputs (scripts/lib/sitemap.mjs) */
+function sitemapPlugin(): Plugin {
+  let root = ''
+  let inputs: Record<string, string> = {}
+  return {
+    name: 'oip-sitemap',
+    apply: 'build',
+    configResolved(c) {
+      root = c.root
+      inputs = (c.build.rollupOptions?.input ?? {}) as Record<string, string>
+    },
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'sitemap.xml', source: sitemapXml(inputs, { root }) })
+    },
+  }
+}
 
 /** the unit specs that run without lockdown (see `test.projects` below): those that fake timers, and those that
  *  say `@unlocked-realm` because they test a host where the part sandbox is absent */
@@ -204,6 +222,7 @@ export default defineConfig({
   plugins: [
     react(),
     renderFullReload,
+    sitemapPlugin(),
     assetVersions,
     coiHeadersOn304,
     devProdAssets,
@@ -353,11 +372,16 @@ export default defineConfig({
         plc: entry('./plc/index.html'),
         guideModbus: entry('./guides/modbus/index.html'),
         guideOpcua: entry('./guides/opcua/index.html'),
+        guideMqtt: entry('./guides/mqtt/index.html'),
         guidePlcServer: entry('./guides/plc-server/index.html'),
         guideS7: entry('./guides/s7/index.html'),
         guideSlmp: entry('./guides/slmp/index.html'),
         guideAds: entry('./guides/ads/index.html'),
         guideReference: entry('./guides/reference/index.html'),
+        guidePartModel: entry('./guides/part-model/index.html'),
+        guidePartMotion: entry('./guides/part-motion/index.html'),
+        guidePartFeedback: entry('./guides/part-feedback/index.html'),
+        guidePartProduct: entry('./guides/part-product/index.html'),
         guides: entry('./guides/index.html'),
         privacy: entry('./privacy/index.html'),
       },

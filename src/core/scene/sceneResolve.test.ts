@@ -5,8 +5,8 @@ import type { PartPackage } from '../parts/partPackage'
 import type { SdkPart, PartInstance } from '../types'
 import { PACKAGE_FORMAT } from '../parts/partPackage'
 
-// Two butted belt-like SDK parts: enough to make the deck-merge (sim-only) and the roller-grid /
-// leg-rest (render-only) resolvers have something to say. Mirrors deckClusters.test.ts's fixture.
+// Two butted belt-like SDK parts: enough to make the guard-run (sim-only) and the roller-grid /
+// leg-rest (render-only) resolvers have something to say.
 function customBeltPkg(): PartPackage {
   return {
     format: PACKAGE_FORMAT,
@@ -42,7 +42,6 @@ describe('resolveScene consumer split', () => {
 
   it('render never pays for the sim-only fields', () => {
     for (const ctx of resolveScene(parts, 'render').values()) {
-      expect(ctx.cluster).toBeUndefined()
       expect(ctx.guardRun).toBeUndefined()
     }
   })
@@ -54,16 +53,10 @@ describe('resolveScene consumer split', () => {
     }
   })
 
-  it('sim still resolves the deck-merge cluster it depends on', () => {
-    const sim = resolveScene(parts, 'sim')
-    // the two belts butt end-to-end, so they merge into one deck cluster
-    expect([...sim.values()].some((c) => c.cluster !== undefined)).toBe(true)
-  })
-
   it('render resolves nothing for a scene whose only seam effect is sim-only', () => {
-    // Two butted belts: the deck merge is the only neighbour effect here, and it is sim's alone.
-    // Render's context is therefore empty, so render never computes that merge only to discard it
-    // on every drag frame.
+    // Two butted belts: their guards merging into one run is the only neighbour effect here, and it is sim's
+    // alone. Render's context is therefore empty, so render never computes that merge only to discard it on
+    // every drag frame.
     expect(resolveScene(parts, 'render').size).toBe(0)
     expect(resolveScene(parts, 'sim').size).toBeGreaterThan(0)
   })

@@ -2,16 +2,16 @@
 // selectors SEL/MUX, the REAL math set, the bit shifts/rotates, and the full
 // `<src>_TO_<dst>` conversion family). Function blocks (TON/CTUD/...) live in runtime.ts.
 //
-// Each builtin is wired into three surfaces, kept side by side here so they can't drift:
-//   - the type checker  -> `builtinResultType` (validates args, returns the result type)
-//   - the interpreter   -> `evalBuiltin`       (computes the value)
-//   - the ST->TS emitter -> `emitBuiltin`      (the equivalent JS expression)
+// Each builtin is wired into two surfaces, kept side by side here so they can't drift:
+//   - the type checker -> `builtinResultType` (validates args, returns the result type)
+//   - both scan engines -> `evalBuiltin`      (computes the value; a WebAssembly body calls it as an import,
+//     or works it out itself: scanWasmMath.ts)
 // The non-trivial semantics (width-correct shifts/rotates, rounding conversions) live as
-// shared helpers in runtime.ts, so "shown" and "executed" call the exact same code.
+// helpers in runtime.ts.
 
-import { bcdToInt, bool, calendarValue, conv, idiv, intToBcd, isBitString, isCalendar, isInt, isInt32, isReal, isString, isTime, num, rol, ror, shl, shr, str, strDelete, strFind, strInsert, strLeft, strMid, strReplace, strRight, widen, wrap } from './runtime'
+import { bcdToInt, big, bool, calendarValue, conv, idiv, intToBcd, is64, isBitString, isCalendar, isInt, isInt32, isReal, isString, isTime, num, rol, ror, shift64, shl, shr, str, strDelete, strFind, strInsert, strLeft, strMid, strReplace, strRight, stringMixFix, widen, wrap, wrap64 } from './runtime'
 import { SCALAR_TYPES, StError } from './types'
-import type { ScalarType, SourcePos, TagValue } from './types'
+import type { Expr, ScalarType, SourcePos, Value } from './types'
 
 /**
  * IEC's time and date functions: two operands of fixed types, one operator between them. The set is IEC
@@ -99,6 +99,15 @@ function calendarConversionError(src: ScalarType, dst: ScalarType): string | nul
   return `${src}_TO_${dst} is not portable: the reference compilers count a ${cal} in different units (${CALENDAR_UNITS[cal]}); ${CALENDAR_INSTEAD[cal]}`
 }
 
+/**
+ * A conversion reads text of the kind its name says. `STRING_TO_INT(w)` on a WSTRING, or `INT_TO_STRING(w)`, would
+ * otherwise carry a WSTRING into a STRING with no conversion written. Why the argument is refused, or null.
+ */
+function textKindError(src: ScalarType, dst: ScalarType, arg: ScalarType): string | null {
+  if (!isString(arg) || arg === src || (!isString(src) && arg !== 'WSTRING')) return null
+  return `${src}_TO_${dst} converts from ${src}, got ${arg}${isString(src) ? ` (write ${arg}_TO_${src}(...) first)` : ''}`
+}
+
 // Measured (docs/st-conformance.md, "Dates and times of day"): MATIEC by its execute oracle,
 // STruC++ 0.6.2 by building its output and running it. No number is portable, and neither is TIME_TO_DINT
 // (MATIEC counts whole seconds), so each spelling keeps the value in its own type. Each was run on STruC++:
@@ -135,6 +144,8 @@ function parseConv(name: string): { src: ScalarType; dst: ScalarType } | null {
   }
   return r
 }
+/** The types a conversion's name spells (`DINT_TO_LREAL`), or null for any other function. */
+export const numericConversion = (name: string): { src: ScalarType; dst: ScalarType } | null => parseConv(name)
 function parseConvUncached(name: string): { src: ScalarType; dst: ScalarType } | null {
   // the calendar types' long names spell the same conversions: DATE_AND_TIME_TO_TIME_OF_DAY is DT_TO_TOD
   const m = name.replace(/DATE_AND_TIME/g, 'DT').replace(/TIME_OF_DAY/g, 'TOD').match(/^([A-Z]+)_TO_([A-Z]+)$/)
@@ -274,17 +285,24 @@ function needOrdered(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (t === 'BOOL') throw new StError(`'${name}' needs ordered (numeric, TIME or STRING) arguments`, pos, name.length)
   return t
 }
-/** The string library takes STRING where it says STRING - no silent stringification. */
+/** The string library takes STRING (or WSTRING) where it says STRING - no silent stringification. */
 function needString(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (!isString(t)) throw new StError(`'${name}' needs a STRING argument (write ${t}_TO_STRING(...))`, pos, name.length)
   return t
 }
-/** A set of operand types is usable together only if STRING is all-or-nothing. */
-function uniformStrings(name: string, types: ScalarType[], pos: SourcePos): boolean {
+/** Every text among a call's arguments is of one kind: all STRING or all WSTRING. Answers that kind. */
+function oneStringKind(name: string, types: ScalarType[], pos: SourcePos): ScalarType {
+  const strings = types.filter(isString)
+  const other = strings.find((t) => t !== strings[0])
+  if (other !== undefined) throw new StError(`'${name}': ${stringMixFix(other, strings[0]!)}`, pos, name.length)
+  return strings[0] ?? 'STRING'
+}
+/** A set of operand types is usable together only if STRING is all-or-nothing, and of one kind. The kind, or null. */
+function uniformStrings(name: string, types: ScalarType[], pos: SourcePos): ScalarType | null {
   const strings = types.filter(isString).length
-  if (strings === 0) return false
+  if (strings === 0) return null
   if (strings !== types.length) throw new StError(`'${name}' mixes STRING and non-STRING arguments`, pos, name.length)
-  return true
+  return oneStringKind(name, types, pos)
 }
 /** The REAL math set is defined on numbers only - a duration has no square root. */
 function needArith(name: string, t: ScalarType, pos: SourcePos): ScalarType {
@@ -295,6 +313,21 @@ function needInt(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (!isInt(t)) throw new StError(`'${name}' needs an integer argument`, pos, name.length)
   return t
 }
+/** A real function's result is its input's type (IEC's ANY_REAL). An integer, which is read as a real, gives a REAL. */
+const realOf = (t: ScalarType): ScalarType => (t === 'LREAL' ? 'LREAL' : 'REAL')
+/** The arguments of a call that its result's type follows (a power's base, SEL's and MUX's inputs without the selector),
+ *  or null for a function whose result has a type of its own. */
+export function typedByArgs<T>(name: string, args: readonly T[]): readonly T[] | null {
+  switch (name) {
+    case 'SQRT': case 'LN': case 'LOG': case 'EXP':
+    case 'SIN': case 'COS': case 'TAN': case 'ASIN': case 'ACOS': case 'ATAN':
+    case 'ABS': case 'MIN': case 'MAX': case 'LIMIT': case 'MOVE':
+      return args
+    case 'EXPT': return args.slice(0, 1)
+    case 'SEL': case 'MUX': return args.slice(1)
+    default: return VARIADIC_ARITH[name] || BINARY_ARITH[name] ? args : null
+  }
+}
 /** The shifts and rotates take a bit string to operate on (IEC's ANY_BIT), not a number. */
 function needBits(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   if (!isBitString(t)) {
@@ -302,12 +335,13 @@ function needBits(name: string, t: ScalarType, pos: SourcePos): ScalarType {
   }
   return t
 }
-/** SEL/MUX result: all-BOOL stays BOOL, all-STRING stays STRING, all-numeric widens;
+/** SEL/MUX result: all-BOOL stays BOOL, all-STRING stays STRING (all-WSTRING, WSTRING), all-numeric widens;
  *  mixing the kinds is an error (widen() would otherwise pick one and lose the other). */
 function combineSelectands(name: string, types: ScalarType[], pos: SourcePos): ScalarType {
   if (types.every((t) => t === 'BOOL')) return 'BOOL'
   if (types.some((t) => t === 'BOOL')) throw new StError(`'${name}' branches must be the same kind`, pos, name.length)
-  if (uniformStrings(name, types, pos)) return 'STRING'
+  const text = uniformStrings(name, types, pos)
+  if (text) return text
   sameTimeKind(name, types, pos)
   return types.reduce(widen)
 }
@@ -317,7 +351,7 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
   const cv = parseConv(name)
   if (cv) {
     arity(name, argTypes.length, 1, 1, pos)
-    const why = calendarConversionError(cv.src, cv.dst)
+    const why = calendarConversionError(cv.src, cv.dst) ?? textKindError(cv.src, cv.dst, argTypes[0]!)
     if (why !== null) throw new StError(why, pos, name.length)
     return cv.dst
   }
@@ -345,9 +379,8 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
     case 'LIMIT':
       arity(name, n, name === 'LIMIT' ? 3 : 2, name === 'LIMIT' ? 3 : Infinity, pos)
       argTypes.forEach((t) => needOrdered(name, t, pos))
-      if (uniformStrings(name, argTypes, pos)) return 'STRING'
       sameTimeKind(name, argTypes, pos)
-      return argTypes.reduce(widen)
+      return uniformStrings(name, argTypes, pos) ?? argTypes.reduce(widen)
     case 'SEL':
       arity(name, n, 3, 3, pos)
       if (argTypes[0] !== 'BOOL') throw new StError(`'SEL' selector (1st arg) must be BOOL`, pos, name.length)
@@ -359,12 +392,11 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
     case 'SQRT': case 'LN': case 'LOG': case 'EXP':
     case 'SIN': case 'COS': case 'TAN': case 'ASIN': case 'ACOS': case 'ATAN':
       arity(name, n, 1, 1, pos)
-      needArith(name, argTypes[0]!, pos)
-      return 'REAL'
+      return realOf(needArith(name, argTypes[0]!, pos))
     case 'EXPT':
       arity(name, n, 2, 2, pos)
       argTypes.forEach((t) => needArith(name, t, pos))
-      return 'REAL'
+      return realOf(argTypes[0]!) // of IN1: the exponent may be any number
     case 'TRUNC':
       arity(name, n, 1, 1, pos)
       needArith(name, argTypes[0]!, pos)
@@ -383,6 +415,7 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
     case 'BCD_TO_INT':
       arity(name, n, 1, 1, pos)
       needBits(name, argTypes[0]!, pos)
+      if (is64(argTypes[0])) throw new StError(`'${name}' reads a BYTE, WORD or DWORD; an INT holds four digits (convert it: LWORD_TO_WORD(...))`, pos, name.length)
       return 'INT'
     case 'INT_TO_BCD':
       arity(name, n, 1, 1, pos)
@@ -391,7 +424,8 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
     case 'MOVE':
       arity(name, n, 1, 1, pos)
       return argTypes[0]! // MOVE is the assignment operator as a function: type in, type out
-    // ---- string library (IEC Table 26). Lengths/positions are ordinary integers. ----
+    // ---- string library (IEC Table 26). Lengths/positions are ordinary integers. Each takes STRING or WSTRING,
+    // never the two together, and answers the kind it was given. ----
     case 'LEN':
       arity(name, n, 1, 1, pos)
       needString(name, argTypes[0]!, pos)
@@ -399,37 +433,36 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
     case 'FIND':
       arity(name, n, 2, 2, pos)
       argTypes.forEach((t) => needString(name, t, pos))
+      oneStringKind(name, argTypes, pos)
       return 'INT'
     case 'LEFT':
     case 'RIGHT':
       arity(name, n, 2, 2, pos)
-      needString(name, argTypes[0]!, pos)
       needInt(name, argTypes[1]!, pos)
-      return 'STRING'
+      return needString(name, argTypes[0]!, pos)
     case 'MID':
     case 'DELETE':
       arity(name, n, 3, 3, pos)
-      needString(name, argTypes[0]!, pos)
       needInt(name, argTypes[1]!, pos)
       needInt(name, argTypes[2]!, pos)
-      return 'STRING'
+      return needString(name, argTypes[0]!, pos)
     case 'INSERT':
       arity(name, n, 3, 3, pos)
       needString(name, argTypes[0]!, pos)
       needString(name, argTypes[1]!, pos)
       needInt(name, argTypes[2]!, pos)
-      return 'STRING'
+      return oneStringKind(name, argTypes, pos)
     case 'REPLACE':
       arity(name, n, 4, 4, pos)
       needString(name, argTypes[0]!, pos)
       needString(name, argTypes[1]!, pos)
       needInt(name, argTypes[2]!, pos)
       needInt(name, argTypes[3]!, pos)
-      return 'STRING'
+      return oneStringKind(name, argTypes, pos)
     case 'CONCAT':
       arity(name, n, 2, Infinity, pos)
       argTypes.forEach((t) => needString(name, t, pos))
-      return 'STRING'
+      return oneStringKind(name, argTypes, pos)
   }
   if (VARIADIC_ARITH[name]) {
     arity(name, n, 2, Infinity, pos)
@@ -444,6 +477,7 @@ export function builtinResultType(name: string, argTypes: ScalarType[], pos: Sou
   if (COMPARISONS[name]) {
     arity(name, n, 2, Infinity, pos)
     sameTimeKind(name, argTypes, pos)
+    oneStringKind(name, argTypes, pos)
     return 'BOOL'
   }
   throw new StError(`unknown function '${name}'`, pos, name.length) // unreachable behind isBuiltinFunc
@@ -464,7 +498,7 @@ function coerceNum(rt: ScalarType, x: number): number {
  * every call (a conversion parse, a time-function lookup, a string switch) and MIN / MAX spread a fresh array; the
  * generated scan engine (scanCodegen.ts) calls these instead. builtins.test.ts holds every case to evalBuiltin.
  */
-export function builtinFor(name: string, rt: ScalarType, arity: number): ((a: TagValue, b: TagValue, c: TagValue) => TagValue) | null {
+export function builtinFor(name: string, rt: ScalarType, arity: number): ((a: Value, b: Value, c: Value) => Value) | null {
   const cv = parseConv(name)
   if (cv) {
     const { src, dst } = cv
@@ -472,7 +506,8 @@ export function builtinFor(name: string, rt: ScalarType, arity: number): ((a: Ta
     if (arity !== 1 || isString(src) || isString(dst) || isCalendar(src) || isCalendar(dst)) return null
     return (a) => conv(src, dst, a)
   }
-  if (rt === 'STRING' || TIME_FUNCTIONS[name]) return null
+  // (a 64-bit result is computed in bigints, which is evalBuiltin's)
+  if (isString(rt) || is64(rt) || TIME_FUNCTIONS[name]) return null
   switch (name) {
     case 'ABS': return arity === 1 ? (a) => coerceNum(rt, Math.abs(num(a))) : null
     case 'MIN': return arity === 2 ? (a, b) => coerceNum(rt, Math.min(num(a), num(b))) : null
@@ -482,24 +517,80 @@ export function builtinFor(name: string, rt: ScalarType, arity: number): ((a: Ta
   return null
 }
 
-/** Evaluate a builtin call given its result type and already-evaluated scalar args. */
-export function evalBuiltin(name: string, rt: ScalarType, args: TagValue[]): TagValue {
+/**
+ * How a comparison function compares its arguments when one is a 64-bit integer, by their static types (the
+ * operators' rule, runtime.ts): 'big', every argument a whole number, compared exactly; 'num', a real or a duration
+ * among them, so each is compared as a number. Null for any other call. A caller hands the arguments over in that
+ * form ({@link comparisonArgs}), since a value alone does not say whether it was a whole number's or a real's.
+ */
+export function comparisonMode(name: string, args: readonly Expr[]): 'big' | 'num' | null {
+  if (COMPARISONS[name] === undefined) return null
+  let wide = false
+  let whole = true
+  for (const a of args) {
+    if (is64(a.t)) wide = true
+    else if (a.t === undefined || !isInt(a.t)) whole = false
+  }
+  return wide ? (whole ? 'big' : 'num') : null
+}
+
+/** A comparison function's arguments in the form {@link comparisonMode} says it compares them in. */
+export function comparisonArgs(mode: 'big' | 'num', args: Value[]): Value[] {
+  return mode === 'big' ? args.map(big) : args.map((a) => (typeof a === 'bigint' ? Number(a) : a))
+}
+
+/** Evaluate a builtin call given its result type and already-evaluated scalar args. A 64-bit result is a bigint
+ *  held to its type, and no other result is one, whatever the arguments were. */
+export function evalBuiltin(name: string, rt: ScalarType, args: Value[]): Value {
+  const r = evalRaw(name, rt, args)
+  if (is64(rt)) return wrap64(rt, big(r))
+  return typeof r === 'bigint' ? (rt === 'BOOL' ? r !== 0n : isString(rt) ? r.toString() : Number(r)) : r
+}
+
+/** A 64-bit builtin's arguments, each converted to the result type first (runtime.ts). */
+const wide = (rt: ScalarType, args: Value[]): bigint[] => args.map((a) => wrap64(rt, big(a)))
+
+function evalRaw(name: string, rt: ScalarType, args: Value[]): Value {
   const cv = parseConv(name)
   if (cv) return conv(cv.src, cv.dst, args[0]!)
   const tf = TIME_FUNCTIONS[name]
   if (tf) return timeResult(rt, tf.op, num(args[0]!), num(args[1]!))
+  if (is64(rt)) {
+    switch (name) {
+      case 'ABS': {
+        const v = big(args[0]!)
+        return v < 0n ? -v : v
+      }
+      case 'MIN': return wide(rt, args).reduce((a, b) => (b < a ? b : a))
+      case 'MAX': return wide(rt, args).reduce((a, b) => (b > a ? b : a))
+      case 'LIMIT': {
+        const [lo, v, hi] = wide(rt, args) as [bigint, bigint, bigint]
+        const floor = v > lo ? v : lo
+        return floor < hi ? floor : hi
+      }
+      case 'SHL': case 'SHR': case 'ROL': case 'ROR': return shift64(name, rt, big(args[0]!), num(args[1]!))
+      case 'ADD': return wide(rt, args).reduce((a, b) => wrap64(rt, a + b))
+      case 'MUL': return wide(rt, args).reduce((a, b) => wrap64(rt, a * b))
+      case 'SUB': case 'DIV': {
+        const [a, b] = wide(rt, args) as [bigint, bigint]
+        if (name === 'SUB') return a - b
+        if (b === 0n) throw new Error('division by zero')
+        return a / b
+      }
+    }
+  }
   switch (name) {
     case 'ABS': return coerceNum(rt, Math.abs(num(args[0]!)))
     // MIN/MAX/LIMIT are generic over ordered values: on STRING they order lexicographically
     // (by character code, the same order the comparison operators use)
     case 'MIN':
-      if (rt === 'STRING') return args.map(str).reduce((a, b) => (b < a ? b : a))
+      if (isString(rt)) return args.map(str).reduce((a, b) => (b < a ? b : a))
       return coerceNum(rt, Math.min(...args.map(num)))
     case 'MAX':
-      if (rt === 'STRING') return args.map(str).reduce((a, b) => (b > a ? b : a))
+      if (isString(rt)) return args.map(str).reduce((a, b) => (b > a ? b : a))
       return coerceNum(rt, Math.max(...args.map(num)))
     case 'LIMIT': {
-      if (rt === 'STRING') {
+      if (isString(rt)) {
         const [lo, v, hi] = [str(args[0]!), str(args[1]!), str(args[2]!)]
         return v < lo ? lo : v > hi ? hi : v
       }
@@ -520,7 +611,7 @@ export function evalBuiltin(name: string, rt: ScalarType, args: TagValue[]): Tag
       const k = num(args[0]!)
       return k >= 0 && k < args.length - 1 ? args[1 + k]! : 0
     }
-    // the REAL math set: computed in f64 then rounded to the REAL result type's f32,
+    // the real math set: computed in f64, and rounded to f32 when the result is a REAL,
     // which is what a single-precision FPU produces
     case 'SQRT': return coerceNum(rt, Math.sqrt(num(args[0]!)))
     case 'LN': return coerceNum(rt, Math.log(num(args[0]!)))
@@ -577,7 +668,16 @@ function timeResult(rt: ScalarType, op: '+' | '-' | '*' | '/', a: number, b: num
 }
 
 /** One link of a comparison chain, with the same BOOL/number/STRING handling as the operators. */
-function compareOnce(op: string, l: TagValue, r: TagValue): boolean {
+function compareOnce(op: string, l: Value, r: Value): boolean {
+  if (typeof l === 'bigint' || typeof r === 'bigint') {
+    // two 64-bit whole numbers compare exactly; one beside anything else compares as a number (a caller that knows
+    // the arguments' types has already put them in one form: comparisonArgs)
+    if (typeof l === 'bigint' && typeof r === 'bigint') {
+      return op === '===' ? l === r : op === '!==' ? l !== r : op === '>' ? l > r : op === '>=' ? l >= r : op === '<' ? l < r : l <= r
+    }
+    l = num(l)
+    r = num(r)
+  }
   if (op === '===' || op === '!==') {
     const same = typeof l === 'boolean' || typeof r === 'boolean' ? bool(l) === bool(r) : l === r
     return op === '===' ? same : !same
@@ -590,81 +690,3 @@ function compareOnce(op: string, l: TagValue, r: TagValue): boolean {
   const b = num(r)
   return op === '>' ? a > b : op === '>=' ? a >= b : op === '<' ? a < b : a <= b
 }
-
-// ---- emission (ST -> TS) ----
-
-/** Emit a builtin call as a JS expression. `a` are the already-emitted argument sources. */
-export function emitBuiltin(name: string, rt: ScalarType, a: string[]): string {
-  const cv = parseConv(name)
-  if (cv) return `conv('${cv.src}', '${cv.dst}', ${a[0]})`
-  // a date result is range-checked, as the operators' are (emit.ts); a duration divides as an integer does
-  const dated = (expr: string): string => (isCalendar(rt) ? `calendarValue('${rt}', ${expr})` : `(${expr})`)
-  const tf = TIME_FUNCTIONS[name]
-  if (tf) return tf.op === '/' ? `idiv(${a[0]}, ${a[1]})` : dated(`${a[0]} ${tf.op} ${a[1]}`)
-  // integers wrap to their width and REAL rounds to f32 - both go through the same runtime
-  // helper the interpreter calls, so "shown" and "executed" cannot drift
-  const w = (expr: string): string => (isInt(rt) || rt === 'REAL' ? `wrap('${rt}', ${expr})` : `(${expr})`)
-  switch (name) {
-    case 'ABS': return w(`Math.abs(${a[0]})`)
-    case 'MIN':
-      if (rt === 'STRING') return `[${a.join(', ')}].reduce((x, y) => (y < x ? y : x))`
-      return w(`Math.min(${a.join(', ')})`)
-    case 'MAX':
-      if (rt === 'STRING') return `[${a.join(', ')}].reduce((x, y) => (y > x ? y : x))`
-      return w(`Math.max(${a.join(', ')})`)
-    case 'LIMIT':
-      if (rt === 'STRING') return `((v, lo, hi) => (v < lo ? lo : v > hi ? hi : v))(${a[1]}, ${a[0]}, ${a[2]})`
-      return w(`Math.min(Math.max(${a[1]}, ${a[0]}), ${a[2]})`)
-    case 'LEN': return `wrap('INT', (${a[0]}).length)`
-    case 'FIND': return `wrap('INT', strFind(${a[0]}, ${a[1]}))`
-    case 'LEFT': return `strLeft(${a[0]}, ${a[1]})`
-    case 'RIGHT': return `strRight(${a[0]}, ${a[1]})`
-    case 'MID': return `strMid(${a[0]}, ${a[1]}, ${a[2]})`
-    case 'INSERT': return `strInsert(${a[0]}, ${a[1]}, ${a[2]})`
-    case 'DELETE': return `strDelete(${a[0]}, ${a[1]}, ${a[2]})`
-    case 'REPLACE': return `strReplace(${a[0]}, ${a[1]}, ${a[2]}, ${a[3]})`
-    case 'CONCAT': return `(${a.join(' + ')})`
-    case 'SEL': return `(${a[0]} ? ${a[2]} : ${a[1]})`
-    case 'MUX': return `([${a.slice(1).join(', ')}][${a[0]}] ?? 0)`
-    case 'SQRT': return w(`Math.sqrt(${a[0]})`)
-    case 'LN': return w(`Math.log(${a[0]})`)
-    case 'LOG': return w(`Math.log10(${a[0]})`)
-    case 'EXP': return w(`Math.exp(${a[0]})`)
-    case 'SIN': return w(`Math.sin(${a[0]})`)
-    case 'COS': return w(`Math.cos(${a[0]})`)
-    case 'TAN': return w(`Math.tan(${a[0]})`)
-    case 'ASIN': return w(`Math.asin(${a[0]})`)
-    case 'ACOS': return w(`Math.acos(${a[0]})`)
-    case 'ATAN': return w(`Math.atan(${a[0]})`)
-    case 'EXPT': return w(`Math.pow(${a[0]}, ${a[1]})`)
-    case 'TRUNC': return `wrap('DINT', Math.trunc(${a[0]}))`
-    case 'SHL': return `shl('${rt}', ${a[0]}, ${a[1]})`
-    case 'SHR': return `shr('${rt}', ${a[0]}, ${a[1]})`
-    case 'ROL': return `rol('${rt}', ${a[0]}, ${a[1]})`
-    case 'ROR': return `ror('${rt}', ${a[0]}, ${a[1]})`
-    case 'BCD_TO_INT': return `wrap('INT', bcdToInt(${a[0]}))`
-    case 'INT_TO_BCD': return `intToBcd('WORD', ${a[0]})`
-    case 'MOVE': return `(${a[0]})`
-  }
-  const va = VARIADIC_ARITH[name]
-  if (va === '*' && isInt32(rt)) return w(a.reduce((x, y) => `Math.imul(${x} | 0, ${y} | 0)`))
-  // an integer wraps and a REAL rounds after each step, as `a + b + c` does (evalBuiltin)
-  if (va) return isCalendar(rt) ? dated(a.join(` ${va} `)) : a.reduce((x, y) => w(`${x} ${va} ${y}`))
-  if (BINARY_ARITH[name]) {
-    if (name === 'SUB') return isCalendar(rt) ? dated(`${a[0]} - ${a[1]}`) : w(`${a[0]} - ${a[1]}`)
-    if (isTime(rt)) return `idiv(${a[0]}, ${a[1]})`
-    return isInt(rt) ? `wrap('${rt}', idiv(${a[0]}, ${a[1]}))` : w(`${a[0]} / ${a[1]}`)
-  }
-  const cmp = COMPARISONS[name]
-  if (cmp) return `(${a.slice(0, -1).map((x, i) => `${x} ${cmp} ${a[i + 1]}`).join(' && ')})`
-  throw new Error(`unknown builtin '${name}'`)
-}
-
-/** Runtime helper names emitted code may call beyond the four it always imports: the ones a
- *  builtin emits, plus `copyData` for a whole array or struct (so the emitter can import only
- *  what's used). */
-export const BUILTIN_RUNTIME_HELPERS = [
-  'shl', 'shr', 'rol', 'ror', 'conv', 'bcdToInt', 'intToBcd',
-  'strLeft', 'strRight', 'strMid', 'strInsert', 'strDelete', 'strReplace', 'strFind', 'strLimit',
-  'copyData', 'calendarValue',
-] as const

@@ -1,3 +1,5 @@
+import type { ProjectModule } from '../../core/project/projectModule'
+import type { HeldModule } from '../../core/project/projectModule'
 import { sceneSettings } from '../../core/scene/scenePlcs'
 import { partDisplayName } from '../../core/parts/partDisplayName'
 import { dockOpeningBlocker } from '../../core/building/buildingDocks'
@@ -50,7 +52,7 @@ import * as library from './storePackages'
 import type { LibraryAreas } from './storePackages'
 import { openingSpecsToRows, removeFromWall, rowsToOpeningSpecs } from '../../core/guards/guardOpeningEdit'
 import { deepFreeze, guardOpeningsTarget, initialEditorState, rigNodeKey } from './storeState'
-import type { EditorState, FollowState, GridSnap, ListSelectMenu, Notice, ToolMode, TransformSpace } from './storeState'
+import type { EditorState, FolderErrorKind, FollowState, GridSnap, ListSelectMenu, Notice, ToolMode, TransformSpace } from './storeState'
 import { COALESCE_MS, UndoHistory } from './storeHistory'
 import type { CommitOptions, EditEvent, EditEventInput, EditHistory, HistoryEntry, ProgramDoc, ProgramEntry, UndoDelegate } from './storeHistory'
 import { documentSceneOf, livePackagesFor, RunOwnership } from './storeDocument'
@@ -64,6 +66,7 @@ import { RevealRequests } from './storeReveal'
 import { RoomSinks } from './storeRoom'
 import * as tree from './storeTree'
 import * as copy from './storeCopy'
+import { selectionSet } from './selectionSet'
 
 export const AUTOSAVE_KEY = 'oip-web/autosave'
 // The preference / clipboard / user-package storage keys (and their read/write helpers) live in the
@@ -84,7 +87,7 @@ export { USERPKG_KEY } from './storePackages'
 // Each gets only what it needs (a callback, an argument), never the store. What stays here is what spans them: the
 // state and its one write path (setState), the edit gate (commit), applying an undo step, the project and the demo
 // session, and the part library.
-export type { EditTarget, EditorState, FollowState, GridSnap, ListSelectItem, ListSelectMenu, Notice, PartBuildNotice, SceneFileContents, ToolMode, TransformSpace } from './storeState'
+export type { EditTarget, EditorState, FolderErrorKind, FollowState, GridSnap, ListSelectItem, ListSelectMenu, Notice, PartBuildNotice, SceneFileContents, ToolMode, TransformSpace } from './storeState'
 export { editStack, editTarget, editTargetFocusId, guardOpeningsTarget, rigNodeKey } from './storeState'
 export type { CommitOptions, EditEvent, EditEventInput, EditHistory } from './storeHistory'
 export type { LiveCargoHost, LiveCargoPose } from './storeDocument'
@@ -149,7 +152,7 @@ export class EditorStore {
   subscribe = (cb: () => void): (() => void) => this.subscribers.subscribe(cb)
 
   /** view/controller subscription: fires on every change, transient updates included */
-  subscribeView = (cb: () => void): (() => void) => this.subscribers.subscribeView(cb)
+  subscribeView = (cb: (transient: boolean) => void): (() => void) => this.subscribers.subscribeView(cb)
 
   /** @internal test hook - React's subscribers (e2e/verify-crash-boundary notifies them by hand) */
   get listeners(): ReadonlySet<() => void> {
@@ -226,12 +229,12 @@ export class EditorStore {
    * peeking at ?scene=demo never overwrites a returning user's saved work, while the exporter and the
    * room seeder still see it (a demo shared from that session carries its logic).
    */
-  loadStProgram(source: string, opts?: { scanMs?: number; persist?: boolean; controller?: Controller | null; dialect?: string | null }): void {
+  loadStProgram(source: string, opts?: { scanMs?: number; persist?: boolean; controller?: Controller | null; dialect?: string | null; module?: ProjectModule | null }): void {
     const scanMs = opts?.scanMs !== undefined ? clampScanMs(opts.scanMs) : this.state.stScanMs
     // a controller table belongs to the program it arrived with: a program loaded without one runs alone; and a file
     // report about the program that was here would describe the wrong program. So does its dialect: a program loaded
     // without one is IEC, never the dialect of the program it replaced
-    this.setState({ stProgram: source, stScanMs: scanMs, controller: opts?.controller ?? null, stDialect: storedDialect(opts?.dialect), stFileReport: null })
+    this.setState({ stProgram: source, stScanMs: scanMs, controller: opts?.controller ?? null, stDialect: storedDialect(opts?.dialect), plcModule: opts?.module ?? null, stFileReport: null })
     if (opts?.persist !== false) this.persistStProgram()
     this.program.broadcastLoad(source)
   }
@@ -290,23 +293,27 @@ export class EditorStore {
    */
   commitProgram(
     label: string,
-    next: { source?: string; scanMs?: number; controller?: Controller | null; dialect?: string | null },
+    next: { source?: string; scanMs?: number; controller?: Controller | null; dialect?: string | null; module?: ProjectModule | null },
     opts?: { scene?: SceneJSON },
   ): void {
     if (this.readOnly) return
     // A program in a dialect this build does not read is kept exactly as written: an edit that reads it as IEC (the
     // organizer, Assign I/O, a PROGRAM rename) is refused here, whichever panel made it. Only a wholesale replacement
     // that says what dialect it brings (an import) may take its place.
-    if (!isKnownDialect(this.state.stDialect) && next.dialect === undefined) return
-    const before: ProgramDoc = { source: this.state.stProgram, scanMs: this.state.stScanMs, controller: this.state.controller, dialect: this.state.stDialect }
+    if (!isKnownDialect(this.state.stDialect) && next.dialect === undefined && next.module === undefined) return
+    // The text beside a compiled program is not what runs, so an edit of it that says nothing of the program is refused
+    // here too, whoever makes it: it would report a change to a line that did not change.
+    if (next.source !== undefined && next.module === undefined && (this.state.plcModule || this.state.plcModuleHeld)) return
+    const before: ProgramDoc = { source: this.state.stProgram, scanMs: this.state.stScanMs, controller: this.state.controller, dialect: this.state.stDialect, module: this.state.plcModule }
     const after: ProgramDoc = {
       source: next.source ?? before.source,
       scanMs: next.scanMs !== undefined ? clampScanMs(next.scanMs) : before.scanMs,
       controller: next.controller !== undefined ? next.controller : before.controller,
       dialect: next.dialect !== undefined ? storedDialect(next.dialect) : before.dialect,
+      module: next.module !== undefined ? next.module : before.module,
     }
     const scene = opts?.scene
-    const same = after.source === before.source && after.scanMs === before.scanMs && sameController(after.controller, before.controller) && after.dialect === before.dialect
+    const same = after.source === before.source && after.scanMs === before.scanMs && sameController(after.controller, before.controller) && after.dialect === before.dialect && after.module === before.module
     if (!scene && same) return
     if (this.collab) {
       this.room.feed(() => ({ label, time: Date.now(), kind: 'program' }))
@@ -319,10 +326,26 @@ export class EditorStore {
     this.applyProgramDoc(after, scene)
   }
 
+  /** Put a compiled program in the document, to run in place of the program text, or take it out (null). One undo step. */
+  setPlcModule(module: ProjectModule | null, label = module ? `Load ${module.name}` : 'Remove compiled program'): void {
+    this.commitProgram(label, { module })
+  }
+
+  /** Adopt the room's compiled program, or what names the one this browser may not run. State only, like
+   *  applyRemoteStProgram. */
+  applyRemoteModule(module: ProjectModule | null, held: HeldModule | null): void {
+    const s = this.state
+    const same = s.plcModuleHeld?.key === held?.key && s.plcModuleHeld?.name === held?.name && s.plcModuleHeld?.error === held?.error && (s.plcModuleHeld === null) === (held === null)
+    if (s.plcModule === module && same) return
+    this.setState({ plcModule: module, plcModuleHeld: held })
+  }
+
   /** Put a program document (and a scene with it) in place: kept, and the mounted ST editor told of new code. */
   private applyProgramDoc(doc: ProgramDoc, scene?: SceneJSON): void {
     const codeChanged = doc.source !== this.state.stProgram
-    this.setState({ stProgram: doc.source, stScanMs: doc.scanMs, controller: doc.controller, stDialect: doc.dialect, ...(scene ? { scene } : {}) })
+    // a report about the compiled program that was here would describe the wrong one
+    if (doc.module !== this.state.plcModule) this.dismissStFileReport()
+    this.setState({ stProgram: doc.source, stScanMs: doc.scanMs, controller: doc.controller, stDialect: doc.dialect, plcModule: doc.module, ...(scene ? { scene } : {}) })
     this.persistStProgram()
     if (scene) this.persist()
     if (codeChanged) this.program.broadcastEdit(doc.source)
@@ -386,8 +409,8 @@ export class EditorStore {
   }
 
   /** Say what a save did and where the work is (editor/project/saveProject.ts, projectFolderSync). */
-  showSaveNotice(title: string, message: string, action?: Notice['action']): void {
-    this.setState({ saveNotice: { key: this.noticeSeq++, title, message, ...(action ? { action } : {}) } })
+  showSaveNotice(title: string, message: string, action?: Notice['action'], opts?: { stay?: boolean }): void {
+    this.setState({ saveNotice: { key: this.noticeSeq++, title, message, ...(action ? { action } : {}), ...(opts?.stay ? { stay: true } : {}) } })
   }
 
   /** Dismiss the save notice (its timer, the user's ✕, or its action). */
@@ -468,8 +491,8 @@ export class EditorStore {
 
   /** Keep the current program: through the sink in a room, else localStorage + the project doc. */
   private persistStProgram(): void {
-    const { stProgram, stScanMs, controller, stDialect } = this.state
-    if (this.program.keep({ source: stProgram, scanMs: stScanMs, controller, ...(stDialect !== undefined ? { dialect: stDialect } : {}) })) return
+    const { stProgram, stScanMs, controller, stDialect, plcModule } = this.state
+    if (this.program.keep({ source: stProgram, scanMs: stScanMs, controller, module: plcModule, ...(stDialect !== undefined ? { dialect: stDialect } : {}) })) return
     saveStProgram(stProgram)
     saveStScanMs(stScanMs)
     noteLegacyWrite('program')
@@ -509,6 +532,7 @@ export class EditorStore {
   revealStOrganizer(): void {
     this.reveals.revealStOrganizer()
   }
+  onRevealTreeSelection = (cb: () => void): (() => void) => this.reveals.onRevealTreeSelection(cb)
 
   getState = (): EditorState => this.state
 
@@ -1422,7 +1446,7 @@ export class EditorStore {
 
   selectedParts(): PartInstance[] {
     const { scene, selectedIds } = this.state
-    return scene.parts.filter((p) => selectedIds.includes(p.id))
+    return scene.parts.filter((p) => selectionSet(selectedIds).has(p.id))
   }
 
   duplicateSelection(): void {
@@ -1516,6 +1540,7 @@ export class EditorStore {
    */
   moveSelection(dir: -1 | 1): void {
     tree.moveSelection(this, dir)
+    this.reveals.revealTreeSelection() // the selection is unchanged, so the tree would not follow the row by itself
   }
 
   rename(id: string, name: string): void {
@@ -1725,7 +1750,7 @@ export class EditorStore {
       } else {
         // legacy / pre-loadProject path: assemble + persist a one-scene project
         result = saveStoredProject(
-          assembleProject(
+          this.withModule(assembleProject(
             this.sceneWithBroughtDefinitions(),
             this.state.stProgram,
             this.state.userPackages,
@@ -1734,7 +1759,7 @@ export class EditorStore {
             this.state.simHz,
             this.state.controller,
             this.state.stDialect,
-          ),
+          )),
         )
       }
     } catch (e) {
@@ -2098,9 +2123,10 @@ export class EditorStore {
   /** Publish the linked-folder status (projectFolderLink.ts owns the handle and the sweep; the store
    *  only carries what a surface renders). Writes only on a change, so a sweep that finds nothing new
    * (the common case, once a second) never re-renders the app. */
-  setFolderLink(name: string | null, error: string | null, note: string | null = null): void {
-    if (name === this.state.linkedFolder && error === this.state.folderError && note === this.state.folderNote) return
-    this.setState({ linkedFolder: name, folderError: error, folderNote: note })
+  setFolderLink(name: string | null, error: string | null, note: string | null = null, kind: FolderErrorKind = null): void {
+    const errorKind = error === null ? null : kind
+    if (name === this.state.linkedFolder && error === this.state.folderError && note === this.state.folderNote && errorKind === this.state.folderErrorKind) return
+    this.setState({ linkedFolder: name, folderError: error, folderNote: note, folderErrorKind: errorKind })
   }
 
   /** Publish a remembered-but-unpermitted folder (see {@link EditorState.pausedFolder}). Same
@@ -2124,6 +2150,11 @@ export class EditorStore {
     this.setState({ folderConflict: paths })
   }
 
+  /** Publish (or clear) the folder's changes held while shared (see {@link EditorState.folderHeldWhileShared}). */
+  setFolderHeldWhileShared(paths: string[] | null): void {
+    if (paths?.join('\n') !== this.state.folderHeldWhileShared?.join('\n')) this.setState({ folderHeldWhileShared: paths })
+  }
+
   /**
    * Snapshot the full project (the scene, its program, the authored library and the tests), with the
    * live scene + ST program captured into it first. The export seam for a folder, an .oip download and the library.
@@ -2135,11 +2166,15 @@ export class EditorStore {
     return project
   }
 
+  private withModule(project: ProjectJSON): ProjectJSON {
+    return this.state.plcModule ? { ...project, module: this.state.plcModule } : project
+  }
+
   /** Get the held project, lazily building one from the current live state if none was loaded (a first-ever
    *  visitor edits before any project doc exists). */
   private ensureProject(): ProjectJSON {
     if (!this.project) {
-      this.project = assembleProject(
+      this.project = this.withModule(assembleProject(
         this.sceneWithBroughtDefinitions(),
         this.state.stProgram,
         this.state.userPackages,
@@ -2148,7 +2183,7 @@ export class EditorStore {
         this.state.simHz,
         this.state.controller,
         this.state.stDialect,
-      )
+      ))
       this.setState({ projectName: this.project.name })
     }
     return this.project
@@ -2181,6 +2216,7 @@ export class EditorStore {
       scanMs: project.stScanMs ?? DEFAULT_SCAN_MS,
       controller: project.controller ?? null,
       dialect: project.stDialect ?? null,
+      module: project.module ?? null,
     })
   }
 
@@ -2211,6 +2247,8 @@ export class EditorStore {
     else delete project.controller
     if (this.state.stDialect !== undefined) project.stDialect = this.state.stDialect
     else delete project.stDialect
+    if (this.state.plcModule) project.module = this.state.plcModule
+    else delete project.module
     // the step rate, with or without a program; the default stays implicit
     if (this.state.simHz !== DEFAULT_SIM_HZ) project.simHz = this.state.simHz
     else delete project.simHz

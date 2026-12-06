@@ -11,8 +11,9 @@
 
 import { describe, expect, it } from 'vitest'
 import { exportProgram, toPlcopenXml } from './export'
-import { canonicalSyntax, renderIecText, splitProgram } from './exportText'
+import { canonicalSyntax, oneGlobalBlock, renderIecText, splitProgram } from './exportText'
 import { CONFORMANCE_CASES } from '../conformanceCases'
+import { controllerFor, runnableSource } from '../controller'
 
 const PROGRAM = `TYPE Mode : (Idle, Running, Fault); END_TYPE
 FUNCTION_BLOCK Latch
@@ -147,6 +148,31 @@ seal(S := go);`, { banner: false })
   })
 })
 
+describe("the configuration's globals, in one block as IEC's grammar has them", () => {
+  const blocks = (text: string): number => (text.match(/^\s*VAR_GLOBAL\b/gm) ?? []).length
+
+  it('a program whose controller tags are inputs and outputs goes out with one VAR_GLOBAL', () => {
+    // (a comment above the tags, as the demo has one)
+    const src = 'PROGRAM Line\nVAR_EXTERNAL\n  Go : BOOL;\n  Run : BOOL;\nEND_VAR\nRun := Go;\nEND_PROGRAM\n\n(* the tags *)\nVAR_INPUT\n  Go : BOOL := TRUE;\nEND_VAR\nVAR_OUTPUT\n  Run : BOOL;\nEND_VAR\n'
+    // as File > Export does: the controller that runs Line, then the program as it runs (stFileTransfer.ts)
+    const controller = { tasks: [{ name: 'Fast', intervalMs: 10, priority: 1 }], programs: [{ name: 'Main', type: 'Line', task: 'Fast' }] }
+    const out = exportProgram(runnableSource(src, controllerFor(src, controller, 10)), 'iec-text', { scanMs: 10 }).content
+    expect(blocks(out)).toBe(1)
+    expect(out).toMatch(/\(\* the tags \*\)\n\s+VAR_GLOBAL\n\s+Go : BOOL := TRUE;\n\s+Run : BOOL;\n\s+END_VAR/)
+    expect(oneGlobalBlock(['(* in *)\nVAR_GLOBAL\n  a : INT;\nEND_VAR', '(* out *)\nVAR_GLOBAL\n  b : INT;\nEND_VAR'])).toEqual(['(* in *)\nVAR_GLOBAL\n  a : INT;\n  (* out *)\n  b : INT;\nEND_VAR'])
+  })
+
+  it('merges blocks of one kind in their order, and keeps a CONSTANT or RETAIN block apart', () => {
+    expect(oneGlobalBlock(['VAR_GLOBAL\n  a : INT;\nEND_VAR', 'VAR_GLOBAL CONSTANT\n  k : INT := 2;\nEND_VAR', 'VAR_GLOBAL\n  b : BOOL;\nEND_VAR'])).toEqual([
+      'VAR_GLOBAL\n  a : INT;\n  b : BOOL;\nEND_VAR',
+      'VAR_GLOBAL CONSTANT\n  k : INT := 2;\nEND_VAR',
+    ])
+    const one = ['VAR_GLOBAL x : INT; END_VAR']
+    expect(oneGlobalBlock(one)).toEqual(one)
+    expect(oneGlobalBlock(['VAR_GLOBAL x : INT; END_VAR', 'var_global\n  y : INT;\nend_var'])).toEqual(['VAR_GLOBAL\n x : INT;\n  y : INT;\nEND_VAR'])
+  })
+})
+
 describe('PLCopen XML export', () => {
   const xml = toPlcopenXml(PROGRAM, { projectName: 'Line 1', timestamp: '2026-01-01T00:00:00' })
 
@@ -167,6 +193,18 @@ describe('PLCopen XML export', () => {
     expect(xml).toContain('<variable name="Motor">')
     expect(xml).toContain('<localVars>')
     expect(xml).toContain('<variable name="seal">')
+  })
+
+  it('writes a WSTRING capacity in brackets, and leaves a double-quoted literal as it is written', () => {
+    const text = canonicalSyntax('VAR w : WSTRING(20) := "STRING(5) (* no *)"; END_VAR\nw := "a";\n')
+    expect(text).toContain('w : WSTRING[20] := "STRING(5) (* no *)";')
+  })
+
+  it('warns that a WSTRING program does not build on the open-source targets', () => {
+    const warned = (src: string): boolean => exportProgram(src, 'iec-text').warnings.some((w) => w.startsWith('The program uses WSTRING.'))
+    expect(warned('VAR w : WSTRING; END_VAR\n')).toBe(true)
+    expect(warned('VAR n : INT; END_VAR\nn := LEN("abc");\n')).toBe(true)
+    expect(warned("VAR s : STRING; END_VAR\ns := 'say \"hi\"';\n")).toBe(false)
   })
 
   it('spells elementary types the way TC6 requires: string lowercase, the rest upper', () => {
@@ -608,6 +646,12 @@ L(S := Go, r := FALSE);
       const said = exportProgram(src, format).warnings.join(' ')
       expect(said, format).toMatch(/S in Latch, r in Latch: a variable named S or R\. Some targets reserve those two letters/)
     }
+  })
+
+  it('warns of a variable named as a standard function, a block instance too, and not of a longer name', () => {
+    const said = exportProgram('VAR Limit : TON; Max, LimitHigh, Bcd_To_Int : INT; END_VAR\nLimit(IN := TRUE, PT := T#1s);\nMax := 1;', 'iec-text').warnings.join(' ')
+    expect(said).toMatch(/Limit, Max: this name is an IEC standard function/)
+    expect(said).not.toMatch(/LimitHigh|Bcd_To_Int/)
   })
 
   it('says nothing of the other SFC qualifiers, or of a longer name', () => {

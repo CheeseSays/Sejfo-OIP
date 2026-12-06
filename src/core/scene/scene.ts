@@ -4,13 +4,14 @@ import { canonicalAddress, looksLikeAddress } from '../io/iecAddress'
 import { controllerTag, splitControllerTag } from '../io/controllerTag'
 import { sceneSettings, validateScenePlcs } from './scenePlcs'
 import { readSavedUnits } from './sceneUnits'
+import { readDisplayList } from './sceneDisplay'
 import { packageParamSpecs } from '../packageParams'
 import { getPackage, isAuthoritativePackage } from '../parts/partRegistry'
 import { validatePartPackage } from '../parts/partValidate'
 import { upgradeStoredPackage } from '../parts/partUpgrade'
 import type { PartPackage } from '../parts/partPackage'
 import { conveyorCenterOffsetX } from '../parts/partGeometry'
-import { DEFAULT_SIM_HZ, MAX_SIM_HZ, MIN_SIM_HZ, PART_DEFS, SCENE_VERSION, STAIRS_LANDING_DEPTH, toSimRate } from '../types'
+import { DEFAULT_SIM_HZ, MAX_SIM_HZ, MIN_SIM_HZ, PART_DEFS, SCENE_VERSION, STAIRS_LANDING_DEPTH, WALL_RULE_NUMBERS, WALL_VARIANTS, toSimRate } from '../types'
 import type {
   BuildingPart,
   BuildingWallRule,
@@ -56,12 +57,16 @@ function isFiniteNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v)
 }
 
-const WALL_VARIANTS: readonly WallVariant[] = ['A', 'B', 'C', 'D', 'dock_door', 'personnel_door']
 function clampInt(v: unknown, min: number, max: number, fallback: number): number {
   return isFiniteNumber(v) ? clamp(Math.round(v), min, max) : fallback
 }
 
 /** sanitize an untrusted building wall-rule list (empty is allowed) */
+const ruleInt = (r: Record<string, unknown>, key: keyof typeof WALL_RULE_NUMBERS): number => {
+  const { min, max, absent } = WALL_RULE_NUMBERS[key]
+  return clampInt(r[key], min, max, absent)
+}
+
 function validateWallRules(v: unknown): BuildingWallRule[] {
   if (!Array.isArray(v)) return []
   const out: BuildingWallRule[] = []
@@ -70,11 +75,11 @@ function validateWallRules(v: unknown): BuildingWallRule[] {
     const r = raw as Record<string, unknown>
     out.push({
       wall: WALL_VARIANTS.includes(r.wall as WallVariant) ? (r.wall as WallVariant) : 'B',
-      run: clampInt(r.run, 1, 400, 1),
-      gap: clampInt(r.gap, 0, 400, 1),
-      count: clampInt(r.count, 0, 100, 0),
-      start: clampInt(r.start, 0, 400, 0),
-      doorCount: clampInt(r.doorCount, 1, 2, 1),
+      run: ruleInt(r, 'run'),
+      gap: ruleInt(r, 'gap'),
+      count: ruleInt(r, 'count'),
+      start: ruleInt(r, 'start'),
+      doorCount: ruleInt(r, 'doorCount'),
       trailer: typeof r.trailer === 'boolean' ? r.trailer : true,
     })
   }
@@ -287,6 +292,15 @@ let ID_SUFFIX = ''
 /** set the room-unique id suffix (collab boot); '' restores solo behaviour */
 export function setNextIdSuffix(suffix: string): void {
   ID_SUFFIX = suffix
+}
+
+/**
+ * The same suffix for the id of a new part definition, `user.part-3-a3f` in a room: a part id names a folder and allows
+ * no `~`. Two editors creating a part at once, or one working offline, would otherwise pick the same free id, and a room
+ * keeps one part per id, so one of the two would be lost. Empty in solo mode.
+ */
+export function partIdSuffix(): string {
+  return ID_SUFFIX === '' ? '' : `-${ID_SUFFIX.replace(/^~/, '')}`
 }
 
 /** the highest numeric id already minted for `prefix` in the scene */
@@ -638,6 +652,8 @@ export function validateScene(data: unknown, runsAsEmbedded: ReadonlySet<string>
   if (root.lengthUnit !== undefined && root.lengthUnit !== lengthUnit) repairs.push(`lengthUnit ${JSON.stringify(root.lengthUnit)} is not "m", "mm" or "in", so each length shows in its own unit`)
   // the scene's controllers (SceneJSON.plcs): an entry that cannot be read is dropped, and said
   const plcs = validateScenePlcs(root.plcs, repairs)
+  // the values its displays show (SceneJSON.display): names only, each once
+  const display = readDisplayList(root.display, repairs)
   // a stair an older app seated by its own top landing moves in onto the deck edge it met (core/stairReseat.ts)
   for (const i of reseatOlderStairs(parts, runsAsEmbedded)) {
     repairs.push(`parts[${i}]${parts[i]!.name ? ` (${parts[i]!.name})` : ''} stood by its own top landing, which the deck it reaches now replaces, so it moves ${STAIRS_LANDING_DEPTH} m onto the deck edge`)
@@ -656,7 +672,7 @@ export function validateScene(data: unknown, runsAsEmbedded: ReadonlySet<string>
       version: SCENE_VERSION,
       parts: sanitized,
       ...(packages.length > 0 ? { packages } : {}),
-      ...sceneSettings({ units, lengthUnit, plcs }),
+      ...sceneSettings({ units, lengthUnit, plcs, display }),
     },
     ...(stProgram !== undefined ? { stProgram } : {}),
     ...(stScanMs !== undefined ? { stScanMs } : {}),

@@ -218,14 +218,14 @@ lamps [] animates=true
   drawn[1] {collision:static,look:guard}
   drawn[2] {look:leg}
   drawn[3] {look:bolt}
-  drawn[4] {instances:35.0000,look:roller,spins:true}
-  drawn[5] {instances:70.0000,look:roller,noShadow:true,spins:true}
+  drawn[4] {instances:34.0000,look:roller,spins:true}
+  drawn[5] {instances:68.0000,look:roller,noShadow:true,spins:true}
 
 ## oip.delta-robot (rig)
 class {}
 footprint {hx:0.7000,hz:0.7000,y0:0,y1:2.0500}
 plugs []
-params reserved=[speed] tags=[commandTag:in:INT,executeTag:in:BOOL,doneTag:out:BOOL,enableTag:in:BOOL,gripperTag:in:BOOL,in1Tag:in:BOOL,in2Tag:in:BOOL,in3Tag:in:BOOL,in4Tag:in:BOOL,out1Tag:out:BOOL,out2Tag:out:BOOL,out3Tag:out:BOOL,out4Tag:out:BOOL]
+params reserved=[speed] tags=[commandTag:in:INT,executeTag:in:BOOL,doneTag:out:BOOL,enableTag:in:BOOL,gripperTag:in:BOOL,trackPosTag:in:REAL,trackEnableTag:in:BOOL,in1Tag:in:BOOL,in2Tag:in:BOOL,in3Tag:in:BOOL,in4Tag:in:BOOL,out1Tag:out:BOOL,out2Tag:out:BOOL,out3Tag:out:BOOL,out4Tag:out:BOOL]
 lamps [vacuumLamp] animates=false
   link spoke1 {shape:box}
   link spoke2 {shape:box}

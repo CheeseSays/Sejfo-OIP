@@ -35,17 +35,21 @@ import { typeNamesOf, type OrganizerFacts } from '../../program/plcOrganizer'
 import { PanelLadder, PanelOrganizer, renameDeclaration, type PlcFace, type PlcPanelCtx } from './plcPanelParts'
 import { usePlcPanelWindow } from './plcPanelWindow'
 import { usePlcFaults } from './plcFaults'
+import { CompiledProgram } from './CompiledProgram'
 import { PlcFileMenu } from './PlcFileMenu'
 import { providePlcReading } from '../../program/plcReading'
 import { CheckIcon, CopyIcon, DockIcon, ExternalLinkIcon, FoldIcon, MaximizeIcon } from '../toolbarIcons'
 import { defineMessages, t } from '../../../core/i18n'
 import { ContextMenu, type MenuItem } from '../inspector/menu'
-import { primaryKey } from '../../keyHint'
-import { activeClipboard } from '../../dialogHost'
-import { addToWatchList, resolveWatch, watchListKey } from '../../program/plcWatchList'
-import { currentDocumentId } from '../../project/documentStore'
+import { IS_MAC, primaryKey } from '../../keyHint'
+import { JumpHistory } from '../../program/jumpHistory'
+import { activeClipboard, setIntervalOnScreen } from '../../dialogHost'
+import { addToWatchList, resolveWatch, tabWatchListKey } from '../../program/plcWatchList'
+import { canEditDisplay, displayedValues, displayListFull, setDisplayed } from '../../program/displayValues'
+import { MAX_DISPLAY_VALUES } from '../../../core/scene/sceneDisplay'
 
 const M = defineMessages('stEditor', {
+  textKept: 'The project runs a compiled program. The program text is kept, and does not run',
   viewOnlyLink: 'Disabled on a view-only link',
   needsDesktop: 'Editing the program needs a desktop layout. This sheet shows it running',
   nothingToRename: 'Nothing to rename here',
@@ -59,6 +63,8 @@ const M = defineMessages('stEditor', {
   noDefinitionDetail: 'Put the caret on a name the program declares (a variable, a member, a block, a function or a type) and press {keys} again.',
   goToDefinition: 'Go to definition',
   goToDefinitionOf: 'Go to definition of {name}',
+  goBack: 'Go back',
+  goForward: 'Go forward',
   foldDeclarations: 'Fold all declarations',
   foldDeclarationsHint: 'Collapse every VAR section, TYPE and STRUCT, leaving the statements',
   unfoldAll: 'Unfold all',
@@ -71,6 +77,11 @@ const M = defineMessages('stEditor', {
   showOrganizer: 'Show the organizer: the program as a tree of tasks, programs and types',
   organizer: 'Organizer',
   addNameToWatch: 'Add {name} to Watch',
+  showNameOnDisplays: 'Show {name} on displays',
+  hideNameOnDisplays: 'Stop showing {name} on displays',
+  showOnDisplays: 'Show on displays',
+  showOnDisplaysHint: "Put its live value beside the scene on the project's displays",
+  displayFull: 'A display lists at most {count} values. Take one off to add another.',
   addToWatch: 'Add to Watch',
   addToWatchHint: 'Follow its live value in the Watch dock',
   addToWatchNone: 'Right-click a variable to watch it',
@@ -192,7 +203,7 @@ const panel: CSSProperties = {
   zIndex: 30,
   overflow: 'hidden',
 }
-const header: CSSProperties = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: 'light-dark(#eeeff1, #26282c)', cursor: 'grab', userSelect: 'none', touchAction: 'none' }
+const header: CSSProperties = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: 'light-dark(#eeeff1, #26282c)', userSelect: 'none', touchAction: 'none' }
 // the body fills the panel; the editor grows (flex:1) while the controls keep their
 // natural size (flexShrink:0), so the buttons stay put and the editor takes the rest
 // (--plc-pad-top: 0 in a popped-out desktop window, whose header row is its title bar and so sits on the top edge)
@@ -477,12 +488,19 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
   // A program written for a dialect this build does not have (core/dialect.ts): shown, kept byte for byte, never read
   // as IEC - so nothing here may write it, and neither the lint nor the ladder has anything true to say about it.
   const foreignDialect = isKnownDialect(state.stDialect) ? null : (state.stDialect ?? null)
-  const readOnly = state.readOnly || viewOnly || foreignDialect !== null
+  // A compiled program runs in place of the text (program/plcModule.ts). The panel shows that program, and the text only
+  // when asked for, read-only: nothing said about it or done to it would be about what runs.
+  const compiled = state.plcModule !== null || state.plcModuleHeld !== null
+  const [textBeside, setTextBeside] = useState(false)
+  const codeShown = !compiled || textBeside
+  const readOnly = state.readOnly || viewOnly || foreignDialect !== null || compiled
   const readOnlyNote = state.readOnly
     ? t(M.viewOnlyLink)
     : foreignDialect !== null
       ? foreignDialectNote(foreignDialect)
-      : t(M.needsDesktop)
+      : compiled && !viewOnly
+        ? t(M.textKept)
+        : t(M.needsDesktop)
   // latest scene, read lazily by the editor's tag autocomplete
   const stateRef = useRef(state)
   stateRef.current = state
@@ -698,12 +716,24 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
     }).catch((e) => console.warn('[oip] rename failed:', e))
   }
 
+  // where each Go to definition left from (program/jumpHistory.ts)
+  const jumps = useRef(new JumpHistory())
+  /** Step back to where the last jump left from, or forward again. */
+  const stepJump = (dir: 'back' | 'forward'): void => {
+    const from = editorRef.current?.caret()?.offset
+    if (from === undefined) return
+    const to = dir === 'back' ? jumps.current.goBack(from) : jumps.current.goForward(from)
+    if (to !== null) editorRef.current?.revealOffset(to)
+  }
+
   /** Move the caret to where the name under it is declared (plc/tags.ts `definitionAt`). */
   const goToDefinitionAt = (offset: number): void => {
     void import('../../../plc/tags').then(({ definitionAt }) => {
       const at = definitionAt(currentSource(), offset)
-      if (at !== null) editorRef.current?.revealOffset(at)
-      else showReport({ headline: t(M.noDefinition), detail: t(M.noDefinitionDetail, { keys: primaryKey('edit.goToDefinition') ?? '' }), items: [], tone: 'warn', keepOnEdit: false })
+      if (at !== null) {
+        jumps.current.jumped(offset)
+        editorRef.current?.revealOffset(at)
+      } else showReport({ headline: t(M.noDefinition), detail: t(M.noDefinitionDetail, { keys: primaryKey('edit.goToDefinition') ?? '' }), items: [], tone: 'warn', keepOnEdit: false })
     }).catch((e) => console.warn('[oip] go to definition failed:', e))
   }
 
@@ -808,7 +838,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
   /** Add to Watch, from the text's menu or the rungs': onto the project's list, with the Watch dock brought forward. */
   const addToWatch = (name: string): void => {
     const s = stateRef.current
-    addToWatchList(watchListKey(currentDocumentId(), s.projectName, s.collab), [name], s.projectName)
+    addToWatchList(tabWatchListKey(s.projectName, s.collab), [name], s.projectName)
     store.revealPanel('watch')
   }
 
@@ -855,6 +885,18 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
           title: t(at.name !== null ? M.addToWatchHint : M.addToWatchNone),
           onClick: later(() => at.name !== null && addToWatch(at.name)),
         },
+        // the project's displays (program/displayValues.ts): beside Add to Watch, which is the reader's own list
+        (() => {
+          const shown = at.name !== null && displayedValues(stateRef.current).includes(at.name)
+          const full = !shown && displayListFull(stateRef.current)
+          return {
+            label: at.name !== null ? t(shown ? M.hideNameOnDisplays : M.showNameOnDisplays, { name: at.name }) : t(M.showOnDisplays),
+            testid: 'st-show-on-displays',
+            disabled: at.name === null || !canEditDisplay(stateRef.current) || full,
+            title: at.name === null ? t(M.addToWatchNone) : full ? t(M.displayFull, { count: MAX_DISPLAY_VALUES }) : t(M.showOnDisplaysHint),
+            onClick: later(() => at.name !== null && setDisplayed(store, at.name, !shown)),
+          }
+        })(),
         ...(forceKey !== null
           ? [{ label: t(forced ? M.releaseName : M.forceName, { name: forceKey }), testid: 'st-force', title: t(forced ? M.releaseHint : M.forceHint), onClick: later(() => forceOrRelease(forceKey)) }]
           : []),
@@ -865,6 +907,8 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
           disabled: !caret?.word,
           onClick: later(() => caret && goToDefinitionAt(caret.offset)),
         },
+        { label: t(M.goBack), testid: 'st-go-back', keys: primaryKey('edit.jumpBack'), disabled: !jumps.current.canGoBack(), onClick: later(() => stepJump('back')) },
+        { label: t(M.goForward), testid: 'st-go-forward', keys: primaryKey('edit.jumpForward'), disabled: !jumps.current.canGoForward(), onClick: later(() => stepJump('forward')) },
         { label: '-', onClick: () => {} },
         { label: t(M.cut), testid: 'st-cut', keys: primaryKey('edit.cut'), disabled: readOnly || !has, title: readOnly ? readOnlyNote : undefined, onClick: later(() => void copyText().then((ok) => ok && editor.replaceSelection('', 'delete.cut')).catch((e) => console.warn('[oip] cut failed:', e))) },
         { label: t(M.copy), testid: 'st-copy', keys: primaryKey('edit.copy'), disabled: !has, onClick: later(() => void copyText()) },
@@ -953,20 +997,31 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
     if (!attached || !state.running) return
     let instancesOf = ''
     let instances: WatchInstance[] = []
-    const id = setInterval(() => {
+    // what was last pushed: the image is replaced when new values arrive (sim/client.ts), so the same image, instances
+    // and pick mean nothing new to draw, and a push rebuilds every inline value of the program. Pushed again after a
+    // second regardless, for an editor view made since the last push (it starts with no values).
+    let pushed: { w: object; instances: WatchInstance[]; picked: object; at: number } | null = null
+    const stop = setIntervalOnScreen(() => {
       const w = ctrlRef.current?.plcWatch
-      if (w) {
+      // only while the text is the face: under the rungs the editor is hidden. The face coming back finds another
+      // image than the last one pushed, and pushes.
+      if (w && viewRef.current === 'text') {
         const src = sourceRef.current
         if (src !== instancesOf) {
           instancesOf = src
           instances = watchInstances(src, controllerFor(src, stateRef.current.controller, stateRef.current.stScanMs))
         }
-        editorRef.current?.setWatchValues(w, instances, pickedRef.current, pickInstance)
+        const picked = pickedRef.current
+        const now = performance.now()
+        if (!pushed || pushed.w !== w || pushed.instances !== instances || pushed.picked !== picked || now - pushed.at > 1000) {
+          pushed = { w, instances, picked, at: now }
+          editorRef.current?.setWatchValues(w, instances, picked, pickInstance)
+        }
       }
       setOverruns(ctrlRef.current?.plcScanStats?.overruns ?? 0)
     }, 120)
     return () => {
-      clearInterval(id)
+      stop()
       editorRef.current?.setWatchValues({})
       setOverruns(0)
     }
@@ -1091,7 +1146,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                 ever offer the face of a DIFFERENT POU. The way to the text from a sheet is an ST
                 POU, or a ladder POU's "Show as text" for its rung text. */}
             <div style={headerRow} data-testid="plc-header" data-titlebar="">
-              <div className="plc-organizer-toggle-wrap">
+              <div className="plc-organizer-toggle-wrap" style={codeShown ? undefined : { display: 'none' }}>
                 <button
                   type="button"
                   className="plc-organizer-toggle"
@@ -1103,7 +1158,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                   {t(M.organizer)}
                 </button>
               </div>
-              {showViewSwitch && (
+              {showViewSwitch && codeShown && (
                 <div className="plc-view-switch" role="group" aria-label={t(M.programView)}>
                   <button data-testid="plc-view-text" aria-pressed={view === 'text'} title={t(M.textTitle)} onClick={() => setView('text')}>
                     {t(M.text)}
@@ -1138,7 +1193,9 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                 only - one CodeMirror document over the whole program, so the shared Y.Text binding and the undo
                 history behave exactly as they would for typing - and every command it has is a single document
                 replacement through the same path, or one table commit through the store. */}
-            <div ref={workRef} style={workRow}>
+            {compiled && <CompiledProgram state={state} textShown={textBeside} onToggleText={() => setTextBeside((on) => !on)} viewOnly={viewOnly} />}
+            {/* (hidden, not unmounted: the text editor owns the buffer, its undo history and a room's binding) */}
+            <div ref={workRef} style={codeShown ? workRow : { ...workRow, display: 'none' }}>
               {organizerShown && (
                 <>
                   <div className={`org-col${narrow ? ' overlay' : ''}`} style={narrow ? undefined : { width: organizer.width }} data-testid="plc-organizer-col">
@@ -1165,6 +1222,16 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                 <div
                   style={view === 'ladder' ? { ...editorHostWrap, display: 'none' } : editorHostWrap}
                   onContextMenu={openTextMenu}
+                  // In the capture phase: CodeMirror binds Alt+arrow itself and would take the press first.
+                  onKeyDownCapture={(e) => {
+                    const action = resolveKeyAction(e, 'editor')
+                    if (action !== 'edit.jumpBack' && action !== 'edit.jumpForward') return
+                    // on a Mac a chord of Option alone is text entry (Option+arrow moves by a word)
+                    if (IS_MAC && e.altKey && !e.ctrlKey && !e.metaKey) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    stepJump(action === 'edit.jumpBack' ? 'back' : 'forward')
+                  }}
                   onKeyDown={(e) => {
                     // (resolved, never compared: core/keymap.ts owns which chord means Rename and Go to definition)
                     const action = resolveKeyAction(e, 'editor')
@@ -1192,9 +1259,9 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
                         store.dismissStFileReport({ staleOnly: true })
                       }}
                       getTags={() => commsTags(stateRef.current.scene.parts)}
-                      getController={(src) => controllerFor(src, stateRef.current.controller, stateRef.current.stScanMs)}
+                      getProgram={() => ({ controller: stateRef.current.controller, scanMs: stateRef.current.stScanMs })}
                       getDefaultPlc={() => stateRef.current.externalPlc.mainName}
-                      lints={foreignDialect === null}
+                      lints={foreignDialect === null && !compiled}
                       onUndo={() => store.undoProgramEditAt(editorRef.current?.getValue() ?? sourceRef.current)}
                       onRedo={() => store.redoProgramEditAt(editorRef.current?.getValue() ?? sourceRef.current)}
                       onRun={run}
@@ -1316,7 +1383,7 @@ export function StEditor({ store, state, controller, docked = false, viewOnly = 
             {/* the authoring tip names keys and the Inspector's wiring field, neither of which a
                 read-only sheet can act on; it says what this surface DOES do instead. The tip is for
                 an empty panel: once there is code, the lines it took belong to the code. */}
-            {(viewOnly || state.stProgram.trim() === '') && (
+            {(viewOnly || state.stProgram.trim() === '') && !compiled && (
               <div style={{ color: 'light-dark(#787c81, #7d8186)' }}>
                 {viewOnly
                   ? t(M.viewOnlyTip)

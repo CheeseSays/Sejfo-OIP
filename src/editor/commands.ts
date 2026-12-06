@@ -107,6 +107,7 @@ export interface Command {
   id: string
   label: string
   group: CommandGroup
+  findBy?: readonly string[] // names the palette also finds it by, the same in every language
   /** keymap action whose chord this command shows. The app binds it, so a menu only displays it. */
   keys?: KeyActionId
   /** an accelerator the native menu owns, for commands the app doesn't bind itself (Ctrl+N, F5, …) */
@@ -139,21 +140,8 @@ export interface Command {
   run(ctx: CommandCtx): void
 }
 
-/**
- * The sim-speed ladder, in one place. The toolbar cycles it from a single button; each rung is also a
- * command of its own, because cycling is the wrong shape for the surfaces that aren't that button - a
- * menu item or a palette hit that silently advances a setting tells you nothing about where you
- * landed, and getting from 1x to 8x meant clicking four times with no way to ask for 8x directly.
- *
- * 8x is the top rung. Fidelity is not the limit - the loop feeds Jolt the scene's fixed
- * step dt and just runs more steps (sim/worker.ts), so a boosted run is exact at any rung - CPU is:
- * holding Nx needs hz*N steps/s, and the demo scene's ~1.3 ms/step at 60 Hz puts 8x at roughly two
- * thirds of the worker (a 240 Hz scene gets there at 2x). Past that the worker saturates on any real scene and quietly sheds backlog, so a higher
- * rung would be a number the machine can't honour. For "simulate a whole shift as fast as possible",
- * the unclocked path (projectTestRunner) is the right tool, not a bigger multiple of real time.
- */
-export const SIM_SPEEDS = [0.5, 1, 2, 4, 8] as const
-export type SimSpeed = (typeof SIM_SPEEDS)[number]
+import { SIM_SPEEDS, type SimSpeed } from './simSpeeds'
+export { SIM_SPEEDS, type SimSpeed }
 
 /** 0.5 -> 'sim.speed0_5' - a dot would read as a group separator in the id namespace. */
 const speedCommandId = (v: SimSpeed): string => `sim.speed${String(v).replace('.', '_')}`
@@ -234,12 +222,20 @@ const MSG_RELOAD_FAILED_NONE = defineMessage(
   'The program has an error, so the PLC is running nothing. Fix it first.',
 )
 
+const MSG_RUNS_COMPILED = defineMessage('command.runsCompiled', 'The project runs a compiled program, so its program text is not what this would change.')
+const MSG_MODULE_NONE = defineMessage('command.plc.removeModule.none', 'The project runs its program text.')
+const MSG_MODULE_HELD = defineMessage('command.plc.removeModule.held', 'The compiled program in this shared project has not been allowed to run here. Whoever put it there can remove it.')
+
 /** Edits are blocked while the sim runs or on a read-only (view) link - the toolbar's rule, hoisted. */
 const editable = (ctx: CommandCtx): boolean => !ctx.state.running && !ctx.state.readOnly
+/** An action that leaves this project for another (open, copy, stop sharing) ends a run anyway, so it stops the run itself. */
+const leavesProject = (ctx: CommandCtx): boolean => !ctx.state.readOnly
 /** The program is in a dialect this build reads (core/dialect.ts), so a command may rewrite it as IEC text. */
-const readsProgram = (ctx: CommandCtx): boolean => isKnownDialect(ctx.state.stDialect)
+const readsProgram = (ctx: CommandCtx): boolean => isKnownDialect(ctx.state.stDialect) && !runsCompiled(ctx)
+/** The project runs a compiled program, so its program text is not what a command would be changing. */
+const runsCompiled = (ctx: CommandCtx): boolean => ctx.state.plcModule !== null || ctx.state.plcModuleHeld !== null
 const foreignProgram = (ctx: CommandCtx): string | null =>
-  readsProgram(ctx) ? null : `The program is written for the '${ctx.state.stDialect}' dialect, which this version cannot edit`
+  runsCompiled(ctx) ? t(MSG_RUNS_COMPILED) : readsProgram(ctx) ? null : `The program is written for the '${ctx.state.stDialect}' dialect, which this version cannot edit`
 /** Over OPC UA or EtherNet/IP a part's PLC tag is the PLC's own name for it (MAIN.Eye), so there is no address to give it. */
 const byName = (ctx: CommandCtx): boolean => ctx.state.externalPlc.mode === 'opcua' || ctx.state.externalPlc.mode === 'eip' || ctx.state.externalPlc.mode === 'ads'
 const ioDisabledReason = (ctx: CommandCtx): string | null =>
@@ -248,6 +244,7 @@ const ioDisabledReason = (ctx: CommandCtx): string | null =>
 // Assign I/O, Import / Export I/O List: loaded when one runs, not with the app. Imported statically it held the I/O
 // planner (plc/ioAssign.ts) in the first frame for three commands (per eager-census); enablement stays here,
 // synchronous, so a menu never waits on it
+const moduleFile = (): Promise<typeof import('./program/moduleFile')> => import('./program/moduleFile')
 const ioAssign = (): Promise<typeof import('./program/ioAssign')> => import('./program/ioAssign')
 // A rejected command promise reports as the command's own failures do (an alert, a hint), or else in the console
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
@@ -332,7 +329,7 @@ const COMMAND_DEFS: readonly Command[] = [
     // one of the user's only when they edit it or keep a copy (store.stashDemoSession).
     label: 'Open Demo',
     group: 'File',
-    enabled: editable,
+    enabled: leavesProject,
     // rebuilt from this build's source every time, so the example is never a stale copy
     run: ({ store, controller }) => openDemoScene(store, controller),
   },
@@ -356,7 +353,7 @@ const COMMAND_DEFS: readonly Command[] = [
     // parts nothing uses, tests), it asks which to include first (ExportProjectDialog), all ticked. That
     // replaced a separate "Export Scene", which was this trimmed export under a name that made a scene look like a
     // file of its own. A pure export, so it stays available while running, read-only and in a room (whose parts it
-    // carries, with stand-ins for code the room is holding back: noticeHeldCodeInExport).
+    // carries, less what is not here: noticeLeftOutOfExport).
     id: 'file.exportProject',
     label: 'Export Project (.oip)…',
     group: 'File',
@@ -399,12 +396,12 @@ const COMMAND_DEFS: readonly Command[] = [
     id: 'file.copyRoom',
     label: 'Make a Copy',
     group: 'File',
-    enabled: (ctx) => ctx.state.collab && !ctx.state.running,
-    // Running is the global block the toolbar explains; outside a room, say what the command is for.
+    enabled: (ctx) => ctx.state.collab,
+    // outside a room, say what the command is for
     disabledReason: (ctx) => (ctx.state.collab ? null : t(MSG_COPY_ROOM_SOLO)),
-    run: ({ store }) => {
+    run: ({ store, controller }) => {
       if (!confirm(t(MSG_COPY_ROOM_CONFIRM))) return
-      void copyRoomToProjects(store).then((error) => {
+      void copyRoomToProjects(store, controller).then((error) => {
         if (error !== null) alert(t(MSG_COPY_ROOM_FAILED, { error }))
       }).catch((e: unknown) => alert(t(MSG_COPY_ROOM_FAILED, { error: errorText(e) })))
     },
@@ -415,12 +412,12 @@ const COMMAND_DEFS: readonly Command[] = [
     id: 'file.stopSharing',
     label: 'Stop Sharing This Project',
     group: 'File',
-    enabled: (ctx) => ctx.state.collab && !ctx.state.running && ownSharedProject() !== null,
+    enabled: (ctx) => ctx.state.collab && ownSharedProject() !== null,
     disabledReason: (ctx) => (ctx.state.collab && ownSharedProject() !== null ? null : t(MSG_STOP_SHARING_NONE)),
-    run: ({ store }) => {
+    run: ({ store, controller }) => {
       const shared = ownSharedProject()
       if (!shared) return
-      void stopSharing(store, shared).then((error) => {
+      void stopSharing(store, shared, controller).then((error) => {
         if (error !== null) alert(t(MSG_STOP_SHARING_FAILED, { error }))
       }).catch((e: unknown) => alert(t(MSG_STOP_SHARING_FAILED, { error: errorText(e) })))
     },
@@ -433,6 +430,24 @@ const COMMAND_DEFS: readonly Command[] = [
     group: 'File',
     enabled: ({ state }) => !state.readOnly,
     run: ({ ui }) => ui.openPlcImportPicker(),
+  },
+  {
+    // A program compiled outside the app, to run in place of the text (docs/controller-module.md). One undo step, so,
+    // like the import, a running sim is no reason to refuse it: Reload takes it in.
+    id: 'plc.loadModule',
+    label: 'Load Compiled Program…',
+    group: 'File',
+    findBy: ['wasm', 'WebAssembly', 'soft PLC'], // i18n-ok: names
+    enabled: ({ state }) => !state.readOnly,
+    run: ({ store }) => void moduleFile().then((m) => m.pickAndLoadModule(store)).catch(warnFailed('plc.loadModule')),
+  },
+  {
+    id: 'plc.removeModule',
+    label: 'Remove Compiled Program',
+    group: 'File',
+    enabled: ({ state }) => !state.readOnly && state.plcModule !== null,
+    disabledReason: ({ state }) => (state.readOnly || state.plcModule ? null : t(state.plcModuleHeld ? MSG_MODULE_HELD : MSG_MODULE_NONE)),
+    run: ({ store }) => store.setPlcModule(null),
   },
   {
     // An I/O list is the document a controls engineer hands over: tag names against addresses. Importing one
@@ -506,8 +521,8 @@ const COMMAND_DEFS: readonly Command[] = [
     label: 'Open Project Folder…',
     group: 'File',
     shellOnly: true,
-    enabled: editable,
-    run: ({ store }) => void openProjectFromFolder(store),
+    enabled: leavesProject,
+    run: ({ store, controller }) => void openProjectFromFolder(store, controller),
   },
   {
     // One command, two implementations: the desktop's native picker, and the browser's File System
@@ -697,7 +712,7 @@ const COMMAND_DEFS: readonly Command[] = [
     // "Part editor", not "scene": a scene is a project's 3D world, and this is a workspace for one part
     id: 'part.openScene',
     label: 'Open Part Editor',
-    group: 'Edit',
+    group: 'Edit', keys: 'part.editor',
     enabled: (ctx) => {
       const part = targetPart(ctx)
       return part !== null && ctx.state.focusedPartId !== part.id
@@ -712,7 +727,7 @@ const COMMAND_DEFS: readonly Command[] = [
   {
     id: 'part.closeScene',
     label: 'Close Part Editor',
-    group: 'Edit',
+    group: 'Edit', keys: 'part.editor',
     enabled: (ctx) => ctx.state.focusedPartId !== null,
     run: ({ controller, store }) => (controller ? controller.closePartScene() : store.exitPartFocus()),
   },
@@ -898,12 +913,11 @@ const COMMAND_DEFS: readonly Command[] = [
     run: ({ store }) => void ioAssign().then((m) => m.runIoAssignment(store)).catch(warnFailed('sim.assignIo')),
   },
   {
-    // Where the program runs: here, or on a real PLC that Play hands the scene's I/O to (Modbus TCP either way round,
-    // or OPC UA). The organizer's Controller node and the toolbar's link status open the same dialog; this is the way
-    // in for someone who searches the palette for "PLC", "Modbus" or "OPC", and the name says it lists every controller.
+    // Where the program runs, here or on a real PLC. The label is the dialog's title, so the name a hint gave finds it.
     id: 'sim.externalPlc',
-    label: 'PLC Controllers…',
+    label: 'Controller Properties…',
     group: 'Simulation',
+    findBy: ['PLC', 'Modbus', 'OPC UA', 'MQTT', 'S7', 'ADS', 'SLMP', 'EtherNet/IP'], // i18n-ok: names
     run: ({ ui }) => ui.showControllerProperties(),
   },
   {
@@ -1342,6 +1356,8 @@ export const DESKTOP_MENU: readonly MenuSection[] = [
       { command: 'file.importPlc' },
       { command: 'file.exportPlcSt' },
       { command: 'file.exportPlcXml' },
+      { command: 'plc.loadModule' },
+      { command: 'plc.removeModule' },
       { separator: true },
       { command: 'file.openProject' },
       // main renders this one: it owns the list (apps/desktop/folderRegistry.cjs)

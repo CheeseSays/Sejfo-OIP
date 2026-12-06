@@ -74,7 +74,7 @@ describe('rotation inspection (spawner yaw, vision inspector verdict)', () => {
   })
 
   it('fails randomly turned cases past the tolerance, and counts them', () => {
-    const w = world({ randomRotation: true })
+    const w = world({ turnSpread: 180 })
     const r = inspections(w, 60)
     expect(r.length).toBeGreaterThanOrEqual(10)
     // a half turn looks the same, so the deviation never exceeds 90 degrees
@@ -90,7 +90,7 @@ describe('rotation inspection (spawner yaw, vision inspector verdict)', () => {
   })
 
   it('passes everything at the widest tolerance, so the failures above came from the check', () => {
-    const w = world({ randomRotation: true }, { tolerance: 90 })
+    const w = world({ turnSpread: 180 }, { tolerance: 90 })
     const r = inspections(w, 40)
     expect(r.length).toBeGreaterThanOrEqual(6)
     expect(r.every((x) => x.ok)).toBe(true)

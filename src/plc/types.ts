@@ -2,6 +2,8 @@
 // The transpiler/interpreter consumes a plain ST *source string* - every authoring
 // surface (Monaco buffer, fetched `.st` asset, inline literal) reduces to that.
 
+import type { WatchLayout } from '../core/watchTable'
+
 export interface SourcePos {
   /** 1-based line */
   line: number
@@ -15,24 +17,35 @@ export interface SourcePos {
 // target expects a duration, and `T#1s + 1` must not silently mean 1001. Its runtime
 // representation is milliseconds (IEC leaves the resolution open; milliseconds is this engine's rule, and the
 // resolution PLC timers are commonly given in), so TIME_TO_DINT here is a count of milliseconds.
-// Three distinct integer families: signed (SINT/INT/DINT), unsigned
-// (USINT/UINT/UDINT) and bit-string (BYTE/WORD/DWORD). They share widths but not meaning,
+// Three distinct integer families: signed (SINT/INT/DINT/LINT), unsigned
+// (USINT/UINT/UDINT/ULINT) and bit-string (BYTE/WORD/DWORD/LWORD). They share widths but not meaning,
 // and IEC keeps them apart - crossing between families needs an explicit conversion.
 // STRING is a distinct type too, and a bounded one: `STRING[20]` holds at most 20
 // characters and a longer store truncates, which is what targets do (MATIEC cuts
 // silently). The bound is a property of the declaration, not
 // of the type - `maxLen` below - because IEC assignment compatibility ignores it: any
 // STRING stores into any STRING place, it just may not survive the trip whole.
+// WSTRING follows every one of these rules, with a capacity of its own (`WSTRING[20]`).
+// The 64-bit integers (LINT, ULINT, LWORD) are whole numbers a JS number cannot hold exactly past 2^53, so inside the
+// engine a value of one is a bigint (the walker) or an i64 (a WebAssembly body). See `Value` below for how a surface
+// outside the engine reads one.
 export const SCALAR_TYPES = [
   'BOOL',
-  'SINT', 'INT', 'DINT',
-  'USINT', 'UINT', 'UDINT',
-  'BYTE', 'WORD', 'DWORD',
+  'SINT', 'INT', 'DINT', 'LINT',
+  'USINT', 'UINT', 'UDINT', 'ULINT',
+  'BYTE', 'WORD', 'DWORD', 'LWORD',
   'REAL', 'LREAL', 'TIME',
   'DATE', 'TOD', 'DT',
-  'STRING',
+  'STRING', 'WSTRING',
 ] as const
 export type ScalarType = (typeof SCALAR_TYPES)[number]
+
+/** The two character types. WSTRING is a type of its own, written with double-quoted literals, and stored and
+ *  bounded as a STRING is. The two never mix: a value crosses with WSTRING_TO_STRING or STRING_TO_WSTRING. */
+export type StringType = 'STRING' | 'WSTRING'
+export function isStringType(t: unknown): t is StringType {
+  return t === 'STRING' || t === 'WSTRING'
+}
 
 /**
  * The calendar types, by the names TC6 XML and every error message give them (`TOD`, `DT`); the long
@@ -62,7 +75,14 @@ export const DEFAULT_STRING_LEN = 80
 // MC_MoveAbsolute, ...), which are ST function blocks written over it (plc/motionPrelude.ts) and hold it in their
 // AXIS_REF. It is a builtin because its state (a motion plan) is the host's, like a timer's clock reading; nothing
 // user-facing lists it (USER_FB_TYPES).
-export const FB_TYPES = ['TON', 'TOF', 'TP', 'R_TRIG', 'F_TRIG', 'CTU', 'CTD', 'CTUD', 'SR', 'RS', 'AXIS_KERNEL'] as const
+const STANDARD_FB = ['TON', 'TOF', 'TP', 'R_TRIG', 'F_TRIG', 'CTU', 'CTD', 'CTUD', 'SR', 'RS'] as const
+/** The types a counter counts in beyond CTU, CTD and CTUD's own INT. */
+export const COUNTER_WIDTHS = ['DINT', 'LINT', 'UDINT', 'ULINT'] as const
+/** IEC's typed counters: `CTU_DINT`, `CTD_ULINT`, `CTUD_LINT` and the rest. Each is its plain counter with `PV` and
+ *  `CV` of the type it names. */
+export type TypedCounter = `${'CTU' | 'CTD' | 'CTUD'}_${(typeof COUNTER_WIDTHS)[number]}`
+export const TYPED_COUNTERS: readonly TypedCounter[] = (['CTU', 'CTD', 'CTUD'] as const).flatMap((kind) => COUNTER_WIDTHS.map((t) => `${kind}_${t}` as const))
+export const FB_TYPES: readonly ((typeof STANDARD_FB)[number] | TypedCounter | 'AXIS_KERNEL')[] = [...STANDARD_FB, ...TYPED_COUNTERS, 'AXIS_KERNEL']
 export type FbType = (typeof FB_TYPES)[number]
 /** The builtin blocks a person writes: every one but the motion blocks' kernel. What pickers, catalogs and the
  *  capability manifest list. */
@@ -236,18 +256,21 @@ export type BinOp =
 
 export type UnOp = 'NOT' | 'NEG' | 'POS'
 
-// `t` is filled in by the type checker and used by the interpreter/emitter to
+// `t` is filled in by the type checker and used by the engines to
 // apply width-correct integer coercion. It is absent until a program is checked.
 export type Expr =
   // `declared` is the type of a typed literal (`INT#5`); without it the checker types the
   // literal by magnitude. `value` is normalised to `t` by the checker (a REAL literal is
   // rounded to f32 there), so both backends read the same number.
-  | { node: 'num'; value: number; real: boolean; declared?: ScalarType; pos: SourcePos; t?: ScalarType }
+  // `big` is the literal's exact value, in decimal digits, where `value` may not be it: a whole number past 2^53
+  // (the lexer), and any literal whose type is 64 bits wide (the checker). An engine reads it when `t` is a 64-bit
+  // integer (program.ts `literal64`), else `value`. Digits, not a bigint, so a tree still copies as JSON.
+  | { node: 'num'; value: number; real: boolean; declared?: ScalarType; pos: SourcePos; t?: ScalarType; big?: string }
   | { node: 'bool'; value: boolean; pos: SourcePos; t?: ScalarType }
-  // a single-quoted STRING literal, already unescaped by the lexer ('a$$b' -> `a$b`)
-  | { node: 'str'; value: string; pos: SourcePos; t?: ScalarType }
+  // a quoted literal, already unescaped by the lexer ('a$$b' -> `a$b`): a STRING, or with `wide` a double-quoted WSTRING
+  | { node: 'str'; value: string; wide?: true; pos: SourcePos; t?: ScalarType }
   // `global` is set by the checker when the name resolved to a VAR_GLOBAL rather than a
-  // POU local, so the emitter knows which storage object to reach into. `enum` carries the
+  // POU local, so a reader knows which storage it names. `enum` carries the
   // enumeration a value belongs to: enum values are integers at runtime (so `t` is the
   // integer type and all the width machinery applies unchanged), but they are a distinct
   // type for assignment, which is what this tag tracks.
@@ -351,6 +374,12 @@ export interface FbArg {
 
 /** One CASE label: an integer, an inclusive `lo..hi` range, or an enumeration member
  *  (resolved to its value by the checker, which is the only place the enum is known). */
+/** A range of the source, by offset: `from` its first character, `to` just past its last. */
+export interface SourceSpan {
+  from: number
+  to: number
+}
+
 export type CaseLabel =
   | { kind: 'single'; value: number }
   | { kind: 'range'; lo: number; hi: number }
@@ -366,8 +395,10 @@ export type Stmt =
   // `target` is the instance being called, and it is a place just like an assignment's target: a
   // variable, a struct field or an array element (`t(...)`, `line.gap(...)`, `zones[i](...)`)
   | { node: 'fbcall'; target: Expr; args: FbArg[]; pos: SourcePos }
-  | { node: 'if'; branches: { cond: Expr; body: Stmt[] }[]; elseBody: Stmt[] | null; pos: SourcePos }
-  | { node: 'case'; selector: Expr; cases: { labels: CaseLabel[]; body: Stmt[] }[]; elseBody: Stmt[] | null; pos: SourcePos }
+  // `span` is where an arm's statements are written (`elseSpan` the ELSE arm's), for an editor that marks the arms a
+  // running program is not taking. Only a statement written as text has one.
+  | { node: 'if'; branches: { cond: Expr; body: Stmt[]; span?: SourceSpan }[]; elseBody: Stmt[] | null; elseSpan?: SourceSpan; pos: SourcePos }
+  | { node: 'case'; selector: Expr; cases: { labels: CaseLabel[]; body: Stmt[]; span?: SourceSpan }[]; elseBody: Stmt[] | null; elseSpan?: SourceSpan; pos: SourcePos }
   // `vt` (the loop variable's declared type) is filled in by the checker, like Expr.t
   | { node: 'for'; varName: string; from: Expr; to: Expr; by: Expr | null; body: Stmt[]; pos: SourcePos; vt?: ScalarType; vGlobal?: boolean }
   | { node: 'while'; cond: Expr; body: Stmt[]; pos: SourcePos }
@@ -427,6 +458,10 @@ export interface Decl {
   block?: number
   section: VarSection
   pos: SourcePos
+  /** `Go : BOOL R_EDGE` / `F_EDGE`: an input of a function block that reads TRUE only on a call whose argument rose
+   *  (fell) since the call before. Lowered when the block is parsed (edgeInputs.ts), so nothing after reads this; it
+   *  stays for whoever shows the declaration. */
+  edge?: 'R' | 'F'
   /** declared by the ladder lowering, not by the author: a rung condition held across a write, an edge's memory
    *  (ladder.ts). Kept out of what a scene can bind and out of the watch table. */
   hidden?: boolean
@@ -524,9 +559,6 @@ export interface FuncDef {
   retMaxLen?: number
   /** bounds when the return type is a subrange, enforced on every store into the result */
   retRange?: Range
-  /** set by the checker when some formal call leaves one of its inputs out (the call's `slots`), so the
-   *  emitted function fills an input it was not handed with the input's start value */
-  omittable?: boolean
   decls: Decl[]
   body: Stmt[]
   pos: SourcePos
@@ -579,7 +611,7 @@ export interface TaskDef {
 }
 
 /** `PROGRAM Line1 WITH Fast : Merge;` - one running instance of a PROGRAM type. With no `WITH`, the
- *  instance runs continuously: IEC gives a program with no task the lowest priority. With no type
+ *  instance runs once each step: IEC gives a program with no task the lowest priority. With no type
  *  (`PROGRAM Main WITH Fast;`, this engine's extension) it runs the code outside every POU, whose
  *  variables are the controller's own tags (see `controllerTags`). */
 export interface ProgramInstanceDef {
@@ -695,8 +727,12 @@ export interface Token {
   value: string
   /** source spelling of a string literal, including quotes - for diagnostic lengths */
   raw?: string
+  /** set on a 'str' token written in double quotes: a WSTRING literal */
+  wide?: true
   num: number
   real: boolean
+  /** a whole-number literal's exact value in decimal digits, when `num` cannot hold it (past 2^53) */
+  big?: string
   /** set on a typed literal (`INT#5`, `REAL#1.5`) - the type the author spelled out */
   type?: ScalarType
   /** set on an enumeration value spelled with its type (`Mode#Idle`): the type name, while
@@ -708,21 +744,31 @@ export interface Token {
 /** A PLC tag value crossing the sim<->controller boundary. `string` is here for STRING
  *  variables: they show up in the watch table and the inline value overlay like any other
  *  scalar. Scene tag bindings remain numeric/boolean - nothing in the sim consumes a string
- *  tag - so a host reading these should treat a string as display-only. */
+ *  tag - so a host reading these should treat a string as display-only.
+ *
+ *  A 64-bit integer (LINT, ULINT, LWORD) crosses as a number when a number holds it exactly (up to 2^53 either
+ *  way), and as its decimal digits in a string when it does not, so nothing a host does with a value (JSON, a
+ *  structured clone, arithmetic) meets a bigint. `BigInt(value)` gives the exact value from either. A write takes
+ *  either form too. */
 export type TagValue = boolean | number | string
+
+/** A scalar inside the engine: a {@link TagValue}, or the bigint a 64-bit integer is there. */
+export type Value = TagValue | bigint
 
 /**
  * One task of a controller, as a scheduler sees it.
  *
- * A periodic task runs its programs every `periodSec` of sim time. The continuous task holds the
+ * A periodic task runs its programs every `periodSec` of sim time. The step task holds the
  * program instances a CONFIGURATION assigns to no task: IEC gives those the lowest priority and
  * re-runs them as soon as they finish, which on a sim clock means once per step, after every
  * periodic scan that step. It is listed last and its `priority` is Infinity.
  */
 export interface TaskInfo {
   name: string
-  kind: 'periodic' | 'continuous'
+  kind: 'periodic' | 'event' | 'step'
   periodSec: number
+  /** the BOOL whose rising edge runs an event task. Only a controller module has one (docs/controller-module.md) */
+  trigger?: string
   /** IEC's convention: 0 is the highest priority */
   priority: number
   /** program instance names, in the order they run */
@@ -742,11 +788,47 @@ export interface VarInfo {
 export interface TagPort {
   set(value: TagValue): void
   get(): TagValue | undefined
+  /** where the value is, when it is one number in the program's memory: see {@link TagCell} */
+  cell?: TagCell
+}
+
+/** The views a program's memory is read and written through (typed/arena.ts). */
+export type NumberCells = Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Uint32Array | Float32Array | Float64Array
+
+/**
+ * A variable that is one number in the program's memory (a scalar on the typed engine, other than a STRING):
+ * `cells[index]` is that number as stored. `get` answers from the stored number alone, so two readings of the same
+ * number are the same value. A caller that moves the same value on every scan may then compare and store the number
+ * itself (LocalPlcLink).
+ */
+export interface TagCell {
+  cells: NumberCells
+  index: number
+  /** `set` stores here, and the number it stores depends on the value given and on nothing else. False for a
+   *  constant, which `set` leaves alone. */
+  writes: boolean
+}
+
+/** The watch table as places in a program's memory ({@link CompiledProgram.watchPlan}): where each value is, and the
+ *  buffer they are all in. The buffer is the running program's own, so a reader copies it before handing it on. */
+export interface WatchPlan {
+  layout: WatchLayout
+  memory: ArrayBuffer
+  /** Brings `memory` up to date, when it is a copy the program keeps and not the memory it runs on (a module's:
+   *  plc/moduleProgram.ts). A reader calls it before it reads or copies. */
+  refresh?: () => void
+}
+
+/** One standard block instance's hidden fields ({@link CompiledProgram.blockState}). */
+export interface BlockState {
+  block: string
+  kept: Record<string, TagValue>
+  state: Record<string, TagValue>
 }
 
 export interface CompiledProgram {
   /**
-   * The controller's tasks, in declaration order, continuous last. Empty for a program with no
+   * The controller's tasks, in declaration order, the step task last. Empty for a program with no
    * CONFIGURATION: its one program runs on whatever scan time the host gives it, via `scan`.
    * When a CONFIGURATION is declared, its program instances' variables are addressed as
    * `Instance.Name` everywhere below, and the globals by their bare names.
@@ -762,8 +844,26 @@ export interface CompiledProgram {
    * the scene's to say - see plc/wiring.ts `wiredBindings`.
    */
   readonly bindable: string[]
+  /**
+   * The variables a scene part would be wired to by name but for their type: a 64-bit integer, which a tag's number
+   * does not hold exactly, so none is in `inputs`, `outputs` or `bindable`. Each by the name it would be wired by,
+   * with its type, for whoever has to say why a tag of that name connects to nothing. Absent when there are none.
+   */
+  readonly unwirable?: Readonly<Record<string, string>>
   /** snapshot of every scalar variable's current value (for a watch table) */
   readonly watch: Readonly<Record<string, TagValue>>
+  /**
+   * The keys of `watch` that no program instance owns: the controller's tags and the globals. For a reader that needs
+   * those names and not every instance's values, which on a large program is the whole cost of `watch`
+   * (plc/link/plcLink.ts, the bare-name aliases). Absent from a program with no instances to tell them from.
+   */
+  sharedWatchKeys?(): string[]
+  /**
+   * Whether the variable a qualified name starts at is one its program instance declares, in any spelling:
+   * `Line.Zone[3].Run` asks whether instance `Line` declares `Zone`. Every key `watch` lists under an instance
+   * starts at one, so a name this refuses is no key of it. False for a name no instance leads.
+   */
+  instanceDeclares?(name: string): boolean
   /**
    * Everything the program holds, keyed as `watch` keys it - with no array left out for being large. The watch table
    * caps an array's size because it is built and posted many times a second; this is for what is asked once and must
@@ -776,6 +876,13 @@ export interface CompiledProgram {
   /** every scalar the controller holds, inside function block instances too (Pou.deepInto): what the engines' oracle
    *  compares, so state no surface lists - a block's own variables - is held to the walker as well. Test support. */
   readonly deepMemory: Readonly<Record<string, TagValue>>
+  /**
+   * What every standard block instance holds and no surface lists, by the instance's name (`Zone.Delay`): the block's
+   * type, the inputs it keeps for a call that leaves them out, by input name, and its private state, by field name.
+   * For the external oracles, which compare the kept inputs with a compiler's (scripts/lib/engine-image.mjs). Test
+   * support, and from the typed engine only.
+   */
+  readonly blockState?: Readonly<Record<string, BlockState>>
   /** write an input before the next scan */
   setInput(name: string, value: TagValue): void
   /** read any variable (input / output / internal) */
@@ -789,20 +896,47 @@ export interface CompiledProgram {
   port(name: string): TagPort
   /**
    * What a variable is, by the name the watch table keys it by: its declared type (an enumeration reads
-   * `ENUM`), whether it is a constant, and its address when it is located. Undefined for a function block's
-   * member (`T1.Q`) and for anything that is not a single bit, number or string. For a surface that publishes
-   * the variables by name and has to say what each one holds (editor/links/opcUaServer.ts).
+   * `ENUM`), whether it is a constant, and its address when it is located. An array's element and a structure's
+   * field answer too (`Lane[3]`, `Motor1.Run`), with the type of the value there and whether the variable they are
+   * in is a constant. Undefined for a function block's member (`T1.Q`) and for anything that is not a single bit,
+   * number or string. For a surface that publishes the variables by name and has to say what each one holds
+   * (editor/links/opcUaServer.ts).
    */
   varInfo(name: string): VarInfo | undefined
+  /**
+   * Where `watch`'s values are in the program's memory, for a host that sends the table many times a second: the
+   * bytes copy in a fraction of the time the table takes to build (core/watchTable.ts). Planned once. Null from an
+   * engine whose memory is not one buffer (the walker), and absent from a program that is not compiled here.
+   */
+  watchPlan?(): WatchPlan | null
   /** execute one cyclic scan; `dt` = elapsed seconds since the previous scan, which moves the
    *  controller's clock on. Timers read that clock, so one the scan does not call (inside an IF,
    *  behind EN) still measures the time between its calls. Throws a
    *  positioned {@link StError} on a runtime fault (integer division/MOD by zero, array
    *  index out of bounds, a loop hitting its iteration cap) - the host should stop the
    *  program and surface the message, like a real PLC dropping into its fault state.
-   *  With tasks, one pass: every periodic task by priority, then the continuous one, all with `dt`
+   *  With tasks, one pass: every periodic task by priority, then the step task, all with `dt`
    *  (a scheduler that honours the periods calls `scanTask` instead). */
   scan(dt: number): void
   /** one scan of task `index`: each of its program instances once, in order, with the task's reading of the clock moved on by `dt` */
   scanTask(index: number, dt: number): void
+  /** Whether the last `scanTask` of `index` ran it: an event task's turn runs nothing without its edge. Absent: it did. */
+  taskRan?(index: number): boolean
+  /**
+   * The program back as it was when compiled: every variable at its starting value, every block instance as new, the
+   * clock at zero. The scans after it are the scans a newly compiled program makes. On the typed engine only
+   * (docs/plc-typed-storage.md, "Restart"); what a host built around the program holds is the host's to renew.
+   */
+  restart?(): void
+  /** Hold values through every scan, whatever the program writes to them, until this is called again: the whole set
+   *  each time. Answers the names it holds. Only a program on the typed engine (typed/hold.ts) and a module that
+   *  exports oip_force have it. */
+  hold?(forces: Readonly<Record<string, TagValue>>): ReadonlySet<string>
+  /** the POU that answers for a name, and the name there (a qualified name's rest, a direct address's variable) */
+  place?(name: string): { pou: object; name: string } | null
+  /** Write a value inside a function block once, between scans: an output, a variable, or an input the block keeps for
+   *  a call that leaves it out. False for any other name, and for an input kept only as an edge's previous value. */
+  poke?(name: string, value: TagValue): boolean
+  /** every held value into its place, before and after a scan */
+  applyHeld?(): void
 }

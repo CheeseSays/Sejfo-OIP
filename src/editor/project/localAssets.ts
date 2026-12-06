@@ -19,6 +19,7 @@
 
 import { base64ToBytes, bytesToBase64 } from '../../core/parts/partAssets'
 import type { PartPackage } from '../../core/parts/partPackage'
+import type { ProjectModule } from '../../core/project/projectModule'
 import { sha256HexOfBytes } from '../../core/sha256'
 
 const DB_NAME = 'oip-web-assets'
@@ -150,11 +151,13 @@ function storedPackage(pkg: PartPackage): PartPackage {
 }
 
 /** A project or scene with its embedded assets named by hash, for the working copy (a shallow copy where it differs). */
-export function withLocalAssets<T extends { packages?: PartPackage[]; scene?: { packages?: PartPackage[] } }>(doc: T): T {
+export function withLocalAssets<T extends { packages?: PartPackage[]; scene?: { packages?: PartPackage[] }; module?: ProjectModule }>(doc: T): T {
   if (!supportsLocalAssets() && stored.size === 0) return doc
   const out = { ...doc }
   if (doc.packages) out.packages = doc.packages.map(storedPackage)
   if (doc.scene?.packages) out.scene = { ...doc.scene, packages: doc.scene.packages.map(storedPackage) }
+  // a compiled program's bytes are stored the way a model's are
+  if (doc.module) out.module = storedEntry(doc.module)
   return out
 }
 
@@ -163,7 +166,7 @@ export function withLocalAssets<T extends { packages?: PartPackage[]; scene?: { 
  * hash. For the paths that replace the open project and reload (a switch, an import, a folder): a project whose models
  * would not fit embedded could not be opened otherwise. Resolves when every write has settled, stored or not.
  */
-export async function storeLocalAssets(doc: { packages?: PartPackage[]; scene?: { packages?: PartPackage[] } }): Promise<void> {
+export async function storeLocalAssets(doc: { packages?: PartPackage[]; scene?: { packages?: PartPackage[] }; module?: ProjectModule }): Promise<void> {
   if (!supportsLocalAssets()) return
   withLocalAssets(doc)
   await Promise.all(queued.values())

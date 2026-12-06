@@ -17,6 +17,8 @@ import { createGeometryBuilder } from './geometryBuilder'
 import { hostCopy } from '../hostCopy'
 import type { GeometryContext, MeshDescription, MeshPart, ParamSchema, ParamValue, PartDefinition } from '../parts/partApi'
 import { reportPartDiagnostic } from '../parts/partDiagnostics'
+import { robotDeclOf } from '../robot/robotController'
+import { robotToolParts } from '../robot/robotTools'
 import { instantiatePartScript, resolvePartParams } from '../parts/partScript'
 
 export { resolvePartParams } from '../parts/partScript'
@@ -73,13 +75,18 @@ function centreZ(positions: ArrayLike<number>): number {
 // Captured-def cache keyed by source string. Geometry defs are pure (no per-instance closure state), so one def
 // per source serves every caller. A `null` entry caches a failure (non-deterministic / uncompilable / no
 // definePart) so a bad source isn't re-evaluated. The behavior editor evaluates on every typing pause, so the
-// cache is bounded, evicting the oldest entry. 256 is well above the distinct part scripts a large project loads.
+// cache is bounded, evicting the least recently used entry (a hit moves to the newest end), so the scene's own
+// scripts outlive a long run of editor drafts.
 const CAPTURED_MAX = 256
 const captured = new Map<string, PartDefinition | null>()
 
 function captureDef(source: string, ref?: PartDiagRef): PartDefinition | null {
   const hit = captured.get(source)
-  if (hit !== undefined) return hit
+  if (hit !== undefined) {
+    captured.delete(source)
+    captured.set(source, hit)
+    return hit
+  }
   const { def, error } = instantiatePartScript(source)
   if (!def && ref) reportPartDiagnostic({ source: 'compile', message: error, ...ref })
   if (captured.size >= CAPTURED_MAX) captured.delete(captured.keys().next().value!)
@@ -110,14 +117,18 @@ export interface PartDiagRef {
  */
 export function evalPartGeometry(source: string, params: Record<string, ParamValue>, ref?: PartDiagRef, ctx?: GeometryContext): MeshPart[] | null {
   const def = captureDef(source, ref)
-  if (!def?.geometry) return null
+  if (!def) return null
   try {
+    // a robot's tool is drawn by the host on the link its declaration names, after the part's own meshes
+    const tool = robotDeclOf(def.robot)?.tool
+    if (!def.geometry && !tool) return null
     // host-owned from here on: the render rig, collision walls and memos keep this, and the part must not be able
     // to change it after the fact or run code when it is read (hostCopy.ts, docs/part-sandbox.md)
-    const out = hostCopy(def.geometry(createGeometryBuilder(), params as Parameters<NonNullable<typeof def.geometry>>[1], ctx ?? {}))
+    const out = def.geometry ? hostCopy(def.geometry(createGeometryBuilder(), params as Parameters<NonNullable<typeof def.geometry>>[1], ctx ?? {})) : []
+    const toolParts = tool ? robotToolParts(createGeometryBuilder(), params, tool) : []
     // drop empty parts. That includes the retired render-only roller bank (`rollers` on an empty `desc`), so a
     // part that still returns one just draws no rollers
-    const parts = toParts(out).filter((p) => p?.desc && p.desc.positions.length > 0)
+    const parts = [...toParts(out), ...toolParts].filter((p) => p?.desc && p.desc.positions.length > 0)
     return parts.length > 0 ? parts : null
   } catch (e) {
     // a runaway / malformed geometry function yields no mesh rather than crashing the host. The failure is
@@ -127,18 +138,45 @@ export function evalPartGeometry(source: string, params: Record<string, ParamVal
   }
 }
 
-/** Does this part source declare a `geometry()` callback at all? (Cached compile - cheap.) Lets a host tell
+/** Does this part source draw procedural geometry at all: a `geometry()` callback, or a robot tool? (Cached compile - cheap.) Lets a host tell
  *  "no `geometry()` ever" (safe to latch the proc path off) from "`geometry()` emitted nothing for this param
  *  set" (a conditional emit - keep polling), which {@link evalPartGeometry} otherwise collapses to one `null`. */
 export function partHasGeometry(source: string): boolean {
-  return captureDef(source)?.geometry != null
+  const def = captureDef(source)
+  if (!def) return false
+  if (def.geometry != null) return true
+  try {
+    return robotDeclOf(def.robot)?.tool !== undefined
+  } catch {
+    return false
+  }
 }
 
-/** the lamps a part's geometry() draws (MeshPart.lamps), at its default params - the code-built counterpart of a rig
- *  lamp link, so the name checks that ask "is this a lamp?" (rigLampNames) can count them. Empty without geometry(). */
+/**
+ * The meshes a part type can draw, for the questions asked of the type rather than of one placed part (its lamps,
+ * whether it animates): at its default params, and for a robot under each tool its `tool` param offers, since an arm
+ * with a hand of its own draws no tool at its defaults but carries the plate's lamp and cups once one is picked.
+ */
+function typeMeshParts(source: string, schema: ParamSchema | undefined): MeshPart[] {
+  const defaults = resolvePartParams(schema, {})
+  const out = [...(evalPartGeometry(source, defaults) ?? [])]
+  const tool = schema?.tool
+  let robotTool = false
+  try {
+    robotTool = robotDeclOf(captureDef(source)?.robot)?.tool !== undefined
+  } catch {
+    // an unreadable robot declaration draws no tool
+  }
+  if (robotTool && tool?.type === 'enum')
+    for (const o of tool.options ?? []) if (o.value !== defaults.tool) out.push(...(evalPartGeometry(source, { ...defaults, tool: o.value }) ?? []))
+  return out
+}
+
+/** the lamps a part's geometry() draws (MeshPart.lamps), at its default params and under each robot tool
+ *  (typeMeshParts) - the code-built counterpart of a rig lamp link, so the name checks that ask "is this a lamp?"
+ *  (rigLampNames) can count them. Empty without geometry(). */
 export function geometryLampNames(source: string, schema?: ParamSchema): string[] {
-  const parts = evalPartGeometry(source, resolvePartParams(schema, {}))
-  return [...new Set((parts ?? []).flatMap((p) => (p.lamps ?? []).map((l) => l.name)))]
+  return [...new Set(typeMeshParts(source, schema).flatMap((p) => (p.lamps ?? []).map((l) => l.name)))]
 }
 
 /** does the part's geometry() animate - any submesh with a `scroll`, `spin` or `squash` channel, at its default
@@ -157,7 +195,7 @@ export function geometryAnimates(source: string, schema?: ParamSchema): boolean 
   const key = schema ?? NO_SCHEMA
   const hit = bySchema.get(key)
   if (hit !== undefined) return hit
-  const animates = (evalPartGeometry(source, resolvePartParams(schema, {})) ?? []).some((p) => !!p.scroll || !!p.spin || !!p.squash)
+  const animates = typeMeshParts(source, schema).some((p) => !!p.scroll || !!p.spin || !!p.squash)
   bySchema.set(key, animates)
   return animates
 }

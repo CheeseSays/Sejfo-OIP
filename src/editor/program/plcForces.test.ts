@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { memoryTable } from '../../core/watchTable'
+import { compile } from '../../plc/interpreter'
 import type { DeviceTags } from '../../plc/bindings'
 import { devicesWiredTo, forcedDeviceIds, forceKeyOf } from './plcForces'
 
@@ -43,5 +45,14 @@ describe('plcForces', () => {
     // without the alias (two instances, or a struct field) the bare-named part is not wired to it
     expect(devicesWiredTo(devices, 'Line.Run', 'Line.Run')).toEqual([])
     expect(devicesWiredTo(devices, 'Nothing', 'Nothing')).toEqual([])
+  })
+
+  it("forces no value of a function block's", () => {
+    const program = compile('VAR Fill : TON; Bits : WORD; Zones : ARRAY[1..2] OF TON; END_VAR\nFill(IN := TRUE, PT := T#5s); Zones[2](IN := TRUE, PT := T#2s);')
+    program.scan(0.1)
+    const plan = program.watchPlan!()!
+    const table = memoryTable(plan.layout, plan.memory.slice(0))
+    for (const tag of ['Fill.PT', 'fill.in', 'Fill.Q', 'Fill.ET.0', 'Zones[2].PT']) expect(forceKeyOf(tag, table), tag).toBeNull()
+    expect(forceKeyOf('bits.3', table)).toBe('Bits.3')
   })
 })

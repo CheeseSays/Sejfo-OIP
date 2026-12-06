@@ -83,7 +83,7 @@ function createFolderRegistry(file) {
         row = { docId }
         rows.push(row)
       }
-      for (const key of ['path', 'name', 'signature', 'baseline', 'trustDisk']) if (patch[key] !== undefined) row[key] = patch[key]
+      for (const key of ['path', 'name', 'signature', 'baseline', 'trustDisk', 'unwritten']) if (patch[key] !== undefined) row[key] = patch[key]
       if (typeof patch.path === 'string') delete row.detached
       if (patch.touch) row.openedAt = Date.now()
       save()

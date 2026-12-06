@@ -171,9 +171,13 @@ export function advanceBaseline(
 }
 
 /**
- * Settle conflicted paths by picking a side, as a baseline change rather than as a second code path:
- * 'disk' forgets that the app changed them (so the next plan loads them), 'mine' forgets that the disk
- * did (so the next plan writes them). The ordinary round then does the rest, guards included.
+ * Settle paths by picking a side, as a baseline change rather than as a second code path: 'disk' forgets
+ * that the app changed them (so the next plan loads them), 'mine' forgets that the disk did (so the next
+ * plan writes them). The ordinary round then does the rest, guards included.
+ *
+ * The winning side is also marked changed where it holds the file. A conflicted path is changed on both sides
+ * already, but a path only the other side changed would otherwise read as changed by neither and stay as it is.
+ * A file only the losing side holds is left alone: keeping "mine" never deletes a file the folder added.
  */
 export function resolveConflicts(
   baseline: FolderBaseline,
@@ -183,12 +187,15 @@ export function resolveConflicts(
   theirs: readonly ProjectFolderFile[],
 ): FolderBaseline {
   const next: FolderBaseline = { disk: { ...baseline.disk }, mine: { ...baseline.mine } }
-  const source = syncable(side === 'disk' ? mine : theirs)
-  const target = side === 'disk' ? next.mine : next.disk
+  const loser = syncable(side === 'disk' ? mine : theirs)
+  const winner = syncable(side === 'disk' ? theirs : mine)
+  const loserBase = side === 'disk' ? next.mine : next.disk
+  const winnerBase = side === 'disk' ? next.disk : next.mine
   for (const path of paths) {
-    const contents = source.get(path)
-    if (contents === undefined) delete target[path]
-    else target[path] = hashContents(contents)
+    const contents = loser.get(path)
+    if (contents === undefined) delete loserBase[path]
+    else loserBase[path] = hashContents(contents)
+    if (winner.has(path)) delete winnerBase[path]
   }
   return next
 }
@@ -202,6 +209,7 @@ interface ManifestMachine {
   stScanMs?: unknown
   controller?: unknown
   stDialect?: unknown
+  module?: unknown
   simHz?: unknown
   packages?: unknown
 }
@@ -215,6 +223,11 @@ function parseManifest(text: string | undefined): ManifestMachine | null {
     // an unreadable manifest is unknown, and every caller then takes the cautious path
     return null
   }
+}
+
+/** A path as a manifest spells it, in the form the folder walk gives: forward slashes, no leading `./`. */
+function manifestPath(p: unknown): string {
+  return String(p).replace(/\\/g, '/').replace(/^\.\//, '')
 }
 
 /**
@@ -231,12 +244,14 @@ export function sceneUntouched(taken: readonly string[], manifestBefore: string 
   if (taken.some((p) => p.startsWith('parts/') || p.startsWith(`${PROGRAM_DIR}/`))) return false
   const after = parseManifest(manifestAfter)
   if (!after || after.scene === undefined) return false
-  if (taken.includes(String(after.scene)) || (after.stProgram !== undefined && taken.includes(String(after.stProgram)))) return false
+  // the loader reads these paths normalized, so `./scene.json` names the walked `scene.json`
+  const machineFiles = [after.scene, ...(after.stProgram !== undefined ? [after.stProgram] : []), ...(Array.isArray(after.program) ? after.program : [])]
+  if (machineFiles.some((p) => taken.includes(manifestPath(p)))) return false
   if (!taken.includes(PROJECT_MANIFEST)) return true
   const before = parseManifest(manifestBefore)
   if (!before) return false
   const shape = (e: ManifestMachine): string =>
-    JSON.stringify([e.scene, e.program ?? null, e.stProgram ?? null, e.stScanMs ?? null, e.controller ?? null, e.stDialect ?? null, e.simHz ?? null, e.packages ?? []])
+    JSON.stringify([e.scene, e.program ?? null, e.stProgram ?? null, e.stScanMs ?? null, e.controller ?? null, e.stDialect ?? null, e.module ?? null, e.simHz ?? null, e.packages ?? []])
   return shape(before) === shape(after)
 }
 
@@ -247,7 +262,7 @@ function layoutPathsOf(files: readonly ProjectFolderFile[]): { program: string[]
   const m = parseManifest(typeof text === 'string' ? text : undefined)
   // a folder listing scenes is split before it is synced (editor/project/projectSplit.ts)
   if (!m || m.scenes !== undefined) return null
-  const norm = (p: unknown): string => String(p).replace(/\\/g, '/').replace(/^\.\//, '')
+  const norm = manifestPath
   const program = Array.isArray(m.program) ? m.program.map(norm) : typeof m.stProgram === 'string' ? [norm(m.stProgram)] : []
   return { program, tests: Array.isArray(m.tests) ? m.tests.map(norm) : [] }
 }

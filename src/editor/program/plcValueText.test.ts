@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { declaredTypeSets, typeOfKey } from './plcValueText'
+import { declaredTypeSets, formatPlcValue, typeOfKey } from './plcValueText'
 
 const SOURCE = `TYPE MotorData : STRUCT
   Running : BOOL;
@@ -25,6 +25,17 @@ Speed := 1;
 END_PROGRAM
 `
 
+describe('formatPlcValue', () => {
+  it('shows a STRING in single quotes and a WSTRING in double quotes', () => {
+    expect(formatPlcValue('abc', 'STRING')).toBe("'abc'")
+    expect(formatPlcValue('abc', 'STRING[20]')).toBe("'abc'")
+    expect(formatPlcValue('abc', 'WSTRING')).toBe('"abc"')
+    expect(formatPlcValue('', 'WSTRING[20]')).toBe('""')
+    expect(formatPlcValue('abcdef', 'WSTRING', 3)).toBe('"abc..."')
+    expect(formatPlcValue('abc')).toBe("'abc'")
+  })
+})
+
 describe('typeOfKey', () => {
   const types = declaredTypeSets(SOURCE)
 
@@ -46,5 +57,14 @@ describe('typeOfKey', () => {
     // a structure's member is not the variable of the same name elsewhere
     expect(typeOfKey(types, 'Motor.Count')).toBeUndefined()
     expect(typeOfKey(types, 'Nope')).toBeUndefined()
+  })
+})
+
+describe('formatPlcValue', () => {
+  it('shows a 64-bit integer past 2^53 as the number it is, where a STRING is quoted', () => {
+    expect(formatPlcValue('18446744073709551615', 'ULINT')).toBe('18446744073709551615')
+    expect(formatPlcValue('-9223372036854775808', 'LINT')).toBe('-9223372036854775808')
+    expect(formatPlcValue(42, 'LINT')).toBe('42')
+    expect(formatPlcValue('18446744073709551615', 'STRING')).toBe("'18446744073709551615'")
   })
 })

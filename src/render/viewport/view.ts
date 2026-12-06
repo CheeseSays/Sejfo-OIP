@@ -72,6 +72,7 @@ import type { GpuTextureAuditResult } from './gpuTextureAudit'
 import { TransformGizmo } from './gizmo'
 import { ResizeHandles } from './handles'
 import { RigGizmoOverlay } from './rigGizmoOverlay'
+import { GripAreaOverlay, type GripAreaView } from './gripAreaOverlay'
 import { OrbitGizmo } from './orbitGizmo'
 import * as robotGizmoDrag from './robotGizmoDrag'
 import type { RobotDrag } from './robotGizmoDrag'
@@ -84,6 +85,7 @@ import type { OutlineMaskMergeSurface } from './outlineMaskMerge'
 import { ViewXR } from './xr'
 import { renderQuality, createAdaptiveQuality } from '../quality'
 import { HitchCounter } from './frameHitch'
+import { FrameMeter } from './frameMeter'
 import type { AdaptiveQuality } from '../quality'
 import type { PartVisual } from '../parts/registry'
 import { advanceAnimClock, animClockValue } from '../parts/animClock'
@@ -188,6 +190,8 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
   readonly handles = new ResizeHandles()
   /** internal - the robot pose gizmo's drawing, for viewport modules (robotGizmoDrag.ts) */
   readonly rigGizmoOverlay = new RigGizmoOverlay()
+  /** internal - the grip area of the rig node selected in the Part Editor, drawn (gripAreaOverlay.ts) */
+  readonly gripArea = new GripAreaOverlay()
   /** internal - for viewport modules */
   readonly entries = new Map<string, Entry>()
   readonly seen = new Set<string>()
@@ -341,7 +345,8 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
   // (RenderStats.cpuTotalMs says why the EMA alone can't give a frame rate or a load)
   private cpuMsTotal = 0
   private framesTotal = 0
-  private gpuMsEma = 0 // WebGPU only: EMA of render-pass GPU time from timestamp queries; stays 0 on WebGL
+  // GPU ms per frame (WebGPU timestamps; empty on WebGL) and the display's refresh interval
+  private readonly frameMeter = new FrameMeter()
   // hitch detection (frameHitch.ts): a rolling median baseline. A running-minimum estimate
   // would count a 120 Hz panel's fast frames as evidence that the app's own healthy 60 fps
   // cadence was janking
@@ -561,10 +566,13 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
       sensorBeamGroup,
       this.backdropGroup,
       this.boxes.group,
+      this.boxes.glass,
       this.boxes.dressing.group,
       this.gizmo.root,
       this.handles.root,
       this.rigGizmoOverlay.root,
+      this.gripArea.root,
+      this.gripArea.heldRoot,
       this.overlays.rulerGroup,
       this.walk.presenceGroup,
     )
@@ -813,6 +821,31 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     this.refreshOutline()
   }
 
+  /** Author mode: draw one rig node's grip area (its pickup volume, in the node's frame) over the part; null clears. */
+  setGripArea(area: GripAreaView | null): void {
+    // the overlay enters or leaves collectOverlays with no syncScene, as the flow arrows' toggle does: without the
+    // epoch bump the overlay pass would replay its cached list
+    if (this.gripArea.set(area)) notifyBundleStructureChanged()
+  }
+
+  /** Author mode: whether grip areas are drawn at all (the node Inspector's Show area). */
+  setGripAreaShown(on: boolean): void {
+    if (this.gripArea.setEnabled(on)) notifyBundleStructureChanged()
+  }
+
+  get gripAreaShown(): boolean {
+    return this.gripArea.enabled
+  }
+
+  /** lay the shown grip area out on its node, after the matrix walk */
+  private layoutGripArea(): void {
+    const area = this.gripArea.target
+    if (!area) return
+    const entry = this.entries.get(area.partId)
+    const g = entry ? findLinkGroup(entry.visual.object, area.linkName) : null
+    this.gripArea.layout(g ? g.matrixWorld : null)
+  }
+
   /**
    * Re-apply every placed instance of a package after its geometry/assets changed in the registry - author-mode
    * geometry edits, or desktop hot-reload. The visual's geomSignature now reflects the new geometry, so update()
@@ -820,6 +853,8 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
    */
   refreshPackage(id: string): void {
     this.beamProbeDirty = true // a package edit can move/resize beam links or cargo bounds
+    // the part a selected gripper is made for is drawn from its package too (gripAreaOverlay.ts)
+    if (this.gripArea.refreshPackage(id)) notifyBundleStructureChanged()
     // revoke the kind's pipeline warmth: the edited/hot-reloaded geometry+materials may need new
     // pipelines, so the next add of this kind goes back through the warm-hold instead of drawing cold
     this.warm.kindWarm.delete(`part:${id}`)
@@ -837,6 +872,11 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     }
     // a rebuilt host replaced its link groups, so the tools riding them are re-seated before the pool bakes
     rehomeMounts(this)
+    // A cargo part with its own body draws through the cargo batch, from visuals the batch keeps: they take the
+    // edited package too. A stopped scene sends no new cargo frame, so the idle one is built again against the
+    // package, which redraws those bodies. Only when the batch holds a shape of it: this runs once per package of
+    // a library being adopted.
+    if (this.boxes.refreshPackage(id)) this.applyIdleCargoFrame()
     // the rebuild swapped in fresh hardware meshes; re-pool so stale (disposed) sources aren't left baked
     this.poolRebuild()
     // force: selection/rig/structure are unchanged, but the rebuilt link meshes the rig-highlight
@@ -1206,8 +1246,9 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     if (!running) {
       this.boxes.clear()
       this.applyIdleCargoFrame()
-      this.resetRunPoses()
-    }
+      if (this.routing.ranSinceStop) this.resetRunPoses()
+      this.routing.ranSinceStop = false
+    } else this.routing.ranSinceStop = true
   }
 
   /**
@@ -1568,7 +1609,7 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
 
   beginResizeDrag(handle: ResizeHandle, clientX: number, clientY: number): void {
     this.setPointerRay(clientX, clientY)
-    this.handles.beginDrag(handle)
+    this.handles.beginDrag(handle, this.raycaster.ray)
   }
 
   resizeDragExtent(clientX: number, clientY: number): number | null {
@@ -1652,6 +1693,7 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
   }
 
   private onNavAbortDown = (e: PointerEvent): void => {
+    this.nav.navPointer = { id: e.pointerId, type: e.pointerType }
     if (e.button === 2 && this.nav.navigating && !this.nav.navCancelled) {
       this.cancelNavigation()
       e.preventDefault()
@@ -1663,7 +1705,21 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     this.nav.altHeld = e.altKey // orbit snapping follows Alt pressed or released mid-drag
     if (this.nav.navigating && !this.nav.navCancelled && (e.buttons & 2) !== 0) {
       this.cancelNavigation()
+    } else if (this.nav.navigating && e.buttons === 0) {
+      this.endLostNavigation()
     }
+  }
+
+  /**
+   * An orbit or pan drag whose release never arrived (Alt-Tab mid-drag takes the pointerup with it): OrbitControls
+   * still holds the pointer, so the camera went on turning as the mouse hovered and the next press was ignored. Hand
+   * it the release it missed, on the document where it listens. Its end event then runs onNavEnd as usual, which
+   * also re-enables the controls after a right-click cancel. The camera stays where the drag left it.
+   */
+  private endLostNavigation(): void {
+    const p = this.nav.navPointer
+    if (!p) return
+    this.renderer.domElement.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { pointerId: p.id, pointerType: p.type, bubbles: true }))
   }
 
   private onNavAbortKey = (e: KeyboardEvent): void => {
@@ -1730,6 +1786,10 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     const p = this.camera.position
     const t = this.controls.target
     return { px: p.x, py: p.y, pz: p.z, tx: t.x, ty: t.y, tz: t.z }
+  }
+
+  restingPose(): { px: number; py: number; pz: number; tx: number; ty: number; tz: number } {
+    return viewCamera.restingPose(this)
   }
 
   lookPose(): { px: number; py: number; pz: number; tx: number; ty: number; tz: number } {
@@ -1908,9 +1968,11 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
       cpuMs: this.cpuMsEma,
       cpuTotalMs: this.cpuMsTotal,
       frames: this.framesTotal,
-      // 0 means "no resolved sample yet" (first frames) - report null until real data exists,
-      // so the overlay never renders a misleading 0.00 gpu line
-      gpuMs: backend === 'WebGPU' && this.gpuMsEma > 0 ? this.gpuMsEma : null,
+      // null until a frame has been resolved, so the overlay never shows a misleading 0.00
+      gpuMs: this.frameMeter.gpu.frames > 0 ? this.frameMeter.gpu.ema : null,
+      gpuTotalMs: this.frameMeter.gpu.frames > 0 ? this.frameMeter.gpu.totalMs : null,
+      gpuFrames: this.frameMeter.gpu.frames,
+      refreshMs: this.frameMeter.refresh.intervalMs,
       missedFrames: this.hitchCounter.missed,
       backend,
       matrixLiveParts: this.matrices.matrixLiveParts,
@@ -1956,6 +2018,7 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     this.gizmo.dispose()
     this.handles.dispose()
     this.rigGizmoOverlay.dispose()
+    this.gripArea.dispose()
     for (const entry of this.entries.values()) {
       entry.visual.dispose()
       if (entry.proxy) disposeCollisionProxy(entry.proxy)
@@ -2021,31 +2084,31 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
   private readonly tick = (now: number): void => {
     const synthetic = this.lastTime === null // first frame / resetFrameClock: dt is a placeholder, not a real interval
     const dt = this.lastTime === null ? 1 / 60 : Math.min((now - this.lastTime) / 1000, 0.1)
-    this.lastTime = now
     if (!synthetic) {
       this.hitchCounter.push(dt)
+      this.frameMeter.refresh.push(now - this.lastTime!)
     }
+    this.lastTime = now
     const cpuStart = performance.now()
     this.tickBody(dt)
     const cpuMs = performance.now() - cpuStart
     this.cpuMsEma = this.cpuMsEma === 0 ? cpuMs : this.cpuMsEma + 0.1 * (cpuMs - this.cpuMsEma)
     this.cpuMsTotal += cpuMs
     this.framesTotal++
-    // GPU frame time (WebGPU only): the backend wrote per-pass timestamps this frame
-    // (trackTimestamp, createRenderer.ts). Resolving is async and completes a frame or two later,
-    // which is fine for an EMA. The pool self-guards against overlapping resolves. WebGL's classic
-    // renderer has no equivalent, so gpuMsEma stays 0 and getStats reports null.
+    // GPU frame time (WebGPU only): the backend wrote per-pass timestamps this frame (trackTimestamp,
+    // createRenderer.ts). They resolve a frame or two later in batches, and each resolved frame is counted
+    // once (frameMeter.ts says why the resolve's return value isn't used). A device without the
+    // timestamp-query feature has no render pool, and WebGL's classic renderer has none at all: the gpu
+    // stats stay empty and the overlay shows "-".
     if (!(this.renderer instanceof WebGLRenderer) && !this.disposed) {
       const gpu = this.renderer
       void gpu
         .resolveTimestampsAsync()
-        .then((ms) => {
-          const val = typeof ms === 'number' && Number.isFinite(ms) ? ms : (gpu.info.render as { timestamp?: number }).timestamp
-          if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
-            this.gpuMsEma = this.gpuMsEma === 0 ? val : this.gpuMsEma + 0.1 * (val - this.gpuMsEma)
-          }
+        .then(() => {
+          const pool = (gpu.backend as unknown as { timestampQueryPool?: { render?: { timestamps?: Map<string, number> } } }).timestampQueryPool?.render
+          if (pool?.timestamps) this.frameMeter.gpu.collect(pool.timestamps)
         })
-        .catch(() => {}) // timestamp-query unavailable (feature absent) - HUD just shows no gpu line
+        .catch(() => {})
     }
   }
 
@@ -2237,10 +2300,13 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
     // rewrite the flow-arrow instance buffers if any arrow shape/pose/visibility moved this
     // frame (syncFlowArrow / the toggle); a parked frame is a boolean check
     this.flowArrowBank.flush()
+    // a model that loaded into a cargo shape draws now, though a stopped or paused scene sends no new cargo frame
+    this.boxes.refreshLoadedShapes()
     // late-arriving children (GLB links, roller/chain lanes) join the pool once their burst settles
     this.poolRebuildOnStructureSettled()
     // the owned world-matrix walk: after every mutator above, before the bundle patch + render
     this.updateWorldMatrices()
+    this.layoutGripArea()
     // palette-merged mask: after the matrix walk (it reads the selected meshes' fresh
     // matrixWorld), before the outline draws it. Re-bakes only when the merged set went stale.
     this.maskMerge?.tick()
@@ -2332,6 +2398,7 @@ export class RenderView implements IRenderView, IRenderViewTestSurface {
   // Alt+Tab away loses Alt's keyup: drop it so the next orbit doesn't snap
   private readonly onWindowBlur = (): void => {
     this.nav.altHeld = false
+    if (this.nav.navigating) this.endLostNavigation()
   }
 
   /** Dynamic-resolution hook: re-point the renderer + composer at a new pixel ratio, clamped to the

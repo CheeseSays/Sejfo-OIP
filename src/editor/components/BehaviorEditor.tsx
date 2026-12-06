@@ -9,7 +9,7 @@
 // Lazy-loaded (React.lazy from the Inspector) so Monaco + its TS worker stay out of the main editor bundle and
 // only download when someone actually opens the editor.
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import * as monaco from 'monaco-editor'
 // monaco 0.54+ ships an exports map that rewrites every subpath as ./* -> ./esm/vs/*.js, so
@@ -23,7 +23,7 @@ import partSdkIndexDts from '../../../packages/part-sdk/index.d.ts?raw'
 import partSdkGlobalDts from '../../../packages/part-sdk/global.d.ts?raw'
 import partSdkManifestDts from '../../../packages/part-sdk/manifest.d.ts?raw'
 import { getPackage } from '../../core/parts/partRegistry'
-import { getRoomCodeGate, peersEditingPart, setLocalEditingPart, subscribePeers, type RemotePeer } from '../../collab/session'
+import { peersEditingPart, setLocalEditingPart, subscribePeers, type RemotePeer } from '../../collab/session'
 import type { PartDiagnostic } from '../../sim/validatePart'
 import type { EditorController } from '../controller'
 import { CloseIcon } from './toolbarIcons'
@@ -40,8 +40,6 @@ const M = defineMessages('behaviorEditor', {
   dialogLabel: 'Edit behavior',
   title: 'Behavior:',
   close: 'Close',
-  codeHeld:
-    "This part's code comes from someone else in this shared project and is blocked on your computer, so this shows the stand-in it runs instead. Allow its part code to see and edit the real script.",
   othersEditingReadOnly: {
     one: '{names} is editing this part (opened read-only).',
     other: '{names} are editing this part (opened read-only).',
@@ -93,7 +91,6 @@ interface Props {
   onClose: () => void
 }
 
-const noSubscribe = (): (() => void) => () => {}
 
 /**
  * Modal Monaco editor for a custom part's behavior script. Live-validates while typing (squiggles + a problem
@@ -116,12 +113,6 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
   const [othersEditing, setOthersEditing] = useState<RemotePeer[]>(() => peersEditingPart(packageId))
   const [readOnly, setReadOnly] = useState<boolean>(() => peersEditingPart(packageId).length > 0)
   const claimedRef = useRef(false)
-  // A part whose room code is held back here (collab/codeTrust.ts) carries a stand-in script, not its author's:
-  // editing it would be editing the wrong code, so it opens read-only until the user allows the room's code, and
-  // the editor reloads with the real script the moment they do.
-  const gate = getRoomCodeGate()
-  const codeHeld = useSyncExternalStore(gate?.subscribe ?? noSubscribe, () => gate?.isHeld(packageId) ?? false)
-  const locked = readOnly || codeHeld
   const pkg = getPackage(packageId)
   const pkgName = pkg?.name ?? packageId
 
@@ -159,7 +150,7 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
       tabSize: 2,
       scrollBeyondLastLine: false,
       renderWhitespace: 'none',
-      readOnly: locked,
+      readOnly,
     })
     editorRef.current = editor
 
@@ -179,9 +170,8 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
       model.dispose()
       editorRef.current = null
     }
-    // packageId is the identity of the part being edited; controller is stable for the session. codeHeld flips
-    // once, when the room's code is allowed, and the model must then show the real script instead of the stand-in.
-  }, [packageId, codeHeld])
+    // packageId is the identity of the part being edited; controller is stable for the session.
+  }, [packageId])
 
   // Soft lock over awareness. Claim the part whenever nobody else holds it (on open, or when the
   // current holder leaves - presence is ephemeral, so a disconnect releases it), and release on close.
@@ -215,8 +205,8 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
 
   // Keep Monaco's editability in sync with the lock (e.g. after "Take over").
   useEffect(() => {
-    editorRef.current?.updateOptions({ readOnly: locked })
-  }, [locked])
+    editorRef.current?.updateOptions({ readOnly })
+  }, [readOnly])
 
   // Grab the lock even though a peer holds it (soft, not enforced): both then see the warn banner.
   const takeOver = (): void => {
@@ -227,7 +217,7 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
 
   // Commit the script to the live package (registerPackage → instances pick it up on the next sim run).
   const apply = (): boolean => {
-    if (locked) return false
+    if (readOnly) return false
     const model = editorRef.current?.getModel()
     if (!model) return false
     const d = controller?.editBehavior(packageId, model.getValue()) ?? []
@@ -253,14 +243,39 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
   // Close, but never silently drop an edit that hasn't been applied: the backdrop is one stray click away.
   const requestClose = (): void => {
     const current = editorRef.current?.getModel()?.getValue()
-    if (!locked && current !== undefined && current !== appliedRef.current && !window.confirm(t(M.confirmClose))) return
+    if (!readOnly && current !== undefined && current !== appliedRef.current && !window.confirm(t(M.confirmClose))) return
     onClose()
   }
+  const requestCloseRef = useRef(requestClose)
+  useEffect(() => {
+    requestCloseRef.current = requestClose
+  })
+  const dialogRef = useRef<HTMLDivElement>(null)
 
+  // Escape closes the dialog. Inside it, the dialog's onKeyDown below hears the key after Monaco, which handles it
+  // first when it has a use for it (the suggest list, the find widget, a selection) and stops it there. With focus
+  // outside the dialog, this capture listener takes the key ahead of the editor controller, which would otherwise
+  // read it as "clear the selection" behind the dialog.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' || dialogRef.current?.contains(e.target as Node)) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (!e.repeat) requestCloseRef.current()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+  const onDialogKeyDown = (e: ReactKeyboardEvent): void => {
+    if (e.key !== 'Escape' || e.defaultPrevented) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!e.repeat) requestClose()
+  }
 
   return createPortal(
     <div className="behavior-backdrop" onClick={requestClose}>
-      <div className="behavior-dialog" role="dialog" aria-label={t(M.dialogLabel)} onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} className="behavior-dialog" role="dialog" aria-label={t(M.dialogLabel)} onClick={(e) => e.stopPropagation()} onKeyDown={onDialogKeyDown}>
         <div className="behavior-head">
           <h2>
             {t(M.title)} <span className="behavior-pkg">{pkgName}</span>
@@ -269,11 +284,6 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
             <CloseIcon />
           </button>
         </div>
-        {codeHeld && (
-          <div className="behavior-lock behavior-lock-warn" data-testid="behavior-code-held">
-            <span>{t(M.codeHeld)}</span>
-          </div>
-        )}
         {othersEditing.length > 0 && (
           <div className={`behavior-lock${readOnly ? '' : ' behavior-lock-warn'}`}>
             {readOnly ? (
@@ -323,7 +333,7 @@ export default function BehaviorEditor({ packageId, controller, onClose }: Props
           <div className="behavior-actions">
             {/* Apply is all there is: the edit lands in the project's parts, which are stored with the project (on the
                 desktop in its folder, by the folder sync) - nothing separate to save */}
-            <button className="behavior-btn behavior-btn-primary" onClick={apply} disabled={!controller || locked}>
+            <button className="behavior-btn behavior-btn-primary" onClick={apply} disabled={!controller || readOnly}>
               {t(M.apply)}
             </button>
           </div>

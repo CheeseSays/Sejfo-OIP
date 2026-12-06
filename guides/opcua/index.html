@@ -14,6 +14,56 @@
     <meta name="keywords" content="OPC UA, SCADA, HMI, OPC UA server, simulator, virtual commissioning, IEC 61131-3" />
     <link rel="canonical" href="https://www.openindustryproject.org/guides/opcua/" />
 
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "TechArticle",
+          "@id": "https://www.openindustryproject.org/guides/opcua/#article",
+          "headline": "Connecting a SCADA or HMI over OPC UA",
+          "description": "Step by step: publish the simulated PLC program's variables on an OPC UA server from the desktop app, and run the line from your SCADA, HMI or OPC UA client.",
+          "url": "https://www.openindustryproject.org/guides/opcua/",
+          "mainEntityOfPage": "https://www.openindustryproject.org/guides/opcua/",
+          "image": "https://www.openindustryproject.org/og-image.jpg",
+          "isPartOf": {
+            "@id": "https://www.openindustryproject.org/#website"
+          },
+          "author": {
+            "@id": "https://www.openindustryproject.org/#org"
+          },
+          "publisher": {
+            "@id": "https://www.openindustryproject.org/#org"
+          },
+          "inLanguage": "en"
+        },
+        {
+          "@type": "BreadcrumbList",
+          "itemListElement": [
+            {
+              "@type": "ListItem",
+              "position": 1,
+              "name": "Home",
+              "item": "https://www.openindustryproject.org/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 2,
+              "name": "Guides",
+              "item": "https://www.openindustryproject.org/guides/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 3,
+              "name": "Connecting a SCADA or HMI over OPC UA",
+              "item": "https://www.openindustryproject.org/guides/opcua/"
+            }
+          ]
+        }
+      ]
+    }
+    </script>
+
     <meta property="og:type" content="article" />
     <meta property="og:site_name" content="Open Industry Project" />
     <meta property="og:title" content="Connect a SCADA over OPC UA | Open Industry Project" />
@@ -30,6 +80,7 @@
     <link rel="preload" href="/fonts/plex-sans-600.woff2" as="font" type="font/woff2" crossorigin />
 
     <link rel="stylesheet" href="/src/site/site.css" />
+    <script type="module" src="/src/site/copyCode.js"></script>
   </head>
 
   <body class="doc">
@@ -39,7 +90,7 @@
         <a class="nav-logo" href="/" aria-label="Open Industry Project home"><img src="/oip-logo.svg" alt="Open Industry Project" /></a>
         <nav class="nav-links" aria-label="Site">
           <a href="/plc/">PLC reference</a>
-          <a href="/guides/">Connection guides</a>
+          <a href="/guides/">Guides</a>
           <a href="https://github.com/Open-Industry-Project/Open-Industry-Project" target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>
         <a class="btn btn-sm" href="/app/">Open the editor</a>
@@ -118,7 +169,7 @@
         <p>
           Open the PLC panel, replace whatever is in its code editor with this, and check the panel reports no errors:
         </p>
-        <pre class="code" translate="no"><code>PROGRAM Main
+        <pre class="code" translate="no" data-copy><code>PROGRAM Main
 VAR
   Start : BOOL;
   Eye : BOOL;
@@ -138,7 +189,7 @@ END_PROGRAM</code></pre>
     <section class="section" id="serve">
       <div class="wrap">
         <h2>3. Start the OPC UA server</h2>
-        <p>Open <span class="ui">Simulation &gt; PLC Controllers…</span> (or double-click the Controller node at the top of the PLC panel's organizer). Leave <span class="ui">Runs on</span> at <b>This simulator</b>, and in the <span class="ui">OPC UA server</span> section:</p>
+        <p>Open <span class="ui">Simulation &gt; Controller Properties…</span> (or double-click the Controller node at the top of the PLC panel's organizer). Leave <span class="ui">Runs on</span> at <b>This simulator</b>, and in the <span class="ui">OPC UA server</span> section:</p>
         <ol class="steps">
           <li>Tick <span class="ui">Publish the program's variables</span>. The server starts at once; you do not need to press Play.</li>
           <li><span class="ui">Port</span>: <b>4843</b> is the default. OPC UA's standard port, 4840, is often taken by a discovery server that other OPC software installs.</li>
@@ -191,6 +242,7 @@ END_PROGRAM</code></pre>
           <li>A NodeId is the variable's name, so a tag you set up keeps working across runs, program edits and machines. The program's folders follow its dots, so a timer's outputs sit in a folder named after the timer.</li>
           <li>What an operator could change is writable, like a Start button or a setpoint. A variable a part feeds (the sensor), a constant and a timer's outputs are read only, and a write to one is refused with <code>BadNotWritable</code>.</li>
           <li>Types follow the declarations. BOOL is Boolean, INT is Int16, DINT is Int32, REAL is Float, LREAL is Double, STRING is String, and a TIME is a Double of milliseconds.</li>
+          <li>An array is one node holding every element, which a client reads and writes whole or by index range. An index range counts from 0, so index 0 of an array declared <code>ARRAY[1..8]</code> is its first element. An array of up to 512 elements also has a node per element under it, named by the program's own index, such as <code>ns=1;s=Main.Enable[3]</code>. A structure's fields are variables in a folder named after it.</li>
         </ul>
         <p>
           Subscribe to <code>Eye</code> and <code>Run</code>. Back in the simulator, the status line now names your client:
@@ -279,7 +331,7 @@ END_PROGRAM</code></pre>
             <ul>
               <li><a href="/guides/modbus/">Guide: connect a real PLC over Modbus TCP</a></li>
               <li><a href="/guides/plc-server/">Guide: connect a PLC that serves its I/O</a></li>
-              <li><a href="/guides/">All connection guides</a></li>
+              <li><a href="/guides/">All guides</a></li>
               <li><a href="/guides/reference/">Reference: defaults, address rules, timings</a></li>
               <li><a href="/plc/">PLC language reference</a></li>
               <li><a href="/app/?scene=demo">See a PLC-driven line run</a></li>

@@ -199,18 +199,14 @@ describe('chain transfer pop-up physically lifts + diverts cargo', () => {
   // the track snap seats it below the bed and cargo rides the rollers alone until the pop-up takes it. This pins
   // that the recess works; the declaration itself is guarded in editor/parts/bundledPackageData.test.ts.
   //
-  // Seated flush, what holds the case back depends on the step rate, measured with the deck 0 to 5 mm proud of the
-  // rollers and 2 to 10 mm below them:
-  //   - below the rollers by 2 mm or more: the case rides through at every rate (3.9 m);
-  //   - proud by 2 mm or more: it catches on the deck's leading edge at every rate (0.5-0.7 m);
-  //   - exactly flush: at 60 Hz it catches on the leading edge (0.8 m), never reaching the deck; at 90 Hz it gets
-  //     onto the deck and is braked there (1.2 m); at 120 and 240 Hz it rides over with almost no drag (3.7-3.9 m).
-  // A real case on a stopped surface flush with the driven one would be dragged back while it crossed, so none of
-  // the flush results is the friction the stopped deck should give. A static coplanar seam (a running roller bed
-  // butted to a stopped one) behaves at every rate: the case crosses and friction stops it 0.1-0.2 m on. So the
-  // flush half below holds at the default 60 Hz, by the edge catch, and is a control for the recess, not a claim
-  // about flush seating.
-  it('a lowered transfer resting in a running roller bed lets cargo pass; seated flush it holds it back', () => {
+  // Measured at 60 Hz with the idle deck at several heights against the rollers:
+  //   - below the rollers, flush with them, or up to 2 mm proud: the case rides through (3.9 m). A deck within the
+  //     contact slop of the rollers shares the case's weight with them by area, and the running rollers hold the
+  //     case at their speed against the stopped deck's drag;
+  //   - proud by 5 mm: the case catches on the deck's leading edge and stops (0.9 m).
+  // So the proud half below is the control: a transfer that stands above the bed stops the line, which is what the
+  // recess rules out.
+  it('a lowered transfer resting in a running roller bed lets cargo pass; standing proud of it holds it back', () => {
     const DROP = 0.03 // snap.track.targetLocalY, as a positive depth
     /** how far the box travels along the bed in 4 s with a lowered, idle transfer seated at `chainY` */
     function travel(chainY: number): number {
@@ -225,9 +221,9 @@ describe('chain transfer pop-up physically lifts + diverts cargo', () => {
       return dx
     }
     const recessed = travel(0.75 - DROP)
-    const flush = travel(0.75)
+    const proud = travel(0.75 + 0.005)
     expect(recessed).toBeGreaterThan(1.65) // clears the whole 1.65 m deck and keeps going (measured 3.89 m)
-    expect(flush).toBeLessThan(recessed - 2) // flush at 60 Hz: caught on the deck's leading edge (measured 0.79 m)
+    expect(proud).toBeLessThan(recessed - 2) // 5 mm proud: caught on the deck's leading edge (measured 0.88 m)
   })
 
   it('a raised transfer diverts the box 90° off the line, along −Z (the kinematic deck still conveys)', () => {
@@ -301,11 +297,10 @@ describe('roller side-guard neighbour opening', () => {
 describe('belt-to-belt boundary', () => {
   it('rides across two butted belts without popping up', SLOW, () => {
     // Two 4 m belts butted at their drum edges (centres length + 2*pulley = 4.5
-    // apart, seam at x = 0, top at y = 0.75). The sim merges their decks into one
-    // compound body (computeDeckClusters), so enhanced internal edge removal spans
-    // the seam and cargo rides across it flat, instead of ramming the downstream
-    // belt's leading edge and popping up (as it does when the two are separate
-    // bodies). The box is yawed and dropped (not placed flush) so it meets the
+    // apart, seam at x = 0, top at y = 0.75). Each belt's deck is a body of its own,
+    // and the contact listener's seam-edge gate drops the contact the box's corner
+    // makes with the downstream belt's leading edge, so cargo rides across flat
+    // instead of popping up. The box is yawed and dropped (not placed flush) so it meets the
     // seam corner-first after settling into the slop: the worst case for separate
     // bodies, which kick it up ~0.027 m at +0.86 m/s.
     const speed = 2.0
@@ -354,11 +349,10 @@ describe('belt-to-belt boundary', () => {
     world.dispose()
   })
 
-  it('merges and conveys flat across a rotated (90deg) butted pair', SLOW, () => {
+  it('conveys flat across a rotated (90deg) butted pair', SLOW, () => {
     // rotationY = 90deg: flow is world -Z (forwardXZ). The two belts butt along Z
-    // (centres 4.5 apart), seam at world z = -2.25. This exercises worldSub lifting
-    // each member's facets into world space for the merged compound - if the yaw
-    // transform or the world-space surface velocity were wrong, the box would
+    // (centres 4.5 apart), seam at world z = -2.25. If a deck's yaw
+    // or its world-space surface velocity were wrong, the box would
     // convey the wrong way or pop. It must flow -Z and ride flat across the seam.
     const speed = 2.0
     const ry = Math.PI / 2
@@ -1011,8 +1005,7 @@ describe('live editing (updateScene)', () => {
     world.dispose()
   })
 
-  it('editing one belt of a merged deck keeps every member conveying', SLOW, () => {
-    // the cluster owner attaches every member's behavior, and any member's edit rebuilds them all
+  it('editing one of two butted belts keeps both conveying', SLOW, () => {
     const count = (w: SimWorld): number => (w as unknown as { bus: { behaviors: unknown[] } }).bus.behaviors.length
     const pair = (upSpeed: number, downSpeed: number): SceneJSON => scene(belt('up', -2.25, 0.75, 0, 4, upSpeed), belt('down', 2.25, 0.75, 0, 4, downSpeed))
     const world = new SimWorld(Jolt, pair(0.5, 0.5))

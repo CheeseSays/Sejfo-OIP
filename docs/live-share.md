@@ -64,6 +64,36 @@ camera, so nothing is applied there. Someone followed while walking in pilot mod
 (`lookPose` in render/api.ts): pilot turns the camera and leaves the orbit target behind, so the target would point a
 follower the wrong way.
 
+### The view a link opens on
+
+A copied link carries the camera it was copied at (`cam`, [controller/linkCamera.ts](../src/editor/controller/linkCamera.ts)):
+position, look point, and whether it is orthographic. A visitor opens on it, over a camera remembered from an earlier
+visit to the room. It is read once, filed as the visitor's camera for the room, and taken off the address, so a reload
+reopens where the visitor left off. It is never in the room's document. A link copied from part focus carries none.
+Following still applies after it: a view link with the owner present eases to the owner's live view.
+
+### PLC values: Watch and displays
+
+The Watch panel ([components/plc/WatchPanel.tsx](../src/editor/components/plc/WatchPanel.tsx)) watches whichever
+controller runs: the program here, a PLC outside the app, or the run a tab follows. Its values are one image
+(`plcWatch`): the program's own variables, joined by what the links to outside PLCs carry under the scene's tag names,
+both what the parts send and what the PLC drives back ([controller/plcLinks.ts](../src/editor/controller/plcLinks.ts)
+`plcImage`). The same image feeds a note's counter, and it travels with a shared run, so a follower's Watch and notes read
+the runner's values, an outside PLC's included. Only a program running here is written or forced from Watch: an outside
+PLC runs real equipment, and a followed run is someone else's. With an outside PLC set up, the empty list offers Add all
+wired tags, each with the type its part's field declares.
+
+Watch is each person's own list, kept in their browser. What displays list beside the scene is the presenter's, one
+list for the project (`SceneJSON.display`, [core/scene/sceneDisplay.ts](../src/core/scene/sceneDisplay.ts)): saved,
+undoable, and in a shared project carried in the room's `meta` (`DISPLAY_META`). It is chosen where it shows: Share >
+For a display > Preview and edit opens one's own Present with the values panel open for editing
+([components/PresentValues.tsx](../src/editor/components/PresentValues.tsx)): a search over the tags wired to parts, the
+program's variables and an outside PLC's tags, a cross to take a value off, and a row dragged to reorder, each one undo
+step ([program/displayValues.ts](../src/editor/program/displayValues.ts)). A right-click Show on displays on a Watch row
+or a variable in the PLC panel hands one value over. Present lists the values live, from the image of the run it shows,
+each with its type. Gated by `verify-external-plc-electron.mjs` (an outside PLC's tags in Watch, read only, typed, and
+on a display), `verify-present.mjs` (choosing the list) and `verify-live-share.mjs` (a follower's Watch).
+
 ### Presenting
 
 View > Present shows only the scene, for a projector or a display
@@ -119,8 +149,11 @@ Sharing one of the user's projects keeps it their project, as a shared document 
 - On the desktop, a shared project's folder keeps following it, from the room
   ([projectFolderSync.ts](../src/editor/project/projectFolderSync.ts)): git, backups and agents see every change. It
   is one way while shared. A change made to the folder meanwhile is not loaded, because a load replaces the project
-  under the room rather than editing it: the sync waits, with a banner saying why, moving nothing, and when the project
-  stops being shared it takes the change, or asks about it, as it always does.
+  under the room rather than editing it: the sync waits, moving nothing in either direction, and a banner lists the
+  files and offers two ways out. Stop sharing, and the sync takes the change, or asks about it, as it always does. Or
+  overwrite them with the shared version (`overwriteHeldFolderChanges`), which asks with the list of files that would
+  be lost, and the folder follows the room again. A file the folder added that the project does not have is left in
+  place. One the project deleted is deleted from the folder too.
 
 Which projects are shared, and with which room, is this browser's record (`oip-web/shared-projects`). Closing a room
 cannot rest on the edit secret, since every editor holds it, so the browser that shares a project mints an owner token,

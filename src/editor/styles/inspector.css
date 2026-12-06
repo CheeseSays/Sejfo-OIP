@@ -60,6 +60,45 @@
   margin: 0 2px 6px;
 }
 
+/* the Part Editor's Assembly section (inspector/assembly.tsx): a product base's mode and its slots */
+.inspector-assembly {
+  margin: 12px 0 6px;
+}
+.inspector-assembly-title {
+  font-weight: 600;
+  margin: 0 2px 6px;
+}
+.inspector-assembly-subtitle {
+  font-weight: 600;
+  margin: 12px 2px 0;
+}
+/* one place: a card of its own, so six of them read as six things and not one long form */
+.inspector-assembly-slot {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  margin-top: 6px;
+  padding: 4px 6px 6px;
+}
+.inspector-assembly-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+/* the settings most parts leave alone, closed until wanted */
+.inspector-assembly-more {
+  margin-top: 4px;
+}
+.inspector-assembly-more > summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  margin: 0 2px 4px;
+}
+.inspector-assembly-foot {
+  margin-top: 8px;
+}
+
 .rig-error {
   color: light-dark(#ca4021, #f0907a);
 }
@@ -149,8 +188,8 @@
   text-overflow: ellipsis;
 }
 
-/* what can be done with the selection itself (a custom part's Open as Scene, Edit behavior, ...): icon buttons at
-   the band's right end, the same glyphs as the part's Scene dock row (inspector/header.tsx) */
+/* what can be done with the selection itself (a custom part's Open Part Editor, Edit Behavior, ...): icon buttons at
+   the band's right end (inspector/header.tsx, inspector/rig.tsx PartActions) */
 .inspector-head-actions {
   display: flex;
   flex: none;
@@ -177,7 +216,7 @@
   background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));
 }
 
-/* Open as Scene while the part is the open scene: pressed, and a click closes it */
+/* Open Part Editor while this part is open in it: pressed, and a click closes it */
 .inspector-head-action[aria-pressed='true'] {
   color: var(--accent);
   border-color: var(--line);
@@ -856,6 +895,15 @@
   color: var(--text-dim);
   font-size: 12px;
   cursor: pointer;
+}
+
+/* a row's buttons stay together at its right edge, whatever sits between them and the index */
+.array-elem-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
 }
 
 .array-elem-body {

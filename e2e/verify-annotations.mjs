@@ -102,17 +102,34 @@ async function checkCoverBoot(browser) {
       return { host, hosted: notes.filter((n) => n.parent === host).map((n) => n.id), other: parts.find((p) => p.type === 'part' && !holdsNote(p.id))?.id }
     })
     const all = await chipIds()
+    const home = await page.evaluate(() => window.__oip.view.cameraPose())
     await page.evaluate((id) => window.__oip.controller.openPartScene(id), other)
     await page.waitForTimeout(300)
     check('a part scene hides the notes outside it', other !== undefined && (await chipIds()) === '', `focused ${other}`)
-    await page.evaluate(() => window.__oip.store.exitPartFocus())
-    await page.evaluate((id) => window.__oip.controller.openPartScene(id), host)
+    // The next part opens in the same task, so the camera has not moved back yet. What it remembers to return to
+    // must still be the view before the first part, not the first part's close-up.
+    await page.evaluate((id) => {
+      window.__oip.store.exitPartFocus()
+      window.__oip.controller.openPartScene(id)
+    }, host)
     await page.waitForTimeout(300)
     const kept = await chipIds()
     check('...and keeps a note parented to the focused part', host !== undefined && hosted.every((id) => kept.split(',').includes(id)), `focused ${host}: ${kept}`)
     await page.evaluate(() => window.__oip.store.exitPartFocus())
-    await page.waitForTimeout(300)
-    check('...and leaving it brings every note back', (await chipIds()) === all, all)
+    // Wait for the camera to stop rather than for a time: the return is eased per frame, so a slow frame rate
+    // stretches it. A camera that stops anywhere but home fails the check below.
+    await page.waitForFunction(() => {
+      const { view } = window.__oip
+      const now = JSON.stringify(view.cameraPose())
+      const held = window.__lastPose === now && now === JSON.stringify(view.restingPose())
+      window.__lastPose = now
+      return held
+    }, null, { timeout: 30000, polling: 250 }).catch(() => {})
+    const back = await page.evaluate(() => window.__oip.view.cameraPose())
+    const off = Math.hypot(back.px - home.px, back.py - home.py, back.pz - home.pz, back.tx - home.tx, back.ty - home.ty, back.tz - home.tz)
+    check('...and leaving it returns the camera to where it was before the first part', off < 0.01, `off by ${off.toFixed(3)} m`)
+    const restored = await chipIds()
+    check('...and brings every note back', restored === all, `${restored} of ${all}`)
   } finally {
     await page.close()
   }
@@ -306,17 +323,25 @@ async function main() {
     })
     await page.waitForTimeout(400)
     const readout = () => page.evaluate(() => document.querySelector('.note-chip-value')?.textContent ?? null)
+    // A program is compiled and attached on a worker of its own, which takes longer on a busy machine than any short
+    // fixed wait. So wait for the value, and report how long it took; one that never comes fails the check.
+    const readoutBecomes = async (want) => {
+      const t0 = Date.now()
+      await page.waitForFunction((v) => document.querySelector('.note-chip-value')?.textContent === v, want, { timeout: 20000, polling: 50 }).catch(() => {})
+      const got = await readout()
+      return { ok: got === want, info: `${JSON.stringify(got)} after ${Date.now() - t0} ms` }
+    }
     check('a bound tag with nothing running reads BLANK, not 0', (await readout()) === '--', JSON.stringify(await readout()))
 
     await page.evaluate(() => window.__oip.controller.run())
     await page.waitForFunction(() => window.__oip.store.getState().running === true, { timeout: 15000 })
     await page.evaluate(() => window.__oip.controller.runProgram(['VAR_OUTPUT Rate : REAL; END_VAR', 'Rate := 17.25;'].join('\n')))
-    await page.waitForTimeout(1200)
-    check('a running program drives the note', (await readout()) === '17.3 /min', JSON.stringify(await readout()))
+    const driven = await readoutBecomes('17.3 /min')
+    check('a running program drives the note', driven.ok, driven.info)
 
     await page.evaluate(() => window.__oip.controller.runProgram(['VAR_OUTPUT Rate : REAL; END_VAR', 'Rate := 42.0;'].join('\n')))
-    await page.waitForTimeout(1200)
-    check('...and the readout tracks it live', (await readout()) === '42.0 /min', JSON.stringify(await readout()))
+    const tracked = await readoutBecomes('42.0 /min')
+    check('...and the readout tracks it live', tracked.ok, tracked.info)
 
     await page.evaluate(() => window.__oip.controller.stop())
     await page.waitForFunction(() => window.__oip.store.getState().running === false, { timeout: 10000 })

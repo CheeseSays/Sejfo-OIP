@@ -42,15 +42,14 @@ them.
 Custom parts contain JavaScript, which runs in an
 [SES](https://github.com/endojs/endo/tree/master/packages/ses) sandbox with no access to the
 page, storage or the network. A part can still use up memory until the tab crashes, and
-the sandbox can't protect against bugs in SES itself. If SES can't run, part code from
-collaboration rooms is held back until you allow it. See
+the sandbox can't protect against bugs in SES itself. If SES can't run, collaboration rooms
+don't open. See
 [docs/part-sandbox.md](docs/part-sandbox.md).
 
 ### Collaboration rooms share part code
 
-Everyone in a room gets every participant's part code. In a browser it runs sandboxed, and
-you can **Block** the room. In the desktop app, code from a room doesn't run until you
-allow the room.
+Everyone in a room gets every participant's part code. It runs sandboxed, in a
+browser and in the desktop app. Anyone with the edit link can add a part that freezes the page.
 
 ### Collaboration uses links instead of accounts
 

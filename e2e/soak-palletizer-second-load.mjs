@@ -98,7 +98,7 @@ async function main() {
         }
         note('palletFull', w.palletFull)
         note('PalletFeed', w.PalletFeed)
-        note('Step', w.Step)
+        note('ArmStep', w.ArmStep)
         note('layerIdx', w.layerIdx)
         note('turnedFirst', w.turnedFirst)
         if (w.palletFull === true && s.last.__pf !== true) { s.last.__pf = true; s.changes++ }
@@ -121,7 +121,7 @@ async function main() {
       }))
       if (st.simTime - last > 25) {
         last = st.simTime
-        console.log(`  sim ${st.simTime.toFixed(0)}s  loads=${st.changes} step=${st.w?.Step} layerIdx=${st.w?.layerIdx} turnedFirst=${st.w?.turnedFirst} deckPallets=${st.deckPallets}`)
+        console.log(`  sim ${st.simTime.toFixed(0)}s  loads=${st.changes} step=${st.w?.ArmStep} layerIdx=${st.w?.layerIdx} turnedFirst=${st.w?.turnedFirst} deckPallets=${st.deckPallets}`)
       }
       if (st.changes >= LOADS) break
     }
@@ -129,7 +129,7 @@ async function main() {
     const out = await page.evaluate(() => ({ events: window.__trace.events, simTime: window.__trace.simTime, changes: window.__trace.changes }))
     console.log(`\n--- trace (sim ${out.simTime.toFixed(0)}s, ${out.changes} loads closed out) ---`)
     for (const e of out.events) {
-      if (e.k === 'Step' && ![0, 100, 140, 150].includes(e.v)) continue
+      if (e.k === 'ArmStep' && ![0, 100, 140, 150].includes(e.v)) continue
       console.log(`  t=${String(e.t).padStart(6)}  ${e.k}=${String(e.v).padEnd(6)} layerIdx=${e.layerIdx} turnedFirst=${e.turnedFirst} rowTarget=${e.rowTarget} deckPallets=${e.deckPallets}`)
     }
 

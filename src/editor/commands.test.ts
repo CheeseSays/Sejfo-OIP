@@ -241,6 +241,16 @@ describe('why a command is greyed out', () => {
     }
   })
 
+  it('leaves the project while it runs, since leaving ends the run anyway, but not from a view-only link', () => {
+    for (const id of ['file.openDemo', 'file.openProject']) {
+      expect(getCommand(id)!.enabled!(ctx({ running: true })), id).toBe(true)
+      expect(getCommand(id)!.enabled!(ctx({ readOnly: true })), id).toBe(false)
+    }
+    expect(getCommand('file.copyRoom')!.enabled!(ctx({ running: true, collab: true }))).toBe(true)
+    // an edit is still not made under a run
+    expect(getCommand('file.importIoList')!.enabled!(ctx({ running: true }))).toBe(false)
+  })
+
   it('reports no reason for a command that is available', () => {
     setCommandCtx(usable)
     try {

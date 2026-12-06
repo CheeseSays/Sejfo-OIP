@@ -107,6 +107,39 @@ export interface RigGrip {
         bladeWidth: number;
         bladeThickness: number;
     };
+    /** The one part this gripper is made for ({@link RigGripTakes}). With it the gripper takes a single body of that
+     *  part and holds it at a set place, where without it it takes every body in its volume as it lies. */
+    takes?: RigGripTakes;
+}
+
+/**
+ * A gripper made for one part: fingers shaped to a housing, a cup placed for one board. When it closes it takes the
+ * nearest body of `part` in its volume, and no other cargo, and holds it at `at` / `rotation` in the link's frame:
+ * the body is moved there as it is taken, the way real jaws centre what they close on. So a piece picked a little
+ * off is put down where the gripper is, not off by the same amount.
+ *
+ * - `part`: the package id of the cargo part it takes.
+ * - `at`: where that part's centre is held, in the link's frame (m; a cargo part's origin is its centre). Absent =
+ *   the link's origin.
+ * - `rotation`: how the part is turned there, Euler XYZ in radians like a link's. Absent = as the link.
+ * - `reach`: the furthest the body's centre may be from `at` and still be taken (m). Absent = anywhere in the volume.
+ * - `maxTurn`: the most it may be turned from `rotation` and still be taken, in degrees. One number is the whole
+ *   turn, about any axis. Three are the turn about each of the held part's own X, Y and Z, so a part may be free
+ *   about one axis and held close about the others: a can standing on its Y is `[5, 180, 5]`. Absent = any way round.
+ * - `snap`: `false` holds the body as it lies instead of moving it to `at` / `rotation`, which then only say which
+ *   body is nearest and what the limits are measured from. Absent = moved.
+ *
+ * With neither limit the gripper takes whatever it finds of its part. With them it leaves a body that lies too far
+ * off, and `ctx.measured.grips` stays false, so a program can tell a bad presentation from a good one. A body that is
+ * part of a unit load is not taken: the gripper is made for the part on its own.
+ */
+export interface RigGripTakes {
+    part: string;
+    at?: Vec3Tuple;
+    rotation?: Vec3Tuple;
+    reach?: number;
+    maxTurn?: number | Vec3Tuple;
+    snap?: boolean;
 }
 
 /** A shape for a rig link: a primitive, a transform-only 'frame', or a 'mesh' that renders an embedded GLB.
@@ -553,7 +586,9 @@ export interface RigLink {
      *  it resolves false, the link is omitted entirely: no rendered mesh and no collision body (both, unlike the
      *  render-only `hidden`), so a part can drop an optional structural member from the Inspector, like the
      *  belt/curved conveyors' side-guard toggles (roller-conveyor `leftGuard`/`rightGuard`). Resolved with the
-     *  param default, so an unset default-true param keeps the link. A missing/non-boolean param reads as shown. */
+     *  param default, so an unset default-true param keeps the link. A missing/non-boolean param reads as shown.
+     *  `'param=value'` names an enum param instead: the link exists only while that param is `value` (a robot's own
+     *  hand, shown while its `tool` param is `'hand'`). */
     showParam?: string;
     /** This link runs on the named edge of the part's deck surface (a railing post array, rail, toe board or infill
      *  wall), so a neighbour that meets that edge and {@link SnapEdgeMount.opens} it cuts the link around the gap:
@@ -672,6 +707,16 @@ export interface RigJoint {
      *  IK end-effector) and the authored idle `pose` row indexes only non-cosmetic joints. FK/sim treat it like
      *  any other joint. */
     cosmetic?: boolean;
+    /** This joint follows another: it is posed at the leader's value × `multiplier` (default 1) + `offset` (default 0),
+     *  then held to its own limits. A gripper's second finger is the usual case. The host poses it everywhere the
+     *  leader is posed (the sim, the rendered FK, the teach gizmo), so the behavior commands only the leader, and
+     *  `ctx.setJoint` on a follower changes nothing. The leader must be another joint of the rig that follows none.
+     *  The teach gizmo and the PLC panel leave a follower out. */
+    mimic?: {
+        joint: string;
+        multiplier?: number;
+        offset?: number;
+    };
     /** The settled (idle/held) value the behavior slews this joint to, as a param binding: resolves
      *  `params[param] × scale + add` in the joint's native unit (revolute radians, prismatic metres) - e.g. a
      *  turntable's `{ param: 'deckAngleDeg', scale: π/180 }`. Lets the host mirror the at-rest pose without
@@ -688,6 +733,51 @@ export interface RigJoint {
      *  narrowed by {@link minParam} / {@link maxParam}). The caps are in the joint's native unit, per second
      *  (revolute radians, prismatic metres); a command asking for more is held to them. */
     servo?: RigServo;
+}
+
+/**
+ * A part's `robot` declaration in definePart: the host runs a robot controller for it, reached as `ctx.robot`
+ * ({@link RobotController}). `robot: true` drives every joint of the rig that is not a servo, cosmetic or following
+ * another (mimic), in rig order. An object names the `joints` (in waypoint column order), the `gripper` link a Grip
+ * step closes, a `lamp` lit while it holds, and a `gripJoint` that opens and closes with the grip (`open` and `closed`
+ * in the joint's own units, rad or m).
+ */
+export interface RobotDeclaration {
+    joints?: readonly string[];
+    gripper?: string;
+    lamp?: string;
+    gripJoint?: {
+        name: string;
+        open: number;
+        closed: number;
+    };
+    /** the link the host draws the robot's tool on, the one the `tool` param picks (core/robot/robotTools.ts) */
+    tool?: string;
+    /** the arm's own hand, which grips instead of `gripper` and `gripJoint` while the `tool` param is `'hand'` (an
+     *  imported arm whose description carries one). Its links take `showParam: 'tool=hand'`, so another tool replaces
+     *  it. */
+    hand?: {
+        gripper: string;
+        gripJoint: {
+            name: string;
+            open: number;
+            closed: number;
+        };
+    };
+}
+
+/**
+ * `ctx.robot`, for a part that declares `robot`: the host's robot controller (core/robot/robotController.ts).
+ * `step()`, called once from the part's step(), takes the PLC's command, runs the job, moves the arm on a coordinated
+ * profile, and writes the joints, grip, lamp, Done tag and outputs. It reads the part's params by fixed names, which the
+ * part declares like any other params: `speed`, `accel`, `blendDeg`, `waypoints`, `waypointNames`, `blendWaypoints`,
+ * `jobs` (rows `[job, op, a, b]`: op 1 Move to waypoint a, b = 1 to blend; 2 Grip, a = 1 on; 3 Wait a seconds; 4 Wait
+ * for input a + 1 to read b; 5 Set output a + 1 to b), `jobNames`, `pose` (the idle pose), and the tags `commandTag`,
+ * `executeTag`, `doneTag`, `enableTag`, `gripperTag`, `in1Tag`..`in4Tag`, `out1Tag`..`out4Tag`. Positions are degrees
+ * for a revolute joint and millimetres for a prismatic one. The six-axis robot declares them all.
+ */
+export interface RobotController {
+    step(): void;
 }
 
 export interface RigServo {
@@ -828,6 +918,10 @@ export interface RigGeometry {
      *  gate, diverter, blade-stop, turntable); an interactive pose gizmo there is a false affordance. Omitted/false
      *  = no in-scene pose gizmo (the joints still articulate; FK/sim are unaffected). */
     posable?: boolean;
+    /** The link the teach gizmo's end-effector handle drags: the tool point (a robot's flange or TCP frame). The IK
+     *  moves only the joints between the rig root and this link, so a gripper's finger joints, which branch off
+     *  beside it, keep their place. Omitted = the link of the last posable joint. */
+    tool?: string;
     /** Marks the rig a whole-bed incline conveyor: names a `number` param (degrees) that tilts the whole bed about
      *  the rig root, around local +Z (cross-bed), so the +X head lifts by run·sin while the origin stays put
      *  The host tilts render + collision from the one param, regrows the trestle legs
@@ -871,7 +965,7 @@ export type CargoMarkValue = number | boolean | string;
 /**
  * What kind of conveyor a part is, declared (package format 4; format 3 inferred it from drag handles). Only a
  * declared conveyor is one to its neighbours: guard openings where another conveyor butts it, end-to-end and
- * side-merge snapping, deck merging, and the host's matching of guards and roller grids where two conveyors meet.
+ * side-merge snapping, and the host's matching of guards and roller grids where two conveyors meet.
  *
  * - `bed`: the shape of the conveying bed, which decides how neighbours meet it. Each kind names the declaration
  *   that gives its geometry, and a missing one is a validation error:
@@ -896,6 +990,10 @@ export type CargoMarkValue = number | boolean | string;
  *   figure a belt datasheet quotes (a smooth PVC belt about 0.4, a rough-top about 0.9, a low-friction modular
  *   belt about 0.2). Other cargo grips by its own friction against the same surface. Without it the surface grips
  *   as its `surface` kind does: about 0.59 against a carton for a belt, 0.42 for rollers.
+ * - `endRollerInset`: for an `arc` roller bed, how far in from each end its first and last axles stand, in metres
+ *   along the centreline. Half the roller pitch keeps every tube inside the bed and makes the spacing across a joint
+ *   one pitch: a straight roller bed butted to the curve takes its pitch grid from that axle, one pitch on from it.
+ *   Absent or 0: the end axle is on the end face itself, where the straight bed leaves the joint line to it.
  *
  * The handles are only the viewport's drag affordances; they don't decide what a part is.
  */
@@ -905,6 +1003,7 @@ export interface ConveyorDecl {
     speedParam?: string;
     reverseParam?: string;
     frictionParam?: string;
+    endRollerInset?: number;
 }
 
 export interface PartPackage {
@@ -952,6 +1051,8 @@ export interface PartPackage {
     holds?: HoldsDecl;
     /** this part is cargo with its own body: its rig moves as one rigid body ({@link CargoDecl}) */
     cargo?: CargoDecl;
+    /** the product this cargo part is the base of: the components that snap onto it ({@link AssemblyDecl}) */
+    assembly?: AssemblyDecl;
     /** Where this project's copy came from ({@link PartOrigin}). Absent on a part made here, and on a copy made before
      *  these records existed. */
     origin?: PartOrigin;
@@ -1025,6 +1126,88 @@ export interface CargoDecl {
     loadBase?: boolean;
     separateContacts?: boolean;
     nestDepth?: number;
+}
+
+/**
+ * A product assembled from other cargo, declared on the cargo part that is its base (a fixture, a lower housing).
+ * Each slot is one component's place on the base. During a run, a loose piece of the slot's part whose bounding box
+ * overlaps the slot's box is moved to the slot's exact pose and joined to the base, so it travels with it as one
+ * rigid body (the unit load a machine's ctx.join makes). Nothing holds a piece that snaps: one in a gripper snaps
+ * when the gripper lets go. A base that something holds (a fixture clamped on a carrier) takes pieces all the same,
+ * and stays held.
+ *
+ * The product's state is on its marks, for a station to read (ctx.marked, ctx.sense): each slot's `name` is `true`
+ * once its piece is placed, and `assembled` is `true` once every slot is filled.
+ *
+ * `mode` says what holds a placed piece:
+ * - `'fixed'` (the default): the piece is fixed to the base, and the product is one rigid body from then on. Nothing
+ *   shakes it apart; a hand can lift a piece out.
+ * - `'loose'`: the snap only puts the piece exactly in place, once. It stays its own body, kept there by gravity and
+ *   friction like anything set down, so a product moved too hard comes apart. A slot counts as filled while its
+ *   piece is still in its place, and opens again when the piece has left it.
+ *
+ * A slot is one of two kinds. A plain slot takes a component of the product: once placed it is part of it, and
+ * counts toward `assembled`. A `hold` slot is a fixture's: it locates a part and keeps it there, always rigidly, but
+ * what it holds stays a thing of its own. Taking the held part out takes it with everything assembled on it and
+ * leaves the fixture behind, so a product is built in one fixture, lifted out and set down in another. A fixture
+ * carries each hold slot's name while it is filled, and `occupied` while any is. A hold slot for a part also takes
+ * what that part's product `becomes`.
+ *
+ * `product` names the finished product: a mark of that name is set with `assembled`, so a line of several products
+ * can tell them apart.
+ *
+ * `becomes` swaps a finished product for one body: the moment the last piece is placed on a fixed assembly, the
+ * base and its pieces are removed and one cargo body of `becomes.part` stands where they were (`at` / `quat`: its
+ * centre and turn in the base's frame), carrying the product's marks, and in the same fixture slot if the product
+ * was held in one. It is one-way: there are no pieces to take off afterwards. A light model there keeps a long line
+ * of finished products cheap to draw.
+ *
+ * Fastening (a screw driven, a weld, a clip pressed home) is not a step of its own: `mode` is all that says whether a
+ * placed piece is fixed.
+ */
+export interface AssemblyDecl {
+    slots: AssemblySlot[];
+    mode?: AssemblyMode;
+    product?: string;
+    becomes?: AssemblyBecomes;
+}
+
+/** What a finished product is swapped for ({@link AssemblyDecl} `becomes`). */
+export interface AssemblyBecomes {
+    part: string;
+    at?: Vec3Tuple;
+    quat?: Vec4Tuple;
+}
+
+/** What holds a placed piece on its base ({@link AssemblyDecl}). */
+export type AssemblyMode = 'fixed' | 'loose';
+
+/**
+ * One component's place in an {@link AssemblyDecl}.
+ *
+ * - `name`: what the slot is called, unique in the assembly; also the mark that says it is filled.
+ * - `part`: the package id of the cargo part that goes here.
+ * - `at`: where that part's centre sits, in the base's own frame (m; a cargo part's origin is its centre).
+ * - `quat`: how it is turned there, a quaternion (x, y, z, w) in the base's frame. Absent = as the base.
+ * - `tolerance`: how far outside its assembled bounding box a piece is still caught (m, each side). Default
+ *   {@link ASSEMBLY_TOLERANCE}.
+ * - `after`: slots that must be filled first (an assembly sequence). Absent = any time.
+ * - `reach`: the furthest the piece's centre may be from its place and still be caught (m). Overlapping boxes alone
+ *   catch a long piece from most of its length away; this says how near it has to be put. Absent = no limit.
+ * - `maxTurn`: the most the piece may be turned from its assembled orientation and still be caught (degrees, about
+ *   any axis). Absent = any way round, which suits a piece that fits more than one way (a fuse, a washer).
+ * - `hold`: this is a fixture's slot: what is put here is held, not made part of the product (see AssemblyDecl).
+ */
+export interface AssemblySlot {
+    name: string;
+    part: string;
+    at: Vec3Tuple;
+    quat?: Vec4Tuple;
+    tolerance?: number;
+    after?: string[];
+    reach?: number;
+    maxTurn?: number;
+    hold?: boolean;
 }
 
 /**
@@ -1103,6 +1286,8 @@ export interface PackageManifest {
     holds?: HoldsDecl;
     /** this part is cargo with its own body ({@link CargoDecl}) */
     cargo?: CargoDecl;
+    /** the product this cargo part is the base of ({@link AssemblyDecl}) */
+    assembly?: AssemblyDecl;
     /** where a project's copy came from, written by the app ({@link PartOrigin}) */
     origin?: PartOrigin;
     /** who made a copy from a part library, written by the app ({@link PartCredit}) */

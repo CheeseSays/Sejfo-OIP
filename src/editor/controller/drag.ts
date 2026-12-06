@@ -408,7 +408,7 @@ export function moveGuardOpening(ec: EditorController, drag: Drag & { kind: 'gua
   if (!range) return
   const s = ec.store.getState()
   // the grid snap ("Use Snap", Ctrl inverts, Shift subdivides) steps the edges like a move drag steps a position
-  const { specs, index } = guardDragSpecs(drag, v, gizmoSnap(s, e.ctrlKey, e.shiftKey)?.translate, range.lo, range.hi)
+  const { specs, index } = guardDragSpecs(drag, v, gizmoSnap(s, e.ctrlKey || e.metaKey, e.shiftKey)?.translate, range.lo, range.hi)
   drag.moved = true
   drag.last = { specs, index }
   ec.store.setTransient(withOpenings(drag.start, drag.id, specs))
@@ -803,7 +803,6 @@ export function moveRotate(ec: EditorController, drag: Drag & { kind: 'rotate' }
   if (!drag.moved && delta === 0) return
   drag.moved = true
   ec.view.showRotationFeedback(delta)
-  const single = drag.ids.length === 1
   const moved = new Set(drag.ids) // Set, not ids.includes: O(parts × selection) per move at scale
 
   // rotation about (near-)vertical takes the yaw path, so conveyors still structurally snap
@@ -834,7 +833,9 @@ export function moveRotate(ec: EditorController, drag: Drag & { kind: 'rotate' }
   if (drag.start.parts.some((p) => moved.has(p.id) && isConveyorLike(p))) return
 
   // tilt (X/Z/view rings): compose the world-axis delta onto each part's YXZ
-  // orientation; multi-select orbits positions about the center. No structural snap.
+  // orientation and orbit its position about the pivot, as the yaw path does. No structural snap.
+  // A lone part too: its pivot is the footprint centre, which is not its origin for an off-centre model,
+  // and turned about the origin it swung away from the ring that was turning it.
   const q = new Quaternion().setFromAxisAngle(new Vector3(axis[0], axis[1], axis[2]).normalize(), delta)
   const euler = new Euler()
   const off = new Vector3()
@@ -844,18 +845,16 @@ export function moveRotate(ec: EditorController, drag: Drag & { kind: 'rotate' }
       if (!moved.has(p.id)) return p
       euler.set(p.rotationX ?? 0, p.rotationY, p.rotationZ ?? 0, 'YXZ')
       euler.setFromQuaternion(new Quaternion().setFromEuler(euler).premultiply(q), 'YXZ')
-      let position = p.position
-      if (!single) {
-        off.set(p.position[0] - drag.cx, p.position[1] - drag.cy, p.position[2] - drag.cz).applyQuaternion(q)
-        position = [drag.cx + off.x, drag.cy + off.y, drag.cz + off.z]
-      }
+      off.set(p.position[0] - drag.cx, p.position[1] - drag.cy, p.position[2] - drag.cz)
+      // a part on its pivot keeps its exact position
+      const position: [number, number, number] = off.lengthSq() < 1e-18 ? p.position : (off.applyQuaternion(q), [drag.cx + off.x, drag.cy + off.y, drag.cz + off.z])
       return { ...p, position, rotationX: euler.x, rotationY: euler.y, rotationZ: euler.z } as PartInstance
     }),
   })
   // live cargo: mirror the full tilted orientation to the body (cargo is the one part family whose
   // body accepts arbitrary orientation - it tumbles anyway), so the tilt rings work while running.
-  // Every selected box, not just a lone one: a multi-select also orbits positions about the centre
-  // (see `!single` above), and physics owns those bodies - unsynced, the group visibly stays put.
+  // Every selected box, not just a lone one: a multi-select also orbits positions about the centre,
+  // and physics owns those bodies - unsynced, the group visibly stays put.
   for (const part of liveCargoParts(ec, drag.ids)) {
     ec.sim.moveBody(part.id, part.position, quatFromYXZ(part.rotationX ?? 0, part.rotationY, part.rotationZ ?? 0))
   }
@@ -1021,7 +1020,18 @@ export function finishBand(ec: EditorController, drag: Drag & { kind: 'band' }, 
   }
 }
 
-export function cancelActiveDrag(ec: EditorController): void {
+/**
+ * End an open drag or reposition that writes the scene, because the scene was replaced by something other than its
+ * own moves (EditorController.onStoreChange). The new scene stays as it is: nothing is reverted.
+ */
+export function dropOvertakenGesture(ec: EditorController): void {
+  const drag = ec.drag
+  if (drag && 'start' in drag && drag.start !== undefined) cancelActiveDrag(ec, false)
+  if (ec.reposition) ec.cancelReposition(false)
+}
+
+/** `revert: false` ends the drag and leaves the scene as it is now (dropOvertakenGesture) */
+export function cancelActiveDrag(ec: EditorController, revert = true): void {
   const drag = ec.drag
   if (!drag) return
   ec.drag = null
@@ -1033,8 +1043,9 @@ export function cancelActiveDrag(ec: EditorController): void {
   } else if (drag.kind === 'rigGizmo') {
     ec.view.endRobotDrag() // transient pose held by the visual; nothing to revert in the scene…
     // …except a tool-size handle drag's streamed param transients - restore the pre-drag scene (RMB cancel)
-    if (drag.sizeParam !== undefined && drag.start) ec.store.setTransient(drag.start)
-    else ec.noteRigJog(drag.id) // the pose the drag reached stays held: say so
+    if (drag.sizeParam !== undefined && drag.start) {
+      if (revert) ec.store.setTransient(drag.start)
+    } else ec.noteRigJog(drag.id) // the pose the drag reached stays held: say so
   } else if (drag.kind === 'rigNode') {
     ec.view.endGizmoDrag()
     ec.view.setTransformReadout(null)
@@ -1048,7 +1059,7 @@ export function cancelActiveDrag(ec: EditorController): void {
     ec.view.setTransformReadout(null)
     ec.view.showVertexMarkers(null, null)
     ec.vsnap = null
-    ec.store.setTransient(drag.start)
+    if (revert) ec.store.setTransient(drag.start)
   } else {
     if (drag.kind === 'gizmo' || drag.kind === 'rotate') ec.view.endGizmoDrag()
     if (drag.kind === 'gizmo' || drag.kind === 'rotate') setDraggedBodyFrozen(ec, drag.ids, false)
@@ -1059,8 +1070,10 @@ export function cancelActiveDrag(ec: EditorController): void {
     // a cancelled Shift+drag duplicate discards the staged copies and re-selects the originals
     // (drag.start holds the clones); every other drag just reverts its transient scene.
     const dup = drag.kind === 'gizmo' || drag.kind === 'rotate' ? drag.dup : undefined
-    if (dup) ec.store.setTransient(dup.before, dup.origSelection)
-    else ec.store.setTransient(drag.start)
+    if (revert) {
+      if (dup) ec.store.setTransient(dup.before, dup.origSelection)
+      else ec.store.setTransient(drag.start)
+    }
   }
   ec.resetSnap()
 }

@@ -24,6 +24,10 @@ export interface HarnessCase {
 export interface WatchedVar {
   name: string
   kind: string
+  /** where the generated program holds it and its declared type, when the script has worked both out
+   *  ({@link matiecPlace}): a value inside a block, an array or a structure, which a bare name does not reach */
+  lvalue?: string
+  type?: string
 }
 
 export interface HarnessFacts {
@@ -194,6 +198,14 @@ function readback(field: string, v: string, kind: string, iecType: string | unde
   if (iecType === 'TIME' || iecType === 'DATE' || iecType === 'TOD' || iecType === 'DT') {
     return `  printf("%s\\"${field}\\":%.17g", sep, (double)(${v}.tv_sec) * 1000.0 + (double)(${v}.tv_nsec) / 1e6); sep = ",";`
   }
+  // A 64-bit integer as the corpus writes one (types.ts TagValue): a number while a number holds it exactly, its
+  // decimal digits in a string past that. Before the golden's own shape is asked, since such a golden is a string.
+  if (iecType === 'LINT') {
+    return `  { long long x = (long long)(${v}); printf(x >= -9007199254740991LL && x <= 9007199254740991LL ? "%s\\"${field}\\":%lld" : "%s\\"${field}\\":\\"%lld\\"", sep, x); } sep = ",";`
+  }
+  if (iecType === 'ULINT' || iecType === 'LWORD') {
+    return `  { unsigned long long x = (unsigned long long)(${v}); printf(x <= 9007199254740991ULL ? "%s\\"${field}\\":%llu" : "%s\\"${field}\\":\\"%llu\\"", sep, x); } sep = ",";`
+  }
   if (kind === 'string' || iecType === 'STRING') return `  printf("%s\\"${field}\\":", sep); emit_string(${v}.body, ${v}.len); sep = ",";`
   if (kind === 'real' || iecType === 'REAL' || iecType === 'LREAL') return `  printf("%s\\"${field}\\":%.17g", sep, (double)(${v})); sep = ",";`
   return `  printf("%s\\"${field}\\":%lld", sep, (long long)(${v})); sep = ",";`
@@ -340,8 +352,8 @@ static void emit(void) {
   const char *sep = "";
   printf("{");
 ${watched
-  .map(({ name, kind }) => {
-    const { lvalue, iecType } = place(name)
+  .map(({ name, kind, lvalue: given, type }) => {
+    const { lvalue, iecType } = given !== undefined ? { lvalue: given, iecType: type } : place(name)
     return readback(name.toUpperCase(), lvalue, kind, iecType)
   })
   .join('\n')}
@@ -356,4 +368,165 @@ ${body}
   return 0;
 }
 `
+}
+
+// ---- reaching inside a variable: a block's member, an array's element, a structure's field ----
+//
+// The oracle compares every value this engine holds with the compiler's (scripts/oracle-matiec.mjs `diffImage`), and
+// most of them are inside something: `Track[2].Id`, `Zone.Timer.ET`. What follows turns such a name into the C that
+// reads it, from the types the generated headers declare.
+
+/** One step of a variable's name: a name, or the subscripts of one element. */
+export type PathStep = { name: string } | { index: number[] }
+
+/** A name as this engine keys a value (`Main.Track[2].Id`), in steps. Null for a spelling that is not one. */
+export function pathSteps(key: string): PathStep[] | null {
+  const steps: PathStep[] = []
+  let rest = key
+  for (let first = true; rest.length > 0; first = false) {
+    const name = (first ? /^([A-Za-z_]\w*)/ : /^\.([A-Za-z_]\w*)/).exec(rest)
+    if (name) {
+      steps.push({ name: name[1]!.toUpperCase() })
+      rest = rest.slice(name[0].length)
+      continue
+    }
+    const index = first ? null : /^\[(-?\d+(?:,-?\d+)*)\]/.exec(rest)
+    if (!index) return null
+    steps.push({ index: index[1]!.split(',').map(Number) })
+    rest = rest.slice(index[0].length)
+  }
+  return steps.length > 0 ? steps : null
+}
+
+/**
+ * The lowest and highest subscript this engine holds for each array, by the array's name with every subscript
+ * before it blanked (`TRACK`, `ZONES[].SLOTS`). MATIEC's generated type keeps an array's size and not its bounds,
+ * and its code subtracts the lower bound at each use, so the driver has to know it.
+ */
+export function arrayBounds(keys: Iterable<string>): Map<string, { low: number[]; high: number[] }> {
+  const out = new Map<string, { low: number[]; high: number[] }>()
+  for (const key of keys) {
+    const steps = pathSteps(key)
+    if (!steps) continue
+    let at = ''
+    for (const s of steps) {
+      if ('name' in s) {
+        at += (at ? '.' : '') + s.name
+        continue
+      }
+      const b = out.get(at)
+      if (!b) out.set(at, { low: [...s.index], high: [...s.index] })
+      else
+        s.index.forEach((n, d) => {
+          b.low[d] = Math.min(b.low[d] ?? n, n)
+          b.high[d] = Math.max(b.high[d] ?? n, n)
+        })
+      at += '[]'
+    }
+  }
+  return out
+}
+
+/** The types MATIEC's generated headers declare, as far as a value's place needs them. */
+export interface MatiecTypes {
+  /** a program's or a block's state struct, by its `_data__` name: each member's type, and how it is held */
+  pous: Map<string, Map<string, { type: string; held: 'var' | 'located' | 'block' }>>
+  /** a structure type's fields, by field name */
+  structs: Map<string, Map<string, string>>
+  /** an array type's element type and its size in each dimension */
+  arrays: Map<string, { elem: string; sizes: number[] }>
+  /** a type declared as another under a new name */
+  aliases: Map<string, string>
+  /** the enumeration types: a C enum, which prints as its member's number */
+  enums: Set<string>
+}
+
+/**
+ * Read those types from generated header text: a case's POUS.h, and the library's iec_std_FB.h for the standard
+ * blocks. A member is `__DECLARE_VAR(type, NAME)` (a `{ value, flags }` record), `__DECLARE_LOCATED(type, NAME)` (its
+ * value a pointer) or a block instance, `TON_data__ NAME;`. A structure's fields and an array's `table` are bare.
+ */
+export function parseMatiecTypes(...headers: string[]): MatiecTypes {
+  const types: MatiecTypes = { pous: new Map(), structs: new Map(), arrays: new Map(), aliases: new Map(), enums: new Set() }
+  for (const text of headers) {
+    for (const m of text.matchAll(/typedef struct \{((?:(?!typedef struct)[\s\S])*?)\}\s*(\w+_data__);/g)) {
+      const members = new Map<string, { type: string; held: 'var' | 'located' | 'block' }>()
+      for (const d of m[1]!.matchAll(/__DECLARE_(VAR|LOCATED)\(\s*(\w+)\s*,\s*(\w+)\s*\)|^\s*(\w+_data__)\s+(\w+)\s*;/gm)) {
+        if (d[1]) members.set(d[3]!.toUpperCase(), { type: d[2]!, held: d[1] === 'VAR' ? 'var' : 'located' })
+        else members.set(d[5]!.toUpperCase(), { type: d[4]!, held: 'block' })
+      }
+      types.pous.set(m[2]!, members)
+    }
+    for (const m of text.matchAll(/__DECLARE_STRUCT_TYPE\(\s*(\w+)\s*,([^()]*)\)/g)) {
+      const fields = new Map<string, string>()
+      for (const f of m[2]!.matchAll(/(\w+)\s+(\w+)\s*;/g)) fields.set(f[2]!.toUpperCase(), f[1]!)
+      types.structs.set(m[1]!, fields)
+    }
+    for (const m of text.matchAll(/__DECLARE_ARRAY_TYPE\(\s*(\w+)\s*,\s*(\w+)\s*,\s*((?:\[\d+\])+)\s*\)/g)) {
+      types.arrays.set(m[1]!, { elem: m[2]!, sizes: [...m[3]!.matchAll(/\d+/g)].map((n) => Number(n[0])) })
+    }
+    for (const m of text.matchAll(/__DECLARE_DERIVED_TYPE\(\s*(\w+)\s*,\s*(\w+)\s*\)/g)) types.aliases.set(m[1]!, m[2]!)
+    for (const m of text.matchAll(/__DECLARE_ENUMERATED_TYPE\(\s*(\w+)\s*,/g)) types.enums.add(m[1]!)
+  }
+  return types
+}
+
+/** The elementary types a driver prints by declared type. */
+export const PRINTABLE_TYPES: ReadonlySet<string> = new Set(['BOOL', 'SINT', 'INT', 'DINT', 'LINT', 'USINT', 'UINT', 'UDINT', 'ULINT', 'REAL', 'LREAL', 'BYTE', 'WORD', 'DWORD', 'LWORD', 'TIME', 'DATE', 'TOD', 'DT', 'STRING'])
+
+/**
+ * Where MATIEC's program holds the value this engine keys as `key`: a C lvalue and its declared type. `root` is the
+ * program instance the name starts in, by its symbol and struct. Null when the generated program has no such
+ * place, when an array there is not the size this engine's is, or when the value is not of an elementary type. An
+ * enumeration's type reads `ENUM`.
+ */
+export function matiecPlace(
+  key: string,
+  root: { symbol: string; structType: string },
+  types: MatiecTypes,
+  bounds: Map<string, { low: number[]; high: number[] }>,
+): { lvalue: string; iecType: string } | null {
+  const steps = pathSteps(key)
+  if (!steps) return null
+  const alias = (t: string): string => {
+    for (let n = 0; n < 8 && types.aliases.has(t); n++) t = types.aliases.get(t)!
+    return t
+  }
+  let lvalue = root.symbol
+  let pou: string | null = root.structType
+  let type = ''
+  let at = ''
+  for (const s of steps) {
+    if ('name' in s) {
+      at += (at ? '.' : '') + s.name
+      if (pou !== null) {
+        const m: { type: string; held: 'var' | 'located' | 'block' } | undefined = types.pous.get(pou)?.get(s.name)
+        if (!m) return null
+        if (m.held === 'block') {
+          lvalue += `.${s.name}`
+          pou = m.type
+        } else {
+          lvalue = m.held === 'located' ? `(*${lvalue}.${s.name}.value)` : `${lvalue}.${s.name}.value`
+          pou = null
+          type = alias(m.type)
+        }
+        continue
+      }
+      const field = types.structs.get(type)?.get(s.name)
+      if (field === undefined) return null
+      lvalue += `.${s.name}`
+      type = alias(field)
+      continue
+    }
+    const array = pou === null ? types.arrays.get(type) : undefined
+    const b = bounds.get(at)
+    if (!array || !b || array.sizes.length !== s.index.length) return null
+    if (array.sizes.some((size, d) => b.high[d]! - b.low[d]! + 1 !== size)) return null
+    lvalue += `.table${s.index.map((n, d) => `[${n - b.low[d]!}]`).join('')}`
+    type = alias(array.elem)
+    at += '[]'
+  }
+  if (pou !== null) return null
+  if (types.enums.has(type)) return { lvalue, iecType: 'ENUM' }
+  return PRINTABLE_TYPES.has(type) ? { lvalue, iecType: type } : null
 }

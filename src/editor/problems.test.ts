@@ -5,6 +5,7 @@ import type { SdkPart } from '../core/types'
 import type { RuntimePartDiagnostic } from '../core/parts/partDiagnostics'
 import { DEFAULT_SIM_HZ, MAX_SIM_HZ } from '../core/types'
 import { collectProblems, type ProblemsInput } from './problems'
+import { controllerFor } from '../plc'
 import { PACKAGE_FORMAT } from '../core/parts/partPackage'
 import { partFingerprint } from '../core/parts/partOrigin'
 import { PART_SDK_LEVEL } from '../core/parts/partSdk'
@@ -75,6 +76,21 @@ describe('collectProblems - a clean document', () => {
     const r = collectProblems(
       input({
         stProgram: 'VAR PE : BOOL; Motor : BOOL; END_VAR\nMotor := PE;',
+        parts: [part('c1', 't.conveyor', { runTag: 'Motor', runningTag: '' }), part('s1', 't.sensor', { tag: 'PE' })],
+      }),
+    )
+    expect(r.problems).toEqual([])
+  })
+
+  it('reports nothing for a sole PROGRAM instance whose plain VARs the parts name bare, as Play binds them', () => {
+    registerPackage(CONVEYOR)
+    registerPackage(SENSOR)
+    const stProgram = 'PROGRAM Main\nVAR PE : BOOL; Motor : BOOL; END_VAR\nMotor := PE;\nEND_PROGRAM'
+    const r = collectProblems(
+      input({
+        stProgram,
+        // the default table, as the Problems panel passes it: it runs Main as the controller's one instance
+        controller: controllerFor(stProgram, null, 10),
         parts: [part('c1', 't.conveyor', { runTag: 'Motor', runningTag: '' }), part('s1', 't.sensor', { tag: 'PE' })],
       }),
     )
@@ -159,6 +175,12 @@ describe('collectProblems - the ST program', () => {
 })
 
 describe('collectProblems - wiring', () => {
+  it('says a part whose package is missing was not checked, but not while a room model is still downloading', () => {
+    const parts = [part('s1', 't.absent', { tag: 'PE' })]
+    expect(collectProblems(input({ parts })).notes).toEqual(['Tags unknown for t.absent: the package is not loaded, so parts using it were not checked.'])
+    expect(collectProblems(input({ parts, packagesArriving: true })).notes).toEqual([])
+  })
+
   it('carries a contested tag through as an error naming its parts', () => {
     registerPackage(SENSOR)
     const r = collectProblems(input({ parts: [part('s1', 't.sensor', { tag: 'PE' }), part('s2', 't.sensor', { tag: 'PE' })] }))
@@ -459,10 +481,9 @@ describe('@bind pragmas, retired with tag scope', () => {
 describe('coverage notes for what the panel cannot see', () => {
   it('names each blind spot it is told about, and none it is not', () => {
     expect(collectProblems(input()).notes).toEqual([])
-    const r = collectProblems(input({ runtimeOverflowed: true, heldCode: 1, externalPlc: true }))
+    const r = collectProblems(input({ runtimeOverflowed: true, externalPlc: true }))
     expect(r.notes).toEqual([
       'Part runtime problems stopped being recorded after the first 200, so some may be missing here.',
-      '1 part type in this shared project is blocked from running its own code, so its runtime problems come from the stand-in that runs instead.',
       'An external PLC runs the logic when you press Play, so the program checks above are about the program in this app, which does not run.',
     ])
   })

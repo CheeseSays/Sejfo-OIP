@@ -9,7 +9,7 @@
 // docs/custom-part-capability-surface.md. Driven by src/sim/embeddedBehavior.ts.
 
 // types only: partPackage.ts imports this file, and the SDK lifts both (scripts/build-part-sdk.mjs)
-import type { PackageManifest, PartPackageGeometry, RigGeometry } from './partPackage'
+import type { PackageManifest, PartPackageGeometry, RigGeometry, RobotController, RobotDeclaration } from './partPackage'
 
 export interface Vec3 {
   x: number
@@ -634,9 +634,8 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
    * gates, AGVs). `value` is a revolute joint's angle in radians or a prismatic joint's extension in
    * metres; the host clamps it to the joint's declared limits and moves the link kinematically (real
    * manipulators are position-commanded, not physics-flopped). Joints are declared in the package's rig
-   * geometry; setting an unknown name is ignored. Write-only and deterministic: command the pose every
-   * tick (e.g. from `simTime`/`params`), don't read it back.
-   */
+   * geometry; setting an unknown name is ignored. Deterministic: command the pose every tick. {@link joints}
+   * reads the last command back and {@link measured} the applied position. */
   setJoint(name: string, value: number): void
   /**
    * Open/close a gripper to carry cargo - the manipulator primitive. `gripper` is a rig link name; when
@@ -730,6 +729,7 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
   readonly servos: Readonly<Record<S, Servo>>
   /** The {@link Servo} named `name` (a computed name: `ctx.servo('axis' + i)`), or undefined if the rig has none. */
   servo(name: string): Servo | undefined
+  readonly robot?: RobotController
   /**
    * Read a sensor beam's nearest cargo hit this tick - the world-sensing primitive (photoeyes, color/laser
    * sensors). `beam` is a rig link name that declares a `beam` in the geometry; the host casts it against
@@ -769,11 +769,11 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
    * only on program attach/detach, never mid-scan.
    */
   tagDriven(name: string): boolean
-  /** write a BOOL PLC tag (device I/O bus) - a signal the PLC program can read as an input */
-  writeTag(name: string, value: boolean): void
+  /** write a PLC tag the program reads as an input: a boolean for a BOOL tag, a finite number for INT/REAL */
+  writeTag(name: string, value: boolean | number): void
   /** read a numeric PLC tag (INT/REAL) - e.g. a commanded setpoint or selector; absent reads as 0 */
   readNumber(name: string): number
-  /** write a numeric PLC tag (INT/REAL) - e.g. a position/count feedback the PLC program reads */
+  /** write a numeric PLC tag (INT/REAL), e.g. position or count feedback - the number-only form of {@link writeTag} */
   writeNumber(name: string, value: number): void
   /**
    * Report the effective value your part is using for one of its own params - `param` is a param name, not
@@ -858,6 +858,8 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
     color?: [number, number, number]
     mass?: number
     offset?: [number, number, number]
+    /** how far the item is turned about the vertical from the part's own heading (radians, + is counter-clockwise
+     *  seen from above). Left out, it lies as the part does. */
     yaw?: number
     marks?: Record<string, number | boolean | string>
   }): void
@@ -896,6 +898,7 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
    * and cycle time). A machine that stores cargo and gives it back (a magazine, a buffer, a rack) must hold the
    * real items instead, with grippers ({@link setGrip}), so each keeps its identity, tint, mass and marks and is
    * not counted as finished. The pallet dispenser example part shows the pattern: one gripper per storage position.
+   * A machine that changes an item (labels it, bags it) uses {@link become} instead.
    */
   despawn(zone: string): void
   /**
@@ -960,12 +963,31 @@ export interface PartContext<P extends ParamSchema = ParamSchema, J extends stri
    */
   reformHit(beam: string, spec: { part: string; params?: Record<string, number | boolean | string>; from?: string; marks?: Record<string, number | boolean | string> }): void
   /**
+   * Turn every item in a zone into the product `part` names (a labeller makes a jar a labelled jar), after this tick
+   * in call order with {@link mark}. It stays the same item: centred and turned where it was, moving as it was, its
+   * marks over the new product's attributes, its age running on, and not counted as finished. Left as they are: an
+   * item already that product, a piece of a unit load or of a product being built, and one a gripper or hand holds.
+   * A `part` that is not cargo changes nothing and is reported. Many items into one is an `assembly`, not this.
+   */
+  become(zone: string, part: string): void
+  /**
    * True for the single tick after the user "used" this part (a pilot-mode interact / click) - the
    * interaction primitive (push buttons, switches). Requires `definePart({ interactive: true })` so the editor
    * offers the Use prompt + routes the click here. Edge-shaped: handle the press once (toggle a latch, pulse a
    * tag). Only fires while the sim runs (the behavior isn't ticking at idle). Deterministic given the inputs.
    */
   used(): boolean
+  /** in `react`: call me on the next tick too; ask on every call while the part is timing or moving something */
+  again(): void
+  /**
+   * Count the travel of a surface running at `speed` (m/s): the encoder of a conveyor. The host adds the travel on
+   * this tick and on every tick until the part's next call, so a conveyor at a steady speed need not ask to be
+   * called `again` to keep its encoder counting. `encoderTag` takes the odometer in metres, which counts back while
+   * the speed is negative. `pulseTag` is true for the one tick on which another `pulseEvery` metres (default one
+   * inch, 0.0254) have been travelled, in either direction. The count runs on from where it stood, whatever the
+   * speed becomes. A call that does not ask stops it, and the tags are then no longer written.
+   */
+  countTravel(spec: { speed: number; encoderTag?: string; pulseTag?: string; pulseEvery?: number }): void
   /**
    * Is the conveyor part with this `id` currently running (commanding a non-zero surface speed)? The
    * cross-part interlock primitive: a spawner passes its `partRef` param to pause the line while the feeding
@@ -1669,6 +1691,7 @@ export interface PartDefinition<P extends ParamSchema = ParamSchema, J extends s
   /** Names of the rig's servo joints (a joint with `servo` in the manifest) this part drives, typed into
    *  `ctx.servos`, like {@link joints}. A servo is commanded through its {@link Servo} handle, never `ctx.joints`. */
   servos?: readonly S[]
+  robot?: true | RobotDeclaration
   /** Mark the part as usable so the editor offers a "Use" prompt (pilot crosshair) and routes a click to the
    *  behavior, where `ctx.used()` reads true for that tick. Omit for non-interactive parts. */
   interactive?: boolean
@@ -1709,8 +1732,12 @@ export interface PartDefinition<P extends ParamSchema = ParamSchema, J extends s
    *  already holds the placed position, the params and the tags, and anything it commands (a joint, a lamp)
    *  takes effect in that tick unless step() overrides it. A throw is reported as that tick's error. */
   init?(ctx: PartContext<P, J, G, L, S>): void
-  /** run every fixed sim tick; the tick's length is `ctx.dt` (seconds) */
-  step(ctx: PartContext<P, J, G, L, S>): void
+  /** run every fixed sim tick; the tick's length is `ctx.dt` (seconds). A part has `step` or {@link react}, not both. */
+  step?(ctx: PartContext<P, J, G, L, S>): void
+  /** In place of `step`, for a part that only answers its inputs: called on the first tick, when something the host
+   *  hands it changed, and after a call that asked with `ctx.again()`. Else what it last commanded stands. The part
+   *  authoring guide's "`react`" section has the rules. */
+  react?(ctx: PartContext<P, J, G, L, S>): void
   /** teardown when the part is removed */
   dispose?(ctx: PartContext<P, J, G, L, S>): void
 }

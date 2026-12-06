@@ -117,7 +117,7 @@ export default tseslint.config(
     'src/render/viewport/view.ts': 2500,
     'src/editor/components/plc/LadderView.tsx': 1800,
     'src/editor/controller.ts': 2000,
-    'src/core/parts/partApi.ts': 1700,
+    'src/core/parts/partApi.ts': 1705,
     'src/editor/App.tsx': 1700,
     'src/sim/world.ts': 1700,
   }).map(([file, max]) => ({ files: [file], rules: { 'max-lines': ['warn', { max }] } })),
@@ -182,7 +182,6 @@ export default tseslint.config(
       'src/editor/agentGuideConventions.test.ts',
       'src/editor/App.tsx',
       'src/editor/project/projectTestRunner.ts',
-      'src/editor/project/projectTestsRun.ts',
     ],
     rules: {
       'no-restricted-imports': ['error', { patterns: [bundledDataBan, examplePartBan, stProgramSeamBan, gplOracleBan, renderViewBan, simWorldBan] }],
@@ -197,7 +196,7 @@ export default tseslint.config(
   },
   {
     // The project-test runner drives a SimWorld in-process, headless, by design.
-    files: ['src/editor/project/projectTestRunner.ts', 'src/editor/project/projectTestsRun.ts'],
+    files: ['src/editor/project/projectTestRunner.ts'],
     rules: {
       'no-restricted-imports': ['error', { patterns: [bundledDataBan, examplePartBan, stProgramSeamBan, gplOracleBan, renderViewBan] }],
     },

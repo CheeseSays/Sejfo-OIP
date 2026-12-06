@@ -106,8 +106,16 @@ Never hand-edit scene.json; these go through the same checks the editor does.
     blank, i.e. unwired. It takes a guard device's `--at` x as its spot along the line and holds a spawner with the
     belt it drops onto. It writes a Start/Stop latch that starts stopped, plus a starter test that presses Start and
     whose box physically reaches the eye. It never overwrites a program or test. See src/core/lineScaffold.ts.
-- **`npm run edit-part -- <project-folder> <partId> [--params k=v,...] [--at x,y,z] [--rot deg] [--name text]`** -
+  - `building` places the building (at most one per scene; id `bld_1`; `--at x,z` is its floor centre). Its
+    `--params` are the ones edit-part takes on it.
+- **`npm run edit-part -- <project-folder> <partId> [--params k=v,...] [--at x,y,z] [--rot deg] [--name text] [--docks]`** -
   change a placed part through add-part's param checks, carrying its soft-parented subtree; prints old -> new.
+  - On the building: `lengthSections`, `widthSections`, `heightSections`, `columnSpacing`, the wall `rules` as a JSON
+    list (`rules=[{"wall":"dock_door","run":1,"gap":0,"count":3,"start":19,"doorCount":2,"trailer":true}]`; a bad
+    field is refused, not clamped) and `openDoors`, the dock doors that start open (`openDoors=19:0,19:1`). A door
+    the rules do not cut is refused, and open doors a rules or size change removes are dropped and listed.
+  - `--docks` prints which perimeter cells each wall holds (what a rule's `start` counts) and every dock door with
+    its key, wall, position and state. Alone, it writes nothing.
 - **`npm run duplicate-parts -- <project-folder> <partId...> --offset dx,dy,dz [--rename Old=New,...] [--tag-suffix S] [--id-suffix S] [--strict]`**
   - copy a station. Its subtree comes along, parent and partRef links inside the group follow the copies, links
   outside are kept, and tags are renamed. A second writer of a tag is a warning that `--strict` fails. Seam geometry
@@ -126,6 +134,13 @@ Never hand-edit scene.json; these go through the same checks the editor does.
   every part wired to it, the PLC panel's rename. `--pou` names the POU that declares it (none = a top-level tag). A
   name that would collide is refused with the reason. Tests are not changed; it warns about each one that still
   names the old tag.
+- **`npm run add-module -- <project-folder> <module.wasm> <manifest.json> [--name <name>]`** - put a program compiled
+  outside the app into the project, to run in place of its program text (docs/projects.md "A compiled program"). It is
+  checked as Play checks it and not run. `-- <project-folder> --remove` takes it out.
+- **`npm run check-module -- <module.wasm> <manifest.json> [--stamp]`** - whether a compiled program conforms to the
+  controller module interface ([controller-module.md](controller-module.md)): what it exports and imports, where its
+  variables are, and, run on a worker that is ended if it hangs, that it goes by the clock it is given and gives the same
+  run twice. It warns of a task that seems to skip calls. `--stamp` writes the module's hash into the manifest first.
 - **`npm run assign-io -- <project-folder> [--list <io-list.csv>] [--poll <inputBase>,<outputBase>]`** - the PLC
   panel's Assign I/O: each tag a part is wired to by name is declared at an I/O address (`Eye AT %IX0.0 : BOOL`) and
   its parts are rewired to the address. `--list` takes the addresses from an I/O list; `--poll` addresses for a PLC
@@ -150,7 +165,9 @@ Never hand-edit scene.json; these go through the same checks the editor does.
 - **`npm run test-project -- <folder>`** - control logic behaves. Exit 1 = a check failed, 3 = the project or a test
   could not run. `--only` takes an exact file or test name and falls back to a substring only when nothing matches
   exactly; `--cargo 5,10` lists where every box is at those times, with its tilt, heading, velocity and what it touches. Prefer `passed` + `color` probes, tag-vs-tag
-  checks and `from`/`until` windows over exact counts at exact times: [project-tests.md](project-tests.md).
+  checks and `from`/`until` windows over exact counts at exact times: [project-tests.md](project-tests.md). Each test
+  prints how fast it ran (`ran 720s in 72.8s, 9.9x real time`), and long tests run several at a time (`--jobs <n>`
+  sets how many, `--jobs 1` one after another).
 - **`npm run check-flow -- <project-folder> [--seconds N] [--input Tag=v@t] [--json]`** - what physically happened on
   the line: boxes dropped or lost, tipped, eye flickers with the tags that toggled, boxes still on a running
   conveyor. These are facts, never verdicts: a row former's stall is normal accumulation. `test-project` prints the
@@ -178,6 +195,9 @@ Never hand-edit scene.json; these go through the same checks the editor does.
     them against the working tree (`--execute` = MATIEC only, `ed3 [--execute]` = STruC++ only; `all` runs both run
     tiers). The `:xml` and `:import` jobs stay CI-only. They need vite, which would need a Linux node_modules and
     so a second checkout that drifts.
+- **Live link client**: `node scripts/live-link-client.mjs [--url <url>] [--source <file>] [name ...]`, with the token
+  in `OIP_LIVE_TOKEN`, prints what the open desktop editor is running and its values as they change
+  ([live-link.md](live-link.md)). It is an example to copy, and imports nothing of the app.
 - **PLC in the loop** (see [src/plc/DEVICE-IO.md](../src/plc/DEVICE-IO.md)):
   - `npm run openplc-loop` - a real OpenPLC Runtime v4 polls the headless sim over Modbus TCP and must stop a box
     where the in-process program does, bits and analog (a REAL each way). Uses `OPENPLC_URL`, else the per-user

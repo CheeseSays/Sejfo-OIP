@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest'
 import { CONFORMANCE_CASES } from './conformanceCases'
 import { compile, setScanEngine, typedRefusals } from './interpreter'
 import { codegenFallbacks } from './scanCodegen'
+import { wasmStats } from './scanWasmBase'
 import { compareEngines, randomWrites, seeded, type OracleStep } from './scanEngineOracle'
 import type { TagValue } from './types'
 
@@ -235,6 +236,55 @@ END_PROGRAM`
     expect(r.compared).toBeGreaterThan(60 * 20)
   })
 
+  it('a block given both spellings of one input takes the one the walker takes', () => {
+    // each pair is given opposite values, so taking the other spelling changes what the block does
+    const src = `PROGRAM Main
+VAR n : INT; a : BOOL; b : BOOL; c1 : CTU; c2 : CTUD; c3 : CTU_DINT; s1 : SR; s2 : RS; END_VAR
+n := n + 1; a := (n MOD 2) = 0; b := (n MOD 6) < 3;
+c1(CU := a, R := b, RESET := NOT b, PV := 100);
+c2(CU := a, CD := FALSE, RESET := b, R := NOT b, LD := FALSE, PV := 100);
+c3(CU := a, R := b, RESET := NOT b, PV := 100);
+s1(S1 := a, SET1 := NOT a, R := b, RESET := NOT b);
+s2(S := a, SET := NOT a, R1 := b, RESET1 := NOT b);
+END_PROGRAM`
+    const r = compareEngines(src, Array.from({ length: 40 }, () => ({ dt: 0.05 })))
+    expect(r.refused).toBeUndefined()
+    expect(r.fault).toBeNull()
+    expect(r.diffs).toEqual([])
+    expect(r.compared).toBeGreaterThan(40 * 10)
+  })
+
+  it('a FOR variable is one step past its last pass after the loop, on both engines', () => {
+    both(`PROGRAM Main
+VAR a : INT; b : INT := 9; c : INT; d : INT; e : INT; f : USINT; g : LINT; h : LINT; k : INT; m : DINT := 3; n : INT; END_VAR
+n := 0;
+FOR a := 1 TO 3 DO n := n + 1; END_FOR;
+FOR b := 5 TO 4 DO n := n + 100; END_FOR;
+FOR c := 10 TO 0 BY -3 DO n := n + 1; END_FOR;
+FOR d := 1 TO 5 DO IF d = 2 THEN EXIT; END_IF; END_FOR;
+FOR e := 32000 TO 32767 BY 500 DO n := n + 1; END_FOR;
+FOR f := 250 TO 255 DO n := n + 1; END_FOR;
+FOR g := 1 TO 3 DO n := n + 1; END_FOR;
+FOR h := 9223372036854775805 TO 9223372036854775807 DO n := n + 1; END_FOR;
+FOR k := 1 TO m DO n := n + 1; END_FOR;
+END_PROGRAM`, 2, {
+      a: 4,
+      // no pass: the start value
+      b: 5,
+      c: -2,
+      // left by EXIT: the pass it left
+      d: 2,
+      // the step past the last pass is out of the type's range, and wraps
+      e: -32536,
+      f: 0,
+      g: 4,
+      // a 64-bit counter at the edge of its range has no next value
+      h: '9223372036854775807',
+      k: 4,
+      n: 24,
+    })
+  })
+
   it('REAL ADD and MUL with three inputs round after each step, as the operators do', () => {
     // 2^24 + 1 rounds back to 2^24 in a REAL, twice; summed in binary64 and rounded once it would be 2^24 + 2
     both(`PROGRAM Main VAR a : REAL := 16777216.0; b : REAL := 1.0; s : REAL; s2 : REAL; same : BOOL; END_VAR
@@ -254,10 +304,64 @@ END_PROGRAM`, 1, { p: 1, p2: 1 })
   })
 })
 
+describe('the typed engine scans exactly as the walker does: a STRING copied from one place to another', () => {
+  // scanCodegen.ts moves the code units in memory (strCopy) where a STRING place is stored into another. Each line
+  // here is one of the stores that does: into a shorter and a longer capacity, onto itself, between elements and
+  // fields, a block's VAR_IN_OUT in and back out, its outputs. `arr[Pick(j)] := gs` is the store that must not: finding
+  // its place changes gs, and the walker has read gs by then. `e` is never given a text, so the stores that read it
+  // copy an empty string, over a text and over nothing, which the generated code does without strCopy.
+  const src = `TYPE Rec : STRUCT name : STRING[12]; tag : STRING[4]; END_STRUCT; END_TYPE
+VAR_GLOBAL gs : STRING[20]; END_VAR
+FUNCTION Pick : INT VAR_INPUT i : INT; END_VAR VAR_EXTERNAL gs : STRING[20]; END_VAR
+gs := CONCAT(gs, 'x'); Pick := i;
+END_FUNCTION
+FUNCTION_BLOCK Relay
+VAR_INPUT msg : STRING[10]; END_VAR
+VAR_IN_OUT io : STRING[6]; END_VAR
+VAR_OUTPUT last : STRING[30]; short : STRING[3]; END_VAR
+VAR held : STRING[8]; END_VAR
+held := msg; last := held; short := msg; io := CONCAT(short, io);
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR_EXTERNAL gs : STRING[20]; END_VAR
+VAR k : INT; j : INT; a : STRING[80]; b : STRING[5]; c : STRING[80]; d : STRING; arr : ARRAY[0..3] OF STRING[7];
+  recs : ARRAY[1..3] OF Rec; r : Rec; fb : Relay; o1 : STRING[4]; o2 : STRING[40]; io1 : STRING[6]; ios : ARRAY[0..2] OF STRING[6];
+  e : STRING[9]; f : STRING[30]; fb2 : Relay; o3 : STRING[12]; END_VAR
+k := k + 1; j := ABS(k MOD 3);
+IF LEN(a) > 70 THEN a := ''; END_IF;
+a := CONCAT(a, INT_TO_STRING(k));
+b := a; c := b; d := c; a := a; c := a;
+arr[j] := a; arr[3] := arr[j]; arr[j] := arr[j];
+recs[j + 1].name := a; r := recs[j + 1]; recs[3].tag := r.name; r.tag := arr[3];
+gs := a;
+arr[Pick(j)] := gs;
+io1 := b;
+fb(msg := a, io := io1, last => o1, short => o2);
+fb(msg := o2, io := ios[j], last => recs[2].name);
+f := a; IF (k MOD 4) = 0 THEN f := e; END_IF;
+IF (k MOD 5) = 0 THEN ios[2] := e; recs[1].tag := e; END_IF;
+fb2(msg := e, io := ios[2], last => o3);
+END_PROGRAM`
+
+  it('as written, and with every variable overwritten between scans', () => {
+    const steps: OracleStep[] = Array.from({ length: 120 }, () => ({ dt: 0.01 }))
+    for (const between of [undefined, randomWrites(seeded(1), 4), randomWrites(seeded(2), 4)]) {
+      const r = compareEngines(src, steps, { between })
+      expect(r.fault).toBeNull()
+      expect(r.refused).toBeUndefined()
+      expect(r.diffs).toEqual([])
+      expect(r.compared).toBeGreaterThan(120 * 15)
+    }
+  })
+})
+
 describe('the typed engine', () => {
   it('generated every body it was given and refused no program: none fell back to the walker (which would make the comparisons above vacuous)', () => {
     expect(codegenFallbacks).toEqual([])
     expect(typedRefusals).toEqual([])
+  })
+  it('wrote the bodies it ran as WebAssembly', () => {
+    expect(wasmStats.bodies).toBeGreaterThan(100)
   })
 })
 

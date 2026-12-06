@@ -18,6 +18,9 @@ const { registerOpcUaIo } = require('./opcUaIo.cjs')
 const { registerEipIo, shutdownEip } = require('./eipIo.cjs')
 const { registerAdsIo, shutdownAds } = require('./adsIo.cjs')
 const { registerOpcUaServer } = require('./opcUaServer.cjs')
+const { DEFAULT_PORT: LIVE_DEFAULT_PORT, LiveLinkHost, newToken, registerLiveLink, startLiveLink, tokenHash } = require('./liveLink.cjs')
+const { liveLinkAtStartup, NO_CHANGES: NO_LIVE_CHANGES, readLiveLinkSetting, writeLiveLinkSetting } = require('./liveLinkSetting.cjs')
+const { registerModuleWatch } = require('./moduleWatch.cjs')
 const { AgentHost, DEFAULT_PORT: MCP_DEFAULT_PORT, readModel, registerAgentHost, startMcpServer } = require('./mcpServer.cjs')
 const { createProjectTools } = require('./agentProjects.cjs')
 const { guardIpc, isAppUrl, isTrustedSender, navigateDisposition, openDisposition, originOf } = require('./shellTrust.cjs')
@@ -997,6 +1000,16 @@ function registerIpc() {
   registerOpcUaServer(ipcMain, { pkiRoot: join(app.getPath('userData'), 'opcua-pki'), consent: allows })
   // The agent door: tool calls from the MCP server (mcpServer.cjs) go to the editor window that serves them
   registerAgentHost(ipcMain, agentHost)
+  // The live link: the running program, for another program on this computer to watch (liveLink.cjs)
+  registerLiveLink(ipcMain, liveHost)
+  // A compiled program's two files, for a new build of it
+  registerModuleWatch(ipcMain)
+  ipcMain.handle('livelink:linkState', () => liveLinkState())
+  ipcMain.handle('livelink:setLink', (event, on) => setLiveLink(appWindow(BrowserWindow.fromWebContents(event.sender)), on === true))
+  ipcMain.handle('livelink:newToken', () => newLiveToken())
+  ipcMain.handle('livelink:removeClient', (_event, id) => removeLiveClient(String(id)))
+  ipcMain.handle('livelink:forgetRefused', (_event, origin) => forgetLiveRefused(String(origin)))
+  ipcMain.handle('livelink:setAllowed', (event, what, on) => setLiveAllowed(appWindow(BrowserWindow.fromWebContents(event.sender)), what, on === true))
   // The Inspector's USD import: a root layer the person picked, read with the layers and images beside it. USD layers
   // only, the one kind whose model is spread over its folder (editor/usdImport.ts)
   ipcMain.handle('model:readUsd', (_event, path) => (typeof path === 'string' && /\.(usd|usda|usdc)$/i.test(path) ? readModel(path) : { error: 'not a USD layer file' }))
@@ -1545,6 +1558,309 @@ async function setAgentDoor(win, on) {
   return agentDoorState()
 }
 
+// ── The live link (liveLink.cjs, docs/live-link.md) ──────────────────────────────────────────────
+// On until Settings > Live link turns it off, and every request carries a token: unlike the agent door it is
+// meant for other programs' pages too, so the token and not the origin is what lets one in. A program gets a token by
+// asking the person (pairing), so serving the address lets nothing in by itself.
+// It shows values. Changing anything is a permission of its own for each kind, and each is asked for.
+const LIVE_SETTING_FILE = join(app.getPath('userData'), 'live-link.json')
+const liveSetting = readLiveLinkSetting(LIVE_SETTING_FILE)
+let liveToken = liveSetting.token ?? newToken()
+// the person's answer, which a launch served by OIP_LIVE_PORT is not
+let liveAllowed = liveSetting.enabled
+let liveMay = liveSetting.allowed
+// the programs the person let connect, each with a token of its own: { name, origin, hash, added }
+let liveClients = liveSetting.clients
+// the pages the person refused to let connect: not asked about again, across launches, until Settings asks again
+let liveRefused = liveSetting.refused
+const rememberLiveLink = () => writeLiveLinkSetting(LIVE_SETTING_FILE, { enabled: liveAllowed, token: liveToken, allowed: liveMay, clients: liveClients, refused: liveRefused })
+const liveStart = liveLinkAtStartup({ env: process.env, isolated: app.commandLine.hasSwitch('user-data-dir'), saved: liveSetting.enabled, defaultPort: LIVE_DEFAULT_PORT })
+// (who is connected shows in the app's toolbar, so a stream opening or ending is told to the windows)
+const liveHost = new LiveLinkHost({ version: app.getVersion(), allowed: (who) => liveAllowedFor(who), onStreams: () => broadcastLiveLink() })
+/** the open link, { url, close }, or null while it is off */
+let liveLink = null
+
+function liveLinkState() {
+  const clients = liveClients.map(({ name, origin, hash, added, allowed }) => ({ id: hash.slice(0, 16), name, origin, added, allowed }))
+  // the programs watching now: a paired one by its name, and one with the token in Settings as such (name null)
+  const connected = liveHost.connected().map((who) => {
+    const c = liveClients.find((x) => x.hash === who)
+    return c ? { name: c.name, origin: c.origin } : { name: null, origin: null }
+  })
+  return { enabled: liveLink !== null, url: liveLink ? liveLink.url : `http://127.0.0.1:${liveStart.port}`, token: liveLink ? liveToken : '', allowed: liveMay, clients, connected, refused: liveRefused, failed: liveFailed }
+}
+
+function broadcastLiveLink() {
+  const state = liveLinkState()
+  for (const w of appWindows()) w.webContents.send('livelink:linkChanged', state)
+}
+
+async function openLiveLink() {
+  if (liveLink) return {}
+  const started = await startLiveLink(liveHost, { port: liveStart.port, token: () => liveToken, accepts: acceptsLiveToken, ask: (what) => askLiveAllowed(what), pair: pairLiveClient })
+  if (started.error) return { error: started.error }
+  liveLink = started
+  return {}
+}
+
+/** Why the link that is on by default is not served this launch (another copy of the app has the port), or ''. */
+let liveFailed = ''
+
+async function startLiveLinkAtLaunch() {
+  if (!liveStart.serve) return
+  const opened = await openLiveLink()
+  console.log(opened.error ? `[live] the live link is not served: ${opened.error}` : `[live] the live link is at ${liveLink.url}`)
+  // Quietly: nothing asked for it this launch. Settings says why it is off, and the choice stays as it was.
+  if (opened.error) {
+    liveFailed = opened.error
+    broadcastLiveLink()
+    return
+  }
+  // a token made this launch is the one a client is given, so it is kept
+  rememberLiveLink()
+  broadcastLiveLink()
+}
+
+// As with the agent door, main asks the person itself: a page must not be able to open it on its own say.
+async function setLiveLink(win, on) {
+  if (!on) {
+    const link = liveLink
+    liveLink = null
+    if (link) await link.close()
+    liveAllowed = false
+    // A pause: turned on again, the paired programs, what each may do, the token's switches and the refused pages are
+    // as they were. Settings removes a program or makes a new token. Only the Cancels of this launch are forgotten.
+    liveDeclined.clear()
+    livePairDeclined.clear()
+    rememberLiveLink()
+    broadcastLiveLink()
+    return liveLinkState()
+  }
+  if (liveLink) return liveLinkState()
+  const opts = {
+    type: 'question',
+    title: 'Live Link',
+    message: 'Let other programs watch the program you run?',
+    detail:
+      'A program or a web page you let connect (each asks you first) can then see the names and values of your PLC program while the ' +
+      'simulation runs. It cannot change anything unless you allow that as well.\n\nThe simulation also goes on while this window is covered or ' +
+      'minimized, for as long as one is watching.',
+    buttons: ['Allow', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  }
+  const { response } = await (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+  if (response !== 0) return liveLinkState()
+  const opened = await openLiveLink()
+  if (opened.error) return { ...liveLinkState(), error: opened.error }
+  liveFailed = ''
+  liveAllowed = true
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
+const LIVE_CHANGES = {
+  write: ['Let those programs change values?', 'Each can then write a value of your PLC program while the simulation runs, as you can in the Watch panel.'],
+  force: ['Let those programs force values?', 'Each can then hold a value of your PLC program, whatever the program or the machine sets it to, and release any force.'],
+  control: ['Let those programs run and stop the simulation?', 'Each can then run, pause, stop and reload the simulation. Stop ends the run you have open.'],
+  load: ['Let those programs load a compiled program?', 'Each can then put a compiled program (WebAssembly) in your project in place of the one it has, as File > Load Compiled Program does. It runs on Play or Reload, on a worker of its own. Undo takes it back.'],
+}
+
+/** what a client that asks for each is asking to do */
+const LIVE_ASKED = {
+  write: 'change values of your PLC program',
+  force: 'force values of your PLC program',
+  control: 'run and stop the simulation',
+  load: 'load a compiled program into your project',
+}
+// A client asked for a change it may not make yet, so the person is asked, once for requests that come together.
+// After a Cancel it is not asked again until they decide in Settings, so a client cannot keep putting questions on
+// the screen.
+const liveDeclined = new Set()
+const liveAsking = new Map()
+
+/** The window a question about the live link is asked in: the one it serves, flashing if the person is elsewhere. */
+function liveAskWindow() {
+  const wc = liveHost.serving === null ? null : require('electron').webContents.fromId(liveHost.serving)
+  const win = wc ? appWindow(BrowserWindow.fromWebContents(wc)) : null
+  if (win && !win.isDestroyed() && !win.isFocused()) {
+    win.flashFrame(true)
+    win.once('focus', () => !win.isDestroyed() && win.flashFrame(false))
+  }
+  return win && !win.isDestroyed() ? win : null
+}
+const liveAsk = (win, opts) => (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+
+/** What the client with the token of hash `who` may change: a paired program's own, or Settings' switches for the token there. */
+function liveAllowedFor(who) {
+  return liveClients.find((c) => c.hash === who)?.allowed ?? liveMay
+}
+
+/** `who`: the hash of the asking client's token. A paired program is asked about for itself alone. */
+function askLiveAllowed(what, who = '') {
+  const client = liveClients.find((c) => c.hash === who)
+  if (client) return askClientAllowed(client, what)
+  if (!Object.hasOwn(LIVE_CHANGES, what) || liveDeclined.has(what)) return Promise.resolve(false)
+  if (!liveAsking.has(what)) {
+    const win = liveAskWindow()
+    const asked = setLiveAllowed(win, what, true, true).then((s) => {
+      liveAsking.delete(what)
+      if (!s.allowed[what]) liveDeclined.add(what)
+      return s.allowed[what] === true
+    })
+    liveAsking.set(what, asked)
+  }
+  return liveAsking.get(what)
+}
+
+/** A paired program asks for something it did not ask for when it paired: for it alone, and once. */
+function askClientAllowed(client, what) {
+  const key = `${client.hash}:${what}`
+  if (!Object.hasOwn(LIVE_CHANGES, what) || liveDeclined.has(key)) return Promise.resolve(false)
+  if (!liveAsking.has(key)) {
+    const opts = {
+      type: 'question',
+      title: 'Live Link',
+      message: `${liveClientWords(client)} asks to ${LIVE_ASKED[what]}.`,
+      detail: `Allow lets this program do it, and no other, until you remove it in Settings > Live link. ${LIVE_CHANGES[what][1].replace(/^Each can/, 'It can')}`,
+      buttons: ['Allow', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    }
+    const asked = liveAsk(liveAskWindow(), opts).then(({ response }) => {
+      liveAsking.delete(key)
+      // (removed, or the link turned off, while the question was open)
+      const still = liveClients.find((c) => c.hash === client.hash)
+      if (response !== 0) liveDeclined.add(key)
+      if (response !== 0 || !still) return false
+      liveClients = liveClients.map((c) => (c === still ? { ...c, allowed: { ...c.allowed, [what]: true } } : c))
+      rememberLiveLink()
+      broadcastLiveLink()
+      return true
+    })
+    liveAsking.set(key, asked)
+  }
+  return liveAsking.get(key)
+}
+
+/** A paired program as a question names it: its own name, quoted, and where it is. */
+const liveClientWords = ({ name, origin }) => (origin ? `“${name}” at ${origin}` : `“${name}”, a program on this computer,`)
+
+/** "a", "a and b", "a, b and c" */
+const liveList = (items) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`)
+
+/** `asked`: a client asked for it, rather than the person in Settings, who decides again what was declined. */
+async function setLiveAllowed(win, what, on, asked = false) {
+  if (!asked) liveDeclined.delete(what)
+  if (!Object.hasOwn(LIVE_CHANGES, what) || !liveLink || liveMay[what] === on) return liveLinkState()
+  if (on) {
+    const link = liveLink
+    const [message, detail] = LIVE_CHANGES[what]
+    const opts = asked
+      ? { type: 'question', title: 'Live Link', message: `A program connected over the live link asks to ${LIVE_ASKED[what]}.`, detail: `Allow lets every program or web page connected over the link do this, until you turn it off in Settings > Live link. ${detail}`, buttons: ['Allow', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true }
+      : { type: 'question', title: 'Live Link', message, detail: `This is for every program or web page connected over the link. ${detail}`, buttons: ['Allow', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true }
+    const { response } = await (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+    // (the link was turned off while the question was open)
+    if (response !== 0 || liveLink !== link) return liveLinkState()
+  }
+  liveMay = { ...liveMay, [what]: on }
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
+/** A new token, which whoever has the old one does not have: they are disconnected. */
+function newLiveToken() {
+  const old = tokenHash(liveToken)
+  liveToken = newToken()
+  // (a paired program has a token of its own, and stays)
+  liveHost.endWho(old, 'the token was replaced')
+  liveDeclined.clear()
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
+/** The token Settings shows, or a paired program's. Compared by hash, which says nothing of the token. */
+function acceptsLiveToken(given) {
+  const h = tokenHash(given)
+  return h === tokenHash(liveToken) || liveClients.some((c) => c.hash === h)
+}
+
+// A program asks to connect, and the person is asked, once for requests that come together from one place. After a
+// Cancel that place is not asked again, so a page cannot keep putting the question on the screen: a web page until
+// Settings > Live link asks it again (liveRefused, kept across launches), a program that is not a page until the app
+// restarts, since all of those share one name.
+const livePairDeclined = new Set()
+const livePairing = new Map()
+/** A token of its own for a program the person lets connect, or null. */
+function pairLiveClient({ name, origin, wants = [] }) {
+  const from = origin ?? 'a program on this computer'
+  if (!liveLink || livePairDeclined.has(from) || (origin && liveRefused.includes(origin))) return Promise.resolve(null)
+  if (!livePairing.has(from)) {
+    const link = liveLink
+    // one question for all of it: connecting, and each change it will make
+    const doing = wants.filter((w) => Object.hasOwn(LIVE_ASKED, w))
+    const opts = {
+      type: 'question',
+      title: 'Live Link',
+      // the page's address is the browser's word for it; the name is the program's own, so it is quoted
+      message: `${liveClientWords({ name, origin })} asks to connect to the live link${doing.length ? `, and to ${liveList(doing.map((w) => LIVE_ASKED[w]))}` : ''}.`,
+      detail:
+        (origin ? `This is a web page open in a browser. Allow it only if you opened that page to use with this app.\n\n` : '') +
+        `It can then watch the program you run${doing.length ? ', and do what it asks here' : ''}, and nothing more without asking you. Settings > Live link lists it, with Remove.` +
+        (origin ? ' Cancel and this page is not asked about again.' : ''),
+      buttons: ['Allow', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    }
+    const asked = liveAsk(liveAskWindow(), opts).then(({ response }) => {
+      livePairing.delete(from)
+      // (the link was turned off while the question was open)
+      if (response !== 0 || liveLink !== link) {
+        if (response !== 0 && origin) {
+          liveRefused = [...liveRefused.filter((o) => o !== origin), origin]
+          rememberLiveLink()
+          broadcastLiveLink()
+        } else if (response !== 0) livePairDeclined.add(from)
+        return null
+      }
+      const token = newToken()
+      const allowed = Object.fromEntries(Object.keys(NO_LIVE_CHANGES).map((k) => [k, doing.includes(k)]))
+      liveClients = [...liveClients, { name, origin, hash: tokenHash(token), added: Date.now(), allowed }]
+      rememberLiveLink()
+      broadcastLiveLink()
+      return token
+    })
+    livePairing.set(from, asked)
+  }
+  return livePairing.get(from)
+}
+
+/** Settings > Live link's Ask again: a refused page may ask to connect once more. */
+function forgetLiveRefused(origin) {
+  if (!liveRefused.includes(origin)) return liveLinkState()
+  liveRefused = liveRefused.filter((o) => o !== origin)
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
+/** Settings > Live link's Remove: that program's token no longer works, and its streams end. */
+function removeLiveClient(id) {
+  const gone = liveClients.find((c) => c.hash.slice(0, 16) === id)
+  if (!gone) return liveLinkState()
+  liveClients = liveClients.filter((c) => c !== gone)
+  liveHost.endWho(gone.hash, 'this program was removed in Settings > Live link')
+  rememberLiveLink()
+  broadcastLiveLink()
+  return liveLinkState()
+}
+
 app.whenReady().then(() => {
   markLaunch('ready')
   // Electron grants every permission by default. Keep that for the app (pointer lock for walk mode, WebXR,
@@ -1558,6 +1874,7 @@ app.whenReady().then(() => {
   if (!packaged && process.env.DESKTOP_COI) enableCrossOriginIsolation()
   registerIpc()
   void startAgentDoor()
+  void startLiveLinkAtLaunch()
   // a promise either way, so a missing build reaches createWindow's error box instead of throwing here
   const url = prodMode ? Promise.resolve().then(prodUrl) : TARGET_URL
   appUrl = Promise.resolve(url)
@@ -1585,6 +1902,7 @@ app.whenReady().then(() => {
     lastAppWindow = owner
     const id = owner.webContents.id
     agentHost.focus(id)
+    liveHost.focus(id)
     if (menuWindowId === id) return
     menuWindowId = id
     lastEnabled = enabledByWindow.get(id) ?? {}

@@ -7,7 +7,7 @@ import { CARGO_CAP_FORK_POCKETS } from '../core/frame'
 import { clamp } from '../core/math'
 import { forkEntryProblem } from '../core/pallet'
 import { reportPartDiagnostic } from '../core/parts/partDiagnostics'
-import { arrayInstanceDeltas, composePartWorldInPlace, jointLimits, parseCopyGripName, posedInstanceInto, linkCollisionBox, POSE_STRIDE, qApply, qConjugate, qFromAxisAngle, qMul, resolvedGrabReach, resolvedGrabZone, rigLinkIndex, rigPoseBuffer, rigWorldPosesInto, shapeHalfExtents } from '../core/rig/rigPose'
+import { arrayInstanceDeltas, composePartWorldInPlace, jointLimits, parseCopyGripName, posedInstanceInto, linkCollisionBox, POSE_STRIDE, qApply, qConjugate, qFromAxisAngle, qMul, resolvedGrabReach, resolvedGrabZone, resolvedGripTakes, rigLinkIndex, rigPoseBuffer, rigWorldPosesInto, shapeHalfExtents, withinTurn } from '../core/rig/rigPose'
 import type { Quat, Vec3 } from '../core/rig/rigPose'
 import type { MountedOn } from '../core/scene/sceneMounts'
 import type { BodyHolds } from './bodyHolds'
@@ -48,6 +48,10 @@ export class RigDriver {
     private readonly rigMsByPart: Map<string, number>,
   ) {}
 
+  /** What a gripper takes of the cargo it closed on, when something other than "each load whole" decides it
+   *  (CargoFlow.gripTargets: a product in a fixture is lifted out of it). SimWorld sets it. */
+  gripTargets: ((picked: LiveBox[]) => LiveBox[]) | null = null
+
   /** a rig built for a part: driven from the next step on */
   add(rig: RigInstance): void {
     this.rigs.push(rig)
@@ -65,6 +69,11 @@ export class RigDriver {
       if ((rig.mountedOn !== undefined) !== (pass === 1)) continue
       const tr = perfParts ? performance.now() : 0
       const rec = rig.rec
+      // Parked, and its part not called since: nothing it is posed from can have changed, so nothing is compared.
+      // Only a call writes a part's joints, grips and sub poses, and a rig that is not mobile stands where it was
+      // built. A commanded gripper is the exception, as below: it looks for cargo on every step.
+      if (rig.settleSteps === 2 && rec.rigDirty !== true && rec.mobile !== true && rec.gripsOn !== true) continue
+      rec.rigDirty = false
       const rk = rec.partId ?? '#anon'
       // C-drive: a mobile part (one that called ctx.drive) has a live root pose on its behavior record that has
       // moved off the saved scene pose; compose the rig from it so the kinematic bodies follow as it navigates.
@@ -111,6 +120,8 @@ export class RigDriver {
         continue
       }
       rig.settleSteps = clean ? 1 : 0
+      // what the part reads back is written below (its measured joints, what its grippers hold)
+      rec.feedbackRev = (rec.feedbackRev ?? 0) + 1
       if (!clean) rig.applied = snapshotRigInputs(rec, rootPos, rootYaw, rootQuat)
       reportUnknownRigNames(rig)
       // FK straight into a flat per-rig buffer (7 floats/link). A Map form allocates ~500 short-lived
@@ -177,10 +188,14 @@ export class RigDriver {
           const li = linkIdx.get(e.name)
           if (li === undefined) continue
           const o = li * POSE_STRIDE
-          e.origin = [poses[o]!, poses[o + 1]!, poses[o + 2]!]
+          // (a beam re-aimed to where it already was keeps its arrays: a new one reads as a beam that moved, and
+          // its part's beam box is measured again, SensorRegistry.nothingNear)
+          const ox = poses[o]!, oy = poses[o + 1]!, oz = poses[o + 2]!
+          if (e.origin[0] !== ox || e.origin[1] !== oy || e.origin[2] !== oz) e.origin = [ox, oy, oz]
           const d = qApply([poses[o + 3]!, poses[o + 4]!, poses[o + 5]!, poses[o + 6]!], e.axis)
           const len = Math.hypot(d[0], d[1], d[2]) || 1
-          e.dir = [d[0] / len, d[1] / len, d[2] / len]
+          const dx = d[0] / len, dy = d[1] / len, dz = d[2] / len
+          if (e.dir[0] !== dx || e.dir[1] !== dy || e.dir[2] !== dz) e.dir = [dx, dy, dz]
         }
       }
       if (perfParts) this.rigMsByPart.set(rk, (this.rigMsByPart.get(rk) ?? 0) + (performance.now() - tr))
@@ -258,21 +273,46 @@ export class RigDriver {
           const he = shapeHalfExtents(link.shape, linkCollisionBox(link))
           picked = grabbableBoxesInReach(this.boxes, this.holds.holders, this.cargo.stepSnapshot(), gw.pos, (Math.max(he[0], he[1], he[2]) + resolvedGrabReach(link, rig.params)) * s)
         }
+        // A gripper made for one part (grip.takes) takes the nearest body of that part its volume holds, and only
+        // if it lies within the limits the gripper sets; it then holds it at its own place, not as it lay (unless
+        // it is told not to move it).
+        const takes = resolvedGripTakes(link)
+        if (takes) picked = this.pickForTakes(picked, takes, gw, s)
         // a gripper that closes on any piece of a unit load takes the whole unit, held as the one body it is (by its
         // anchor piece, whose body is the unit's)
         if (picked.length) {
           const seen = new Set<number>()
+          if (this.gripTargets) picked = this.gripTargets(picked)
           picked = picked.map((box) => (box.unit ? box.unit.members[0]! : box)).filter((box) => !seen.has(box.id) && !!seen.add(box.id))
         }
         if (picked.length) {
           const inv = qConjugate(gw.quat)
-          const holds: { bodyId: number; offPos: Vec3; offQuat: Quat }[] = []
+          const holds: { bodyId: number; offPos: Vec3; offQuat: Quat; reachX: number }[] = []
           for (const box of picked) {
             this.holds.claim(box, { kind: 'grip', rig, gripper: name })
             const bp = box.body.GetPosition()
             const bq = box.body.GetRotation()
-            const offPos = qApply(inv, [bp.GetX() - gw.pos[0], bp.GetY() - gw.pos[1], bp.GetZ() - gw.pos[2]])
-            holds.push({ bodyId: box.id, offPos, offQuat: qMul(inv, [bq.GetX(), bq.GetY(), bq.GetZ(), bq.GetW()]) })
+            // held as it lay, or at the gripper's own place for its part: the body is moved there from the next step
+            const snap = takes?.snap === true
+            const offPos: Vec3 = snap ? [takes.at[0] * s, takes.at[1] * s, takes.at[2] * s] : qApply(inv, [bp.GetX() - gw.pos[0], bp.GetY() - gw.pos[1], bp.GetZ() - gw.pos[2]])
+            const offQuat = snap ? takes.quat : qMul(inv, [bq.GetX(), bq.GetY(), bq.GetZ(), bq.GetW()])
+            // how far the load reaches from the gripper along its X, either side, in the rig's own units (the world's
+            // over its scale): its extent across X plus how far off centre it sits. A clamp's pads close to this. A
+            // box's extent is its half extents through the rotation's first row; a unit load's (one body of several
+            // pieces) is its world bounds' half size through the gripper's X axis
+            let extentX: number
+            if (box.unit) {
+              const b = box.body.GetWorldSpaceBounds()
+              const half: Vec3 = [(b.mMax.GetX() - b.mMin.GetX()) / 2, (b.mMax.GetY() - b.mMin.GetY()) / 2, (b.mMax.GetZ() - b.mMin.GetZ()) / 2]
+              const ax = qApply(gw.quat, [1, 0, 0])
+              const centre = qApply(inv, [(b.mMax.GetX() + b.mMin.GetX()) / 2 - gw.pos[0], (b.mMax.GetY() + b.mMin.GetY()) / 2 - gw.pos[1], (b.mMax.GetZ() + b.mMin.GetZ()) / 2 - gw.pos[2]])
+              extentX = Math.abs(centre[0]) + Math.abs(ax[0]) * half[0] + Math.abs(ax[1]) * half[1] + Math.abs(ax[2]) * half[2]
+            } else {
+              const [qx, qy, qz, qw] = offQuat
+              const r0 = [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)]
+              extentX = Math.abs(offPos[0]) + Math.abs(r0[0]!) * box.hx + Math.abs(r0[1]!) * box.hy + Math.abs(r0[2]!) * box.hz
+            }
+            holds.push({ bodyId: box.id, offPos, offQuat, reachX: extentX / rig.scale })
           }
           rig.grips.set(name, holds)
           this.checkForkFit(rig, link, picked, holds)
@@ -291,8 +331,39 @@ export class RigDriver {
     // behavior reads it next tick via ctx.measured.grips. `names` = commanded ∪ held ∪ emptied, so a just-released
     // gripper gets an explicit false - the merged feedback never goes stale.
     const heldNow: Record<string, boolean> = {}
-    for (const name of names) heldNow[name] = rig.grips.has(name)
+    let widths: Record<string, number> | undefined
+    for (const name of names) {
+      const held = rig.grips.get(name)
+      heldNow[name] = held !== undefined
+      if (held?.length) (widths ??= {})[name] = held.reduce((w, h) => Math.max(w, h.reachX ?? 0), 0)
+    }
     rig.rec.heldGrips = heldNow
+    rig.rec.heldWidths = widths
+  }
+
+  /** What a gripper made for one part takes of the bodies in its volume: the nearest one of that part that stands on
+   *  its own and lies within the gripper's limits, or nothing. `gw` is the gripper link's world pose, `s` the rig's
+   *  scale. The nearest by distance, then by id, so the choice is the same on every run. */
+  private pickForTakes(inVolume: readonly LiveBox[], takes: NonNullable<ReturnType<typeof resolvedGripTakes>>, gw: { pos: Vec3; quat: Quat }, s: number): LiveBox[] {
+    const inv = qConjugate(gw.quat)
+    let best: LiveBox | null = null
+    let bestD = Infinity
+    for (const box of inVolume) {
+      if (box.product !== takes.part || box.unit) continue
+      const bp = box.body.GetPosition()
+      const local = qApply(inv, [bp.GetX() - gw.pos[0], bp.GetY() - gw.pos[1], bp.GetZ() - gw.pos[2]])
+      const d = Math.hypot(local[0] - takes.at[0] * s, local[1] - takes.at[1] * s, local[2] - takes.at[2] * s)
+      if (takes.reach !== undefined && d > takes.reach * s) continue
+      if (takes.maxTurn !== undefined) {
+        const bq = box.body.GetRotation()
+        if (!withinTurn(takes.maxTurn, takes.quat, qMul(inv, [bq.GetX(), bq.GetY(), bq.GetZ(), bq.GetW()]))) continue
+      }
+      if (d < bestD || (d === bestD && best !== null && box.id < best.id)) {
+        best = box
+        bestD = d
+      }
+    }
+    return best ? [best] : []
   }
 
   /**

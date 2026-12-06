@@ -4,7 +4,8 @@ import type { CargoShapeRef, FrameBeamHit, FrameDressing } from '../core/frame'
 import type { FlowFact } from '../core/flow/flowFacts'
 import type { SubPose } from '../core/rig/rigPose'
 import type { PartDiagnosticsEvent } from '../core/parts/partDiagnostics'
-import type { PlcFrameWire } from './plcHost'
+import type { FrameRecordField, RecordPatch } from './frameWire'
+import type { PlcFrameSent } from './plcHost'
 import type { WiredBindings } from '../plc/link/plcLink'
 import type { PlcRun } from './plcGroup'
 import type { TagValue } from '../plc/types'
@@ -12,13 +13,16 @@ import type { TagValue } from '../plc/types'
 export type MainToWorker =
   | { type: 'warmup' }
   // the page's hang beacon (core/parts/partScript.ts setPartCallBeacon): part code marks itself in it, so a page that
-  // stops getting frames can name the part the worker is stuck in. Sent once, before anything else.
-  | { type: 'beacon'; buffer: SharedArrayBuffer }
+  // stops getting frames can name the part the worker is stuck in. `progress` counts the step loop's ticks, which the
+  // page's watchdog (sim/client.ts) reads as a sign of life while a paused loop sends no frames. Sent once, before
+  // anything else.
+  | { type: 'beacon'; buffer: SharedArrayBuffer; progress: SharedArrayBuffer }
   // hz: the scene's physics step rate (EditorState.simHz). Fixed for the world's lifetime, so a rate
   // change applies on the next start; a mid-run change would make one run two different machines.
   // deferStepping: build the world but don't start the loop; the caller sends 'beginStepping' once it has
   // finished furnishing it (see that message).
-  | { type: 'start'; scene: SceneJSON; hz: SimRate; deferStepping?: boolean }
+  // sandboxed: the page confines part code (core/parts/partSandbox.ts), so a worker that cannot refuses the run
+  | { type: 'start'; scene: SceneJSON; hz: SimRate; deferStepping?: boolean; sandboxed?: boolean }
   // Release a world started with `deferStepping`. The frame-1 problem it exists for: 'setDrivenTags' and
   // 'runProgram' are posted after 'start', so a world that began stepping on arrival would run its first
   // behavior tick with an empty driven set, and every comms part reading `tagDriven(tag) ? readTag(tag) :
@@ -118,6 +122,11 @@ export type StepStats = {
   /** cumulative split of plcTotalMs (PlcHost.perf): tag writes latched in / the scans / the image handed back.
    *  Absent while no program is attached. */
   plcSplit?: { inputsMs: number; scanMs: number; imageMs: number; scans: number }
+  /** the controller scans on a worker of its own (sim/plcThread.ts). `plcTotalMs` is then the time this worker
+   *  waited for scans, and `plcSplit` their cost over there. */
+  plcThread?: true
+  /** the controller is the one the run before had, restarted for this run and not compiled again (sim/worker.ts) */
+  plcKept?: true
   /** the slowest single step() since the world was built, split by phase (SimWorld.worstStep), and how many
    *  steps overran one 60 Hz frame. What averages hide: one long step is a freeze however low the mean. */
   worstStep?: { ms: number; step: number; boxes: number; cull: number; behaviors: number; drives: number; facets: number; solver: number }
@@ -173,6 +182,8 @@ export type WorkerToMain =
       // present; neither `dressings` nor `dressingsPatch` = nothing is dressed.
       partIds?: readonly (string | null)[]
       partIdsKept?: true
+      // The records by part cross only as far as they changed too (frameWire.ts FRAME_RECORDS): each is here whole,
+      // or patched in `recordPatches`, or named in `recordsKept`; none of the three = the frame has no such record.
       joints?: Record<string, Record<string, number>>
       subPoses?: Record<string, Record<string, SubPose>>
       copySpeeds?: Record<string, Record<string, number[]>>
@@ -183,6 +194,8 @@ export type WorkerToMain =
       basePoses?: Record<string, { pos: [number, number, number]; yaw: number }>
       conveyorSpeeds?: Record<string, number>
       beamHits?: Record<string, Record<string, FrameBeamHit>>
+      recordsKept?: readonly FrameRecordField[]
+      recordPatches?: Partial<Record<FrameRecordField, RecordPatch>>
       dressings?: readonly Readonly<FrameDressing>[]
       dressingsPatch?: { length: number; changed: [number, Readonly<FrameDressing>][] }
       // each body's own shape key, and the shapes the client has not had yet (frameWire.ts); none = no body has one
@@ -196,7 +209,7 @@ export type WorkerToMain =
       paused?: true
       // in-worker PLC state (watch / %I / %Q / scan telemetry), present while a program is attached -
       // the main thread's watch table and IO monitor render from this, at frame cadence
-      plc?: PlcFrameWire
+      plc?: PlcFrameSent
       // Flow facts (core/flow/flowFacts.ts) collected by the steps since the last posted frame: what physically happened to
       // the cargo (dropped, lost, tipped, a sensor flicker, a stall). The sim computes them every step and ships them
       // batched here, so none is lost to the frame cadence. A fact that unfolds (a stall) is sent when it starts and
@@ -204,6 +217,9 @@ export type WorkerToMain =
       flowFacts?: FlowFact[]
       stepStats: StepStats
     }
+  // a paused loop's sign of life, about once a second, sent only where memory cannot be shared (no 'beacon' progress
+  // counter): a paused world sends no frames, and the page's watchdog would take its silence for a hang
+  | { type: 'alive' }
   // the end of a 'step' that carried a `seq`: the sim time reached and the steps taken. `interrupted`: a resume (or a
   // world that was running) ended it before it was done. Posted after the frame that shows the last step.
   | { type: 'stepped'; seq: number; simTime: number; steps: number; interrupted?: true }

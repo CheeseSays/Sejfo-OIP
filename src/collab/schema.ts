@@ -3,12 +3,17 @@ import { sanitizeParents } from '../core/scene/hierarchy'
 import { normalizePart } from '../core/scene/scene'
 import { PART_DEFS, SCENE_VERSION, toSimRate } from '../core/types'
 import { fromRoomEntry, toRoomEntry } from './roomAssets'
+import { base64ToBytes, bytesToBase64 } from '../core/parts/partAssets'
+import { projectModule, validateProjectModule, type ProjectModule } from '../core/project/projectModule'
 import type { ParamSpec, ParamValue, PartInstance, PartType, SceneJSON, SdkPart, SimRate } from '../core/types'
 import { upgradeStoredPackage } from '../core/parts/partUpgrade'
+import { validatePartPackage } from '../core/parts/partValidate'
+import { withRecordedEmptyMaterials } from '../core/parts/partOrigin'
 import type { PartPackage } from '../core/parts/partPackage'
 import { validateController } from '../core/controller'
 import { validateScenePlcs } from '../core/scene/scenePlcs'
 import { readSavedUnits } from '../core/scene/sceneUnits'
+import { readDisplayList } from '../core/scene/sceneDisplay'
 import type { Controller } from '../core/controller'
 import { storedDialect } from '../core/dialect'
 import { changedSpan } from '../core/textDiff'
@@ -54,6 +59,10 @@ export const ST_CONTROLLER_META = 'stController'
  *  same reason as the table. Absent for IEC, so a room with an IEC program never gains the key; any other value is
  *  kept as the room holds it, which is what lets a build that cannot run it leave it alone. */
 export const ST_DIALECT_META = 'stDialect'
+/** `meta` key holding the room's compiled program (core/project/projectModule.ts) as one JSON atom: its name, and its
+ *  bytes and its manifest as the part assets are held, by hash in the room's asset store (roomAssets.ts). One atom, so
+ *  no peer ever reads one module's bytes with another's manifest. */
+export const PLC_MODULE_META = 'plcModule'
 /**
  * packages : Y.Map<packageId, Y.Map>   one Y.Map per custom-part PACKAGE (geometry + behavior script +
  *   params). A custom part instance in `parts` is just a packageId reference; this is where the definition
@@ -130,6 +139,58 @@ export function readStDoc(ydoc: Y.Doc): { source: string; scanMs: number | undef
     controller: readController(metaMap(ydoc).get(ST_CONTROLLER_META)),
     ...(dialect !== undefined ? { dialect } : {}),
   }
+}
+
+/** The room's compiled program: none, one whose bytes are not here yet, one that does not read, or the module. */
+export type RoomModule = { state: 'none' } | { state: 'arriving'; name: string } | { state: 'bad'; name: string; error: string } | { state: 'here'; module: ProjectModule }
+
+// the last one read from each room, by its text: every meta change re-reads it, and a module is identified by object
+const lastModule = new WeakMap<Y.Doc, { text: string; read: RoomModule }>()
+
+export function readPlcModule(ydoc: Y.Doc): RoomModule {
+  const text = metaMap(ydoc).get(PLC_MODULE_META)
+  if (typeof text !== 'string') return { state: 'none' }
+  const last = lastModule.get(ydoc)
+  if (last?.text === text) return last.read
+  const read = decodeModule(text)
+  if (read.state !== 'arriving') lastModule.set(ydoc, { text, read })
+  return read
+}
+
+function decodeModule(text: string): RoomModule {
+  let name = 'program'
+  try {
+    const atom = JSON.parse(text) as { name?: unknown; wasm?: unknown; manifest?: unknown }
+    if (typeof atom.name === 'string') name = atom.name
+    // (an entry that is not there is not one on its way)
+    if (!atom.wasm || !atom.manifest) return { state: 'bad', name, error: 'it is not whole' }
+    // both asked for before either is waited on, so both are fetched at once
+    const parts = [atom.wasm, atom.manifest].map((e) => fromRoomEntry(e) as { data?: unknown } | undefined)
+    if (parts.some((p) => p === undefined)) return { state: 'arriving', name }
+    const [wasm, manifest] = parts.map((p) => (typeof p?.data === 'string' ? base64ToBytes(p.data) : null))
+    if (!wasm || !manifest) return { state: 'bad', name, error: 'it is not whole' }
+    const made = projectModule(name, wasm, JSON.parse(new TextDecoder().decode(manifest)) as Record<string, unknown>)
+    const checked = validateProjectModule(made)
+    if (!checked.ok) return { state: 'bad', name, error: checked.error }
+    return { state: 'here', module: checked.module! }
+  } catch (e) {
+    return { state: 'bad', name, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** Put a compiled program in the room, or take it out (null). */
+export function writePlcModule(ydoc: Y.Doc, module: ProjectModule | null, origin: unknown = LOCAL_ORIGIN): void {
+  const meta = metaMap(ydoc)
+  if (module === null) {
+    if (meta.has(PLC_MODULE_META)) ydoc.transact(() => meta.delete(PLC_MODULE_META), origin)
+    return
+  }
+  const entry = (data: string): unknown => toRoomEntry({ data })
+  const text = JSON.stringify({ name: module.name, wasm: entry(module.data), manifest: entry(bytesToBase64(new TextEncoder().encode(JSON.stringify(module.manifest)))) })
+  if (meta.get(PLC_MODULE_META) === text) return
+  // what this client wrote is what it holds: it is not decoded again into another object
+  lastModule.set(ydoc, { text, read: { state: 'here', module } })
+  ydoc.transact(() => meta.set(PLC_MODULE_META, text), origin)
 }
 
 /** A dialect from its doc atom, in its kept form (core/dialect.ts storedDialect): undefined for IEC or none. */
@@ -251,6 +312,38 @@ export function writePlcs(ydoc: Y.Doc, plcs: SceneJSON['plcs']): void {
   else metaMap(ydoc).set(PLCS_META, text)
 }
 
+/** `meta` key holding the room's scene's display list (SceneJSON.display, core/scene/sceneDisplay.ts) as JSON. Part of
+ *  the scene like the controllers: an edit, undoable, read by docToScene, and a change to it rebuilds the scene. */
+export const DISPLAY_META = 'display'
+
+// the last list read from each room, by its text, as lastPlcs: the same array while a peer drags, so Present and the
+// toolbar don't re-render on every remote transaction
+const lastDisplay = new WeakMap<Y.Doc, { text: string; display: SceneJSON['display'] }>()
+
+/** the room scene's display list, read like any other untrusted copy of it; absent when the room has none */
+export function readDisplay(ydoc: Y.Doc): SceneJSON['display'] {
+  const v = metaMap(ydoc).get(DISPLAY_META)
+  if (typeof v !== 'string') return undefined
+  const last = lastDisplay.get(ydoc)
+  if (last?.text === v) return last.display
+  let display: SceneJSON['display']
+  try {
+    display = readDisplayList(JSON.parse(v))
+  } catch {
+    display = undefined
+  }
+  lastDisplay.set(ydoc, { text: v, display })
+  return display
+}
+
+/** write the room scene's display list; a no-op when unchanged. Call inside the caller's transaction. */
+export function writeDisplay(ydoc: Y.Doc, display: SceneJSON['display']): void {
+  const text = display === undefined || display.length === 0 ? undefined : JSON.stringify(display)
+  if (metaMap(ydoc).get(DISPLAY_META) === text) return
+  if (text === undefined) metaMap(ydoc).delete(DISPLAY_META)
+  else metaMap(ydoc).set(DISPLAY_META, text)
+}
+
 /** `meta` key holding the room's scene's physics step rate (Hz; core/project/project.ts ProjectMachine.simHz). It sits beside the scene's version, not with the
  *  program: the rate is a property of the world, and every peer steps its own - so a room that did not
  *  carry it would have two people watching the same line behave differently. */
@@ -358,7 +451,9 @@ export function readEditFeed(ydoc: Y.Doc): FeedEvent[] {
 /** split a package into its three doc fields (see PACKAGES_KEY) - `blob` is '' when there's nothing heavy */
 function packageFields(pkg: PartPackage): { behavior: string; def: string; blob: string } {
   const { behavior, assets, materials, thumbnail, ...def } = pkg
-  const heavy = (assets && assets.length) || (materials && materials.length) || thumbnail
+  // an empty list is sent too: a part's fingerprint tells an empty list from none (core/parts/partOrigin.ts), so
+  // dropping one would make every peer read an untouched part as edited
+  const heavy = assets || materials || thumbnail
   return {
     behavior: behavior ?? '',
     def: JSON.stringify(def),
@@ -367,8 +462,35 @@ function packageFields(pkg: PartPackage): { behavior: string; def: string; blob:
   }
 }
 
-/** reconstruct a package from its per-package Y.Map, or null if it's malformed */
+// What each entry said when it was last checked, and the answer: a room is read on every change to it, and the fields
+// are the same strings until someone writes them.
+const checked = new WeakMap<Y.Map<unknown>, { def: unknown; behavior: unknown; blob: unknown; ok: boolean }>()
+
+/** Does the package read from `m` pass the check a stored project's packages pass? A bad one makes a project that
+ *  holds it unopenable (core/project/project.ts), and the owner's project is written back from the room. */
+function packageIsValid(id: string, m: Y.Map<unknown>, pkg: PartPackage): boolean {
+  const [def, behavior, blob] = [m.get('def'), m.get('behavior'), m.get('blob')]
+  const was = checked.get(m)
+  if (was && was.def === def && was.behavior === behavior && was.blob === blob) return was.ok
+  const problems = validatePartPackage(pkg)
+  if (problems.length > 0) console.warn(`[room] the part "${id}" was left out: ${problems.map((p) => `${p.field} ${p.message}`).join('; ')}`)
+  checked.set(m, { def, behavior, blob, ok: problems.length === 0 })
+  return problems.length === 0
+}
+
+/** A package from its per-package Y.Map, or null when it cannot be read: malformed, invalid, saved by a newer build, or
+ *  waiting for a model. Never throws, since an entry is whatever a peer wrote. */
 export function packageFromMap(id: string, m: Y.Map<unknown>): PartPackage | null {
+  try {
+    const pkg = decodePackage(id, m)
+    return pkg && packageIsValid(id, m, pkg) ? pkg : null
+  } catch (e) {
+    console.warn(`[room] the part "${id}" could not be read`, e)
+    return null
+  }
+}
+
+function decodePackage(id: string, m: Y.Map<unknown>): PartPackage | null {
   const def = m.get('def')
   const behavior = m.get('behavior')
   if (typeof def !== 'string' || typeof behavior !== 'string') return null
@@ -398,7 +520,8 @@ export function packageFromMap(id: string, m: Y.Map<unknown>): PartPackage | nul
       // a malformed blob loses the meshes but keeps geometry+behavior loadable
     }
   }
-  return pkg
+  // an entry written without its empty materials list gets it back when its records say it had one
+  return withRecordedEmptyMaterials(pkg)
 }
 
 /**
@@ -434,6 +557,15 @@ export function editedPackageIds(ydoc: Y.Doc): Set<string> {
   const out = new Set<string>()
   packagesMap(ydoc).forEach((m, id) => {
     if (m instanceof Y.Map && m.get('edited') === true) out.add(id)
+  })
+  return out
+}
+
+/** The ids the room has an entry for and this client cannot read (packageFromMap): not deleted, only not here. */
+export function unreadPackageIds(ydoc: Y.Doc): Set<string> {
+  const out = new Set<string>()
+  packagesMap(ydoc).forEach((m, id) => {
+    if (!(m instanceof Y.Map) || packageFromMap(id, m) === null) out.add(id)
   })
   return out
 }
@@ -556,7 +688,9 @@ export function makePartMap(part: PartInstance): Y.Map<unknown> {
 /** reconstruct a single part from its Y.Map, or null if it's malformed/unknown */
 function partFromMap(id: string, m: Y.Map<unknown>): PartInstance | null {
   const type = m.get('type')
-  if (typeof type !== 'string' || !(type in PART_DEFS)) return null
+  // own keys only: `in` also answers for 'constructor' and the rest of Object.prototype, and a part of such a type
+  // has no params to read, so the room would fail to open for everyone
+  if (typeof type !== 'string' || !Object.hasOwn(PART_DEFS, type)) return null
   // an SDK part without its package reference resolves to no geometry, no params and no behavior:
   // malformed, not renderable. (Also the shape written by pre-fix clients, which dropped packageId.)
   const packageId = m.get('packageId')
@@ -634,6 +768,8 @@ export function docToScene(ydoc: Y.Doc): SceneJSON {
   Object.assign(scene, readUnits(ydoc))
   const plcs = readPlcs(ydoc)
   if (plcs !== undefined) scene.plcs = plcs
+  const display = readDisplay(ydoc)
+  if (display !== undefined) scene.display = display
   return scene
 }
 
@@ -657,5 +793,6 @@ export function sceneToDoc(scene: SceneJSON, ydoc: Y.Doc, origin: unknown = LOCA
     meta.set('version', scene.version)
     writeUnits(ydoc, scene)
     writePlcs(ydoc, scene.plcs)
+    writeDisplay(ydoc, scene.display)
   }, origin)
 }

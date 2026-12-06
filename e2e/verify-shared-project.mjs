@@ -12,12 +12,12 @@
 //
 // Run: node e2e/verify-shared-project.mjs [--headed]
 /* global process, console, window, document, localStorage, location, URL, setTimeout, clearTimeout */
-import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { chromium } from 'playwright'
 import { freePort } from './_port.mjs'
+import { startCollabServer } from './_collabServer.mjs'
 import { startServer } from './_server.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -31,21 +31,7 @@ function check(name, ok, info = '') {
 
 const collabPort = await freePort()
 process.env.VITE_COLLAB_URL = `ws://localhost:${collabPort}`
-const collab = spawn('node', ['index.mjs'], {
-  cwd: join(here, '..', 'server'),
-  env: { ...process.env, PORT: String(collabPort), DB_PATH: join(tmpdir(), `oip-collab-shared-${collabPort}.sqlite`) },
-  shell: true,
-  stdio: ['ignore', 'pipe', 'pipe'],
-})
-await new Promise((resolve, reject) => {
-  const t = setTimeout(() => reject(new Error('collab server did not start')), 15000)
-  collab.stdout.on('data', (d) => {
-    if (String(d).includes('listening')) {
-      clearTimeout(t)
-      resolve()
-    }
-  })
-})
+const collab = await startCollabServer({ port: collabPort, dbPath: join(tmpdir(), `oip-collab-shared-${collabPort}.sqlite`) })
 const { url: APP_URL } = await startServer({ isolated: true })
 
 const waitForApp = (page) => page.waitForFunction(() => !!(window.__oip && window.__oip.store && window.__oip.controller), undefined, { timeout: 120000, polling: 500 })
@@ -154,6 +140,8 @@ try {
   })())
 
   // ── Stop sharing ──
+  // watched from before the click: the notice dismisses itself after 8 s, which the owner's page loads below can outlast
+  const toldWhy = o.waitForFunction(() => /shared project was closed/.test(document.body?.innerText ?? ''), undefined, { timeout: 120000, polling: 250 }).then(() => true, () => false)
   await page.locator('button.share-button').click()
   await page.locator('[data-testid=share-stop-sharing]').click()
   await page.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 })
@@ -169,9 +157,9 @@ try {
   // Stop sharing closed the room (server/roomOwners.mjs): the collaborator in it is sent back, and told
   await o.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 }).catch(() => {})
   await waitForApp(o)
-  const told = await o.evaluate(() => ({ room: new URL(location.href).searchParams.get('room'), notice: document.body.innerText }))
+  const told = await o.evaluate(() => ({ room: new URL(location.href).searchParams.get('room') }))
   check('a collaborator still in the room is sent back when it closes', told.room === null && !(await o.evaluate(() => window.__oip.store.getState().collab)), JSON.stringify({ room: told.room }))
-  check('...and told why', /shared project was closed/.test(told.notice))
+  check('...and told why', await toldWhy)
   // and the link no longer opens it, not even from the copy this browser cached
   await o.goto(`${APP_URL}?room=${room}`, { waitUntil: 'domcontentloaded', timeout: 180000 })
   await o.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 }).catch(() => {})

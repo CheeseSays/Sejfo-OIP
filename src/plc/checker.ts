@@ -1,6 +1,6 @@
 // The IEC 61131-3 type checker. It resolves every name and type in a parsed program and annotates
 // every expression with its IEC type, or reports why the program is not one this subset (and a
-// real IEC compiler) would build. The interpreter, the emitter and both exporters consume the
+// real IEC compiler) would build. Both scan engines and both exporters consume the
 // annotated AST it hands back; none of them re-derives a type.
 //
 // It is the strict IEC rule set, and it is separate from the runtime for that reason:
@@ -16,7 +16,7 @@ import { buildEnv, buildExternals, definedType, duplicateName, foldCapacities, r
 import { lex } from './lexer'
 import { parse } from './parser'
 import { type CheckedProgram, containsFb, controllerTags, type EnumDefMap, type Env, type FbDefMap, funcDecls, type FuncDefMap, identKey, type InterfaceDefMap, type StructDefMap, type SubrangeDefMap } from './program'
-import { isBitString, isInt, wrap } from './runtime'
+import { is64, isBitString, isInt, wrap } from './runtime'
 import type { AliasDef, Ast, Decl, Diagnostic, FbDef, FuncDef, ProgramDef } from './types'
 import { isArray, StError } from './types'
 
@@ -26,7 +26,25 @@ const MAX_DIAGNOSTICS = 100
 
 /** Lex, parse, and type-check every POU. Returns the annotated AST + def maps. Throws StError. */
 export function parseAndCheck(source: string): CheckedProgram {
+  if (kept && kept.source === source) {
+    const { program } = kept
+    kept = null
+    return program
+  }
   return checkAst(parse(lex(source), null), null)
+}
+
+// A realm that both lists a program's problems and compiles it (the editor's program worker) reads the text once for
+// the two: `diagnostics` keeps the program it checked when that found no error, and the next `parseAndCheck` of the
+// same text takes it. With no error the two checks do the same work, and a warning is only something said beside it.
+// The program is handed out once, because whoever gets a checked program may write to it. Off unless asked for: a
+// kept program is the whole tree, held until it is taken.
+let keeping = false
+let kept: { source: string; program: CheckedProgram } | null = null
+/** Whether `diagnostics` keeps the program it checked for the next `parseAndCheck` of the same text. */
+export function keepCheckedPrograms(on: boolean): void {
+  keeping = on
+  kept = null
 }
 
 /** The checking core. With a `sink` it records what it can and keeps going; without one the
@@ -53,7 +71,11 @@ function checkAst(ast: Ast, sink: Diagnostic[] | null): CheckedProgram {
     const prev = definedType(structDefs, subrangeDefs, def.name)
     if (prev) throw duplicateName('type', def.name, prev, def.pos)
     if (!isInt(def.base)) throw new StError(`a subrange base must be an integer type, not ${def.base}`, def.pos, def.name.length)
-    if (wrap(def.base, def.lo) !== def.lo || wrap(def.base, def.hi) !== def.hi) {
+    if (is64(def.base)) {
+      // bounds are kept as numbers, which hold a whole number exactly up to 2^53
+      if (!Number.isSafeInteger(def.lo) || !Number.isSafeInteger(def.hi)) throw new StError(`a subrange bound past 2^53 is not supported (${def.lo}..${def.hi})`, def.pos, def.name.length)
+      if (def.base !== 'LINT' && def.lo < 0) throw new StError(`${def.lo}..${def.hi} does not fit in ${def.base}`, def.pos, def.name.length)
+    } else if (wrap(def.base, def.lo) !== def.lo || wrap(def.base, def.hi) !== def.hi) {
       throw new StError(`${def.lo}..${def.hi} does not fit in ${def.base}`, def.pos, def.name.length)
     }
     subrangeDefs.set(identKey(def.name), def)
@@ -347,7 +369,10 @@ function diagnosticsOf(source: string, limit: number): Diagnostic[] {
     // Type-check only once the program parses. Checking a partial AST reports cascades of
     // consequences - "undeclared variable" for everything after a broken VAR block - that
     // bury the one real mistake, so syntax errors are reported on their own.
-    if (out.length === 0) checkAst(ast, out)
+    if (out.length === 0) {
+      const program = checkAst(ast, out)
+      if (keeping && out.every((d) => d.severity === 'warning')) kept = { source, program }
+    }
   } catch (e) {
     // something the recovery could not absorb: a bad character, an unterminated block
     if (!(e instanceof StError)) throw e // not a source-level error (a bug) - don't swallow it

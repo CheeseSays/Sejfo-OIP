@@ -5,7 +5,7 @@ import { clamp, isHexColor, isHexColorA, normalizeHexColorList, splitHexAlpha } 
 import { isRealBound, partParamSpecs } from '../../../core/packageParams'
 import { locatedVariables } from '../../../plc/locatedIndex'
 import { METRIC_DISPLAY, unitView, type DisplayUnits } from '../../../core/units'
-import type { BuildingWallRule, NumberParamSpec, ParamSpec, ParamValue, PartInstance } from '../../../core/types'
+import type { BuildingWallRule, NumberParamSpec, ParamSpec, ParamValue, PartInstance, SdkPart } from '../../../core/types'
 
 export function isArrayKind(k: ParamSpec['kind']): boolean {
   return k === 'wallRules' || k === 'numberList'
@@ -73,7 +73,14 @@ function formatParamDefault(spec: ParamSpec, system: DisplayUnits): string {
  * default. Build that multi-line string (the native title attribute renders
  * the newlines) from the spec + its registered description.
  */
-export function buildParamTooltip(spec: ParamSpec, label: string, desc: string | undefined, system: DisplayUnits = METRIC_DISPLAY): string {
+export function buildParamTooltip(
+  spec: ParamSpec,
+  label: string,
+  desc: string | undefined,
+  system: DisplayUnits = METRIC_DISPLAY,
+  /** the selected parts' defaults differ (defaultsDiffer): name none */
+  noDefault = false,
+): string {
   // a tag's first line says what it carries, as the row's badge does: `Speed tag · REAL, m/s`
   const carries = spec.kind === 'tagRef' ? [spec.stType, spec.unit].filter(Boolean).join(', ') : ''
   const lines: string[] = [carries ? `${label} · ${carries}` : label]
@@ -92,7 +99,7 @@ export function buildParamTooltip(spec: ParamSpec, label: string, desc: string |
   }
   // a CODE tag's declared meanings (ParamSpec.values)
   if (spec.kind === 'tagRef' && spec.values?.length) meta.push(`Codes: ${spec.values.map((v) => `${v.value} = ${v.label}`).join(', ')}`)
-  const def = formatParamDefault(spec, system)
+  const def = noDefault ? '' : formatParamDefault(spec, system)
   if (def) meta.push(`Default: ${def}`)
   if (meta.length) lines.push('', ...meta)
   return lines.join('\n')
@@ -141,9 +148,54 @@ export function buildSceneTagIndex(allParts: readonly PartInstance[], program = 
   return { suggestions: [...signals.keys()].sort(), signals, located: locatedVariables(program) }
 }
 
-/** multi-edit: the shared value across the selection, flagged `mixed` when they disagree */
+/** The spec a part itself declares for `key`. A selection of different kinds shows the first kind's spec, and the
+ *  others may declare another default (sharedSpecs). Falls back to `shown` for a key the part doesn't declare. */
+export function ownSpec(part: PartInstance, shown: ParamSpec): ParamSpec {
+  return partParamSpecs(part).find((s) => s.key === shown.key) ?? shown
+}
+
+/** what a part with no stored value for this param takes: a boolean's `whenAbsent`, else the default */
+export function absentValue(spec: ParamSpec): ParamValue {
+  return spec.kind === 'boolean' ? (spec.whenAbsent ?? spec.default) : spec.default
+}
+
+/** a part's value for a param, its own absent value when it stores none */
+function partValue(part: PartInstance, key: string): ParamValue | undefined {
+  const v = (part.params as unknown as Record<string, ParamValue>)[key]
+  if (v !== undefined) return v
+  const spec = partParamSpecs(part).find((s) => s.key === key)
+  return spec ? absentValue(spec) : undefined
+}
+
+const kindKey = (p: PartInstance): string => (p.type === 'part' ? `part:${(p as SdkPart).packageId}` : p.type)
+
+/** ownSpec looked up once per kind, since a selection can hold a thousand parts of two kinds */
+function ownSpecsByKind(parts: readonly PartInstance[], shown: ParamSpec): Map<string, ParamSpec> {
+  const byKind = new Map<string, ParamSpec>()
+  for (const p of parts) {
+    const k = kindKey(p)
+    if (!byKind.has(k)) byKind.set(k, ownSpec(p, shown))
+  }
+  return byKind
+}
+
+/** whether any part's value differs from its own default (drives the revert affordance across a selection) */
+export function anyModified(parts: readonly PartInstance[], shown: ParamSpec): boolean {
+  const byKind = ownSpecsByKind(parts, shown)
+  return parts.some((p) => isModified(byKind.get(kindKey(p))!, partValue(p, shown.key)))
+}
+
+/** whether the selection's kinds declare different defaults for this field, so no one default is worth naming */
+export function defaultsDiffer(parts: readonly PartInstance[], shown: ParamSpec): boolean {
+  const want = JSON.stringify(absentValue(shown))
+  for (const s of ownSpecsByKind(parts, shown).values()) if (JSON.stringify(absentValue(s)) !== want) return true
+  return false
+}
+
+/** Multi-edit: the shared value across the selection, flagged `mixed` when they disagree. A part with no stored
+ *  value counts as its own default, which in a selection of different kinds need not be the first part's. */
 export function sharedParam(parts: readonly PartInstance[], key: string): { value: ParamValue | undefined; mixed: boolean } {
-  const read = (p: PartInstance) => (p.params as unknown as Record<string, ParamValue>)[key]
+  const read = (p: PartInstance) => partValue(p, key)
   const first = read(parts[0]!)
   for (let i = 1; i < parts.length; i++) {
     const v = read(parts[i]!)
@@ -151,6 +203,93 @@ export function sharedParam(parts: readonly PartInstance[], key: string): { valu
     if (!eq) return { value: first, mixed: true }
   }
   return { value: first, mixed: false }
+}
+
+/** One kind of part in a selection (one package, or one structural type): every param it declares, and the ones
+ *  its Inspector would show. */
+export interface SelectionKindSpecs {
+  all: readonly ParamSpec[]
+  editable: readonly ParamSpec[]
+}
+
+// What may differ between kinds without changing what a value means: how a field is shown or grouped, and its
+// default (a belt and a roller run at different speeds out of the box, but 1.5 m/s means the same on both).
+// ParamField reverts and marks "modified" against each part's own default (ownSpec). Everything else on a spec
+// has to match, so a field a later spec gains is never shared until it is listed here.
+const PRESENTATION_KEYS = new Set(['label', 'group', 'desc', 'placeholder', 'visibleWhen', 'hidden', 'default', 'whenAbsent'])
+
+/** a spec's meaning as a string: its fields minus presentation, keys sorted. A number's range is compared apart. */
+function specMeaning(spec: ParamSpec): string {
+  const sorted = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sorted)
+    if (v && typeof v === 'object') {
+      const o = v as Record<string, unknown>
+      return Object.fromEntries(Object.keys(o).sort().map((k) => [k, sorted(o[k])]))
+    }
+    return v
+  }
+  const rest = Object.fromEntries(
+    Object.entries(spec).filter(([k]) => !PRESENTATION_KEYS.has(k) && !(spec.kind === 'number' && (k === 'min' || k === 'max'))),
+  )
+  return JSON.stringify(sorted(rest))
+}
+
+/** the other params a field reads or writes beside its own (a preset's stamped list, a setpoint's number, ...) */
+function specReferences(spec: ParamSpec): string[] {
+  switch (spec.kind) {
+    case 'enum':
+      return spec.stamps ? [spec.stamps] : []
+    case 'text':
+      return spec.settings ? [spec.settings] : []
+    case 'number':
+      return typeof spec.bits === 'string' ? [spec.bits] : []
+    case 'tagRef':
+      return spec.setpointFor ? [spec.setpointFor] : []
+    case 'numberList':
+      return [spec.rowsOf, spec.rowNames].filter((k): k is string => !!k)
+    default:
+      return []
+  }
+}
+
+/**
+ * The fields a selection of different kinds of part edits together. A field is shared only when every kind shows
+ * it and declares it with the same meaning: kind, unit, step, options and so on. Only presentation and the
+ * default may differ, and then the first kind's presentation is shown. A number's range is the overlap of the kinds' ranges, so an edit
+ * stays inside every part's limits, and a field whose ranges don't overlap is left out. A field that reads another
+ * param (a preset's stamped list, a setpoint's number) is shared only when that param means the same on every
+ * kind too, since ParamField looks it up on the first part. With one kind this is its own editable list.
+ */
+export function sharedSpecs(kinds: readonly SelectionKindSpecs[]): ParamSpec[] {
+  const [first, ...others] = kinds
+  if (!first) return []
+  if (others.length === 0) return [...first.editable]
+  const sameEverywhere = (spec: ParamSpec, pick: (k: SelectionKindSpecs) => readonly ParamSpec[]) => {
+    const meaning = specMeaning(spec)
+    return others.every((k) => {
+      const o = pick(k).find((s) => s.key === spec.key)
+      return !!o && specMeaning(o) === meaning
+    })
+  }
+  const out: ParamSpec[] = []
+  for (const spec of first.editable) {
+    if (!sameEverywhere(spec, (k) => k.editable)) continue
+    const refsMatch = specReferences(spec).every((key) => {
+      const ref = first.all.find((s) => s.key === key)
+      return !!ref && sameEverywhere(ref, (k) => k.all)
+    })
+    if (!refsMatch) continue
+    if (spec.kind === 'number') {
+      const peers = others.map((k) => k.editable.find((s) => s.key === spec.key) as typeof spec)
+      const min = Math.max(spec.min, ...peers.map((s) => s.min))
+      const max = Math.min(spec.max, ...peers.map((s) => s.max))
+      if (min > max) continue
+      out.push(min === spec.min && max === spec.max ? spec : { ...spec, min, max })
+    } else {
+      out.push(spec)
+    }
+  }
+  return out
 }
 
 /** two numberList tables equal within float epsilon (drift-matching a shape-preset enum against its rows) */

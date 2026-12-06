@@ -4,25 +4,75 @@
 import '../core/lockdownBoot'
 import { subscribePartDiagnostics } from '../core/parts/partDiagnostics'
 import { clearPackages, listPackages } from '../core/parts/partRegistry'
+import { NO_SANDBOX, partSandboxActive } from '../core/parts/partSandbox'
 import { setPartCallBeacon } from '../core/parts/partScript'
 import { DEFAULT_SIM_HZ } from '../core/types'
 import type { SceneJSON } from '../core/types'
 import { StError } from '../plc'
+import { setScanEngine } from '../plc/interpreter'
 import { catchUpSteps } from './catchUp'
 import { WATCH_HZ } from './plcHost'
-import { PlcGroup } from './plcGroup'
-import type { PlcFrameWire } from './plcHost'
+import { PlcGroup, samePrograms, type PlcRun } from './plcGroup'
+import type { PlcFrameSent, PlcFrameWire } from './plcHost'
+import { PlcThread, PlcThreadFault, plcThreadWanted, startPlcThread, type PlcThreadWorker } from './plcThread'
+import type { WatchPlan } from '../plc/types'
 import type { MainToWorker, WorkerToMain } from './protocol'
-import { FrameWireEncoder } from './frameWire'
+import { FrameWireEncoder, RecordEncoder } from './frameWire'
 import { applyScenePatch } from './scenePatch'
 import { SimWorld } from './world'
 import type { JoltModule } from './world'
+
+// the page's loop-tick counter ('beacon'); null where memory cannot be shared, and a paused loop sends 'alive' instead
+let progress: Int32Array | null = null
+// how often a paused loop without the counter sends 'alive': well inside the page watchdog's SIM_HANG_MS
+const ALIVE_MS = 1000
 
 let joltPromise: Promise<JoltModule> | null = null
 let world: SimWorld | null = null
 // the attached ST program, scanning in lockstep with the step loop (null = none). Owned by the
 // world lifecycle: 'start'/'stop' clear it, and the attach ('runProgram') always follows 'start'.
-let plc: PlcGroup | null = null
+// On this thread (PlcGroup), or on a worker of its own where the page can share memory with one (PlcThread).
+let plc: PlcGroup | PlcThread | null = null
+/** the runs `plc` was built from, and whether it came from the run before (StepStats.plcKept) */
+let plcRuns: readonly PlcRun[] | null = null
+let plcKept = false
+// The controller of the last run, kept when that run ended without a fault. A run of the same programs restarts it
+// (PlcGroup.restart): the programs are not compiled again, and they scan on the code the last run left optimised,
+// where a new controller's first seconds are several times slower. One is kept, and any other run ends it.
+let parked: { runs: readonly PlcRun[]; plc: PlcGroup | PlcThread } | null = null
+function endParked(): void {
+  if (parked?.plc instanceof PlcThread) parked.plc.stop()
+  parked = null
+}
+/** Detach the program. `keep`: its run ended as asked, so its controller is kept for the next run. Otherwise a
+ *  controller on its own worker is ended with it. */
+function dropPlc(keep = false): void {
+  // (a module still in a scan may never leave it, so it is not kept)
+  const settled = !(plc instanceof PlcThread && plcRuns?.some((r) => r.module)) || (keep && plc.settle())
+  if (plc && keep && plcRuns && settled) {
+    endParked()
+    parked = { runs: plcRuns, plc }
+  } else if (plc instanceof PlcThread) plc.stop()
+  plc = null
+  plcRuns = null
+  plcKept = false
+}
+/** The kept controller restarted for `runs`, or null (it is then ended): none kept, other programs, or one that
+ *  cannot restart. */
+function takeParked(runs: readonly PlcRun[]): PlcGroup | PlcThread | null {
+  const kept = parked
+  if (!kept) return null
+  parked = null
+  let ok = false
+  try {
+    ok = samePrograms(kept.runs, runs) && kept.plc.restart(runs)
+  } catch {
+    // a controller that fails to restart is not used: the programs are compiled as on a first run
+  }
+  if (ok) return kept.plc
+  if (kept.plc instanceof PlcThread) kept.plc.stop()
+  return null
+}
 let intervalId: ReturnType<typeof setInterval> | null = null
 let paused = false
 // sim-clock multiplier (a time-scale factor): the loop accrues scaled time so the
@@ -66,6 +116,7 @@ self.onmessage = (e: MessageEvent<MainToWorker>) => {
   if (e.data.type === 'beacon') {
     // at once, not queued: it must be in place before any part code runs. A script is named by the package whose
     // behavior it is, looked up when the script is instantiated (once per placed part, never per step).
+    progress = new Int32Array(e.data.progress)
     setPartCallBeacon(e.data.buffer, (source) => {
       const pkg = listPackages().find((p) => p.behavior === source)
       return pkg ? `${pkg.name} (${pkg.id})` : ''
@@ -91,16 +142,61 @@ function post(msg: WorkerToMain, transfer: Transferable[] = []): void {
 // the variable table rides a frame WATCH_HZ times a second, not on every one (PlcHost.snapshot says why); a
 // program just attached sends it at once, so nothing waits a tenth of a second for its first values
 let watchSentAt = -Infinity
-let watchSentFor: PlcGroup | null = null
-function plcFrame(host: PlcGroup, force: boolean): PlcFrameWire {
+let watchSentFor: PlcGroup | PlcThread | null = null
+// counts the programs whose table was sent. A program's keys never change, so the number names a key set.
+let watchKeys = 0
+// where the attached program's watch values are in its memory, when its memory is one buffer (PlcGroup.watchPlan)
+let watchPlan: WatchPlan | null = null
+/** The frame's PLC state. A copy of the program's memory it carries goes into `transfer`, to be handed over, not cloned. */
+// The program's inputs and outputs are a value per tag, on every frame: 73 KB on an 800-part line, where a frame
+// changes a few of them. They cross as far as they changed (frameWire.ts RecordEncoder), from whole for each program
+// attached.
+const plcIo = { inputs: new RecordEncoder(), outputs: new RecordEncoder() }
+let plcIoSentFor: PlcGroup | PlcThread | null = null
+function plcIoSent(host: PlcGroup | PlcThread, shot: PlcFrameWire): PlcFrameSent {
+  if (plcIoSentFor !== host) {
+    plcIoSentFor = host
+    plcIo.inputs.reset()
+    plcIo.outputs.reset()
+  }
+  const { inputs, outputs, ...rest } = shot
+  const out: PlcFrameSent = rest
+  for (const [field, record] of [['inputs', inputs], ['outputs', outputs]] as const) {
+    const sent = plcIo[field].encode(record)
+    if (sent === 'kept') (out.ioKept ??= []).push(field)
+    else if (sent !== 'none' && 'patch' in sent) (out.ioPatches ??= {})[field] = sent.patch
+    else if (sent !== 'none') out[field] = sent.whole
+  }
+  return out
+}
+
+function plcFrame(host: PlcGroup | PlcThread, force: boolean, transfer: Transferable[]): PlcFrameSent {
+  return plcIoSent(host, plcFrameWhole(host, force, transfer))
+}
+
+function plcFrameWhole(host: PlcGroup | PlcThread, force: boolean, transfer: Transferable[]): PlcFrameWire {
   const now = performance.now()
   if (!force && watchSentFor === host && now - watchSentAt < 1000 / WATCH_HZ) return host.snapshot({ watch: false })
+  const first = watchSentFor !== host
+  if (first) {
+    watchKeys++
+    watchPlan = host.watchPlan()
+  }
   watchSentAt = now
   watchSentFor = host
-  return host.snapshot()
+  if (watchPlan) {
+    // the bytes, and the layout with the first of them: the main thread reads a value where it is (core/watchTable.ts)
+    // (a controller on its own worker hands over a copy taken between two scans)
+    const watchBytes = host instanceof PlcThread ? host.watchBytes() : watchPlan.memory.slice(0)
+    transfer.push(watchBytes)
+    return { ...host.snapshot({ watch: false }), watchBytes, watchKeys, ...(first ? { watchLayout: watchPlan.layout } : {}) }
+  }
+  return { ...host.snapshot(), watchKeys }
 }
 
 function plcFaultMsg(err: unknown): WorkerToMain {
+  // (a fault from the controller's own worker arrives as its message and place)
+  if (err instanceof PlcThreadFault) return { type: 'plcFault', ...err.fault }
   return err instanceof StError
     ? { type: 'plcFault', message: err.message, line: err.pos.line, col: err.pos.col, offset: err.pos.offset }
     : { type: 'plcFault', message: String(err instanceof Error ? err.message : err) }
@@ -129,6 +225,14 @@ const forceJsListener = self.name.includes('-jsconv')
 // sub-phases). Off by default: a worker performance.now() is ~350 ns and these fire per part per step,
 // so with them on ~1.4 us of every part's reported script cost is the measurement itself.
 const perfParts = self.name.includes('-perfparts')
+// ?plcthread - put the controller on a worker of its own whatever the program's size, or (?plcthread=0) never
+// (plcThread.ts plcThreadWanted). Without it the controller goes there wherever it can.
+// ?plcengine=walker - compile every program on the walker (sim/client.ts), and on this worker: the controller's own
+// worker compiles for itself, on the typed engine.
+const walkerEngine = self.name.includes('-walker')
+if (walkerEngine) setScanEngine('walker')
+const plcThreadMode = walkerEngine || self.name.includes('-noplcthread') ? 'off' : self.name.includes('-plcthread') ? 'on' : 'auto'
+const spawnPlcThread = (): PlcThreadWorker => new Worker(new URL('./plcThread.worker.ts', import.meta.url), { type: 'module', name: 'plc' }) as unknown as PlcThreadWorker
 
 function getJolt(): Promise<JoltModule> {
   if (!joltPromise) {
@@ -166,14 +270,16 @@ async function handle(msg: MainToWorker): Promise<void> {
     } else if (msg.type === 'start') {
       stopLoop()
       world?.dispose()
+      world = null // a throw from the constructor below leaves no reference to the world just disposed
       paused = false
-      plc = null // fresh world, fresh program: the controller's attach message follows its 'start'
+      dropPlc(true) // fresh world, fresh program: the controller's attach message follows its 'start'
       stepMsTotal = stepMsMax = stepsDone = frameMsTotal = framesDone = plcMsTotal = 0
       resetFrameWire()
       stepQueue = [] // the client drops its waiters on start and stop: nothing to answer
       // This worker outlives its runs. A run knows only the packages its scene hands it (SimWorld registers them), so
       // a part whose package the scene lacks fails the same way on every run, not just when no earlier run had it.
       clearPackages()
+      if (msg.sandboxed && !partSandboxActive()) throw new Error(NO_SANDBOX)
       world = new SimWorld(jolt, msg.scene, { benchRaw, forceJsListener, perfParts, hz: msg.hz })
       liveScene = msg.scene
       // ...but don't step it yet when the caller says it has more to send. Ownership ('setDrivenTags') and
@@ -248,13 +354,29 @@ async function handle(msg: MainToWorker): Promise<void> {
       // attach (or live re-attach): compile here and scan in the step loop. The main thread already
       // compiled this source for validation, so a failure is a backstop - report it and stay detached.
       try {
-        plc = new PlcGroup(msg.runs)
+        // On a worker of its own when that gains something (plcThread.ts); the compile is awaited there, and the
+        // messages behind this one wait with it. A program it cannot take (null) is compiled here.
+        const kept = takeParked(msg.runs)
+        const thread = kept ?? (plcThreadWanted(msg.runs, plcThreadMode) ? await startPlcThread(msg.runs, spawnPlcThread) : null)
+        // A module may never return from a scan. On its own worker that ends one program, and here it would end the
+        // simulation, so it does not fall back to this worker.
+        if (!thread && msg.runs.some((r) => r.module)) throw new Error('a compiled program runs on a worker of its own, which this page could not start')
+        const next = thread ?? new PlcGroup(msg.runs)
+        dropPlc()
+        plc = next
+        plcRuns = msg.runs
+        plcKept = kept !== null
+        // a kept controller is the same object as the last run's: its table and its I/O are sent whole again
+        if (kept) {
+          watchSentFor = null
+          plcIoSentFor = null
+        }
       } catch (err) {
-        plc = null
+        dropPlc()
         post(plcFaultMsg(err))
       }
     } else if (msg.type === 'stopProgram') {
-      plc = null
+      dropPlc(true)
     } else if (msg.type === 'writePlcVars') {
       plc?.write(msg.values)
     } else if (msg.type === 'setScanPeriod') {
@@ -265,7 +387,7 @@ async function handle(msg: MainToWorker): Promise<void> {
       stopLoop()
       paused = false
       stepQueue = []
-      plc = null
+      dropPlc(true)
       world?.dispose()
       world = null
       liveScene = null
@@ -275,7 +397,7 @@ async function handle(msg: MainToWorker): Promise<void> {
     stopLoop()
     paused = false
     stepQueue = []
-    plc = null
+    dropPlc()
     // free the Jolt world and its behaviors; a throw from the teardown must not hide the error that got us here
     try {
       world?.dispose()
@@ -298,13 +420,20 @@ function startLoop(): void {
   let acc = 0
   // set while paused; consumed on the first step after a resume to resync the clock
   let wasPaused = false
+  let aliveAt = 0
   intervalId = setInterval(() => {
+    if (progress) Atomics.add(progress, 0, 1)
     const w = world
     if (!w) return
     // paused: keep the loop alive but don't step; bump `last` so time doesn't accrue
     if (paused) {
       last = performance.now()
+      const justPaused = !wasPaused
       wasPaused = true
+      if (!progress && last - aliveAt >= ALIVE_MS) {
+        aliveAt = last
+        post({ type: 'alive' })
+      }
       if (stepQueue.length > 0) {
         heldDirty = false // the stepped frame shows any held edit too
         try {
@@ -333,10 +462,13 @@ function startLoop(): void {
       // edit adds or removes cargo, a promotion adopts one. Publish that unstepped, or the view, the
       // gizmo anchor and every live pick keep reading the pre-pause frame - the dragged box stays
       // put under a gizmo that won't follow, then jumps to where it was dropped the moment Play resumes.
-      if (heldDirty) {
+      // A run just paused sends its variable table too: the last one sent is up to 1/WATCH_HZ old, which at 8x is
+      // 0.8 s of sim time, and it is what every reader would show until the resume.
+      const table = justPaused && plc !== null && w.stepCount > 0
+      if (heldDirty || table) {
         heldDirty = false
         try {
-          postFrame(w, true)
+          postFrame(w, true, table)
         } catch (err) {
           stopLoop()
           post({ type: 'error', message: err instanceof Error ? err.message : String(err) })
@@ -352,7 +484,7 @@ function startLoop(): void {
         // that whole gap here and lurch physics forward. Resync the clock so physics resumes
         // from the refocus instant with zero accrued backlog. The PLC scan interleaves on the
         // fixed step dt inside this loop (PlcHost), so it is co-timed by construction: no steps
-        // accrued means no scans accrued. See controller.onVisibilityChange / docs/sim-clock.md.
+        // accrued means no scans accrued. See controller.onAppOnScreen / docs/sim-clock.md.
         last = now
         acc = 0
         wasPaused = false
@@ -401,15 +533,31 @@ function advance(w: SimWorld, stepSec: number): void {
   if (plc) {
     const tp = performance.now()
     try {
-      plc.interleave(w, stepSec)
+      // a controller on its own worker was asked for these scans when the last step's parts had run (below)
+      if (plc instanceof PlcThread) plc.beforeStep(w, stepSec)
+      else plc.interleave(w, stepSec)
     } catch (err) {
-      plc = null
+      dropPlc()
       post(plcFaultMsg(err))
     }
     plcMsTotal += performance.now() - tp
   }
   const t0 = performance.now()
-  w.step()
+  // While running, a controller on its own worker scans for the next step beside this one's physics. A Step taken
+  // while paused scans on its own turn instead, so the frame it posts shows that step's scan and no later one.
+  const thread = plc instanceof PlcThread && !paused ? plc : null
+  w.step(
+    thread
+      ? () => {
+          try {
+            thread.afterParts(w, stepSec)
+          } catch (err) {
+            dropPlc()
+            post(plcFaultMsg(err))
+          }
+        }
+      : undefined,
+  )
   const dt = performance.now() - t0
   stepMsTotal += dt
   if (dt > stepMsMax) stepMsMax = dt
@@ -421,13 +569,16 @@ function advance(w: SimWorld, stepSec: number): void {
 const frameWire = new FrameWireEncoder()
 function resetFrameWire(): void {
   frameWire.reset()
+  plcIoSentFor = null
 }
 
 /**
  * snapshot the world and ship it to the main thread. `held` = published while paused (a held edit or a Step);
- * `fullWatch` = carry the variable table even inside its 1/WATCH_HZ window, so a Step shows the values it made.
+ * `fullWatch` = carry the variable table even inside its 1/WATCH_HZ window, so a Step or a pause shows the values the
+ * program has.
  */
 function postFrame(w: SimWorld, held: boolean, fullWatch = false): void {
+  const plcTransfer: Transferable[] = []
   const tf = performance.now()
   const f = w.frame()
   const flowFacts = w.drainFlowFacts()
@@ -446,21 +597,11 @@ function postFrame(w: SimWorld, held: boolean, fullWatch = false): void {
       kinds: f.kinds,
       caps: f.caps!,
       ...frameWire.encode(f.partIds, f.dressings, f.shapes, f.shapeRefs),
-      ...(f.joints ? { joints: f.joints } : {}),
-      ...(f.subPoses ? { subPoses: f.subPoses } : {}),
-      ...(f.copySpeeds ? { copySpeeds: f.copySpeeds } : {}),
-      ...(f.lamps ? { lamps: f.lamps } : {}),
-      ...(f.values ? { values: f.values } : {}),
-      ...(f.displays ? { displays: f.displays } : {}),
-      ...(f.tags ? { tags: f.tags } : {}),
-      ...(f.basePoses ? { basePoses: f.basePoses } : {}),
-      ...(f.conveyorSpeeds ? { conveyorSpeeds: f.conveyorSpeeds } : {}),
-      ...(f.beamHits ? { beamHits: f.beamHits } : {}),
-      ...(f.marks ? { marks: f.marks } : {}),
+      ...frameWire.encodeRecords(f),
       ...(held ? { paused: true as const } : {}),
-      ...(plc ? { plc: plcFrame(plc, fullWatch) } : {}),
+      ...(plc ? { plc: plcFrame(plc, fullWatch, plcTransfer) } : {}),
       ...(flowFacts.length > 0 ? { flowFacts } : {}),
-      stepStats: { totalMs: stepMsTotal, steps: stepsDone, maxMs: stepMsMax, frameTotalMs: frameMsTotal, frames: framesDone, plcTotalMs: plcMsTotal, ...(plc ? { plcSplit: { ...plc.perf } } : {}), worstStep: { ...w.worstStep }, overBudgetSteps: w.overBudgetSteps, ...(w.perfParts ? { worstScriptCall: { ...w.worstScriptCall } } : {}), phases: { ...w.phaseMs, ...w.scriptPerf() }, scriptMsByPart: Object.fromEntries(w.scriptMsByPart), rigMsByPart: Object.fromEntries(w.rigMsByPart), ...w.bodyStats() },
+      stepStats: { totalMs: stepMsTotal, steps: stepsDone, maxMs: stepMsMax, frameTotalMs: frameMsTotal, frames: framesDone, plcTotalMs: plcMsTotal, ...(plc ? { plcSplit: { ...plc.perf } } : {}), ...(plc instanceof PlcThread ? { plcThread: true as const } : {}), ...(plc && plcKept ? { plcKept: true as const } : {}), worstStep: { ...w.worstStep }, overBudgetSteps: w.overBudgetSteps, ...(w.perfParts ? { worstScriptCall: { ...w.worstScriptCall } } : {}), phases: { ...w.phaseMs, ...w.scriptPerf() }, scriptMsByPart: Object.fromEntries(w.scriptMsByPart), rigMsByPart: Object.fromEntries(w.rigMsByPart), ...w.bodyStats() },
     },
     [
       f.ids.buffer as ArrayBuffer,
@@ -470,6 +611,7 @@ function postFrame(w: SimWorld, held: boolean, fullWatch = false): void {
       f.colors.buffer as ArrayBuffer,
       f.kinds.buffer as ArrayBuffer,
       f.caps!.buffer as ArrayBuffer,
+      ...plcTransfer,
     ],
   )
 }

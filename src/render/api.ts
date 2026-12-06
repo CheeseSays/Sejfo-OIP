@@ -32,11 +32,23 @@ export interface RenderStats {
   cpuTotalMs: number
   frames: number
   /**
-   * EMA of the GPU's render-pass execution time, ms: the part of the frame cost that cpuMs excludes
-   * (shown as a CPU/GPU frame-time pair). Measured with WebGPU timestamp queries (trackTimestamp,
-   * resolved off-frame). null on WebGL, which has no equivalent query on the classic renderer.
+   * EMA of one frame's GPU render-pass time, ms: the part of the frame cost that cpuMs excludes. Measured with
+   * WebGPU timestamp queries, each frame counted once (frameMeter.ts). null on WebGL, on a WebGPU device without
+   * timestamp queries, and until the first frame resolves.
    */
   gpuMs: number | null
+  /**
+   * GPU ms summed over every resolved frame, and how many frames that is: window-diff two reads the way
+   * cpuTotalMs is. gpuTotalMs is null whenever gpuMs is. The frames resolve a frame or two late, so gpuFrames
+   * trails `frames` by that much and a window divides by its own count.
+   */
+  gpuTotalMs: number | null
+  gpuFrames: number
+  /**
+   * The display's refresh interval in ms: 60 Hz, or faster once the frames show it (frameMeter.ts
+   * RefreshEstimate). null only before there is a view.
+   */
+  refreshMs: number | null
   /**
    * Frames whose interval exceeded 1.5x the rolling median of the frames around them, since the
    * view mounted. Catches hitches (pipeline compiles, GC, resize) that the EMAs smooth over;
@@ -204,13 +216,13 @@ export interface PilotHandlers {
 }
 
 /**
- * A robot editor-gizmo handle: a per-joint rotation handle `j0`..`j4` (J1-J5), the end-effector handle
+ * A robot editor-gizmo handle: a per-joint rotation handle `j0`, `j1`... (J1, J2...), the end-effector handle
  * `ee` that drags the arm via IK in the view plane, `ee:x` / `ee:y` / `ee:z` (the end-effector's world-axis arrows: the
  * same IK drag held to one axis, for precise tuning), `rot:x` / `rot:y` / `rot:z` (rings that turn the tool about a
  * world axis, its point held), or a `size:<param>` tool-size handle (a rigSize
  * param handle - the EOAT resize dots) that drags the named number param along a rig link's axis.
  */
-export type RobotHandle = 'j0' | 'j1' | 'j2' | 'j3' | 'j4' | 'j5' | 'ee' | 'ee:x' | 'ee:y' | 'ee:z' | 'rot:x' | 'rot:y' | 'rot:z' | `size:${string}`
+export type RobotHandle = `j${number}` | 'ee' | 'ee:x' | 'ee:y' | 'ee:z' | 'rot:x' | 'rot:y' | 'rot:z' | `size:${string}`
 
 /** one gizmo joint (J1-J5) as the overlay draws it; world space, directions unit length */
 export interface RobotGizmoJoint {
@@ -324,6 +336,21 @@ export interface IRenderView {
   setSelection(ids: readonly string[]): void
   /** author mode: outline one internal rig link of a custom part (read-only inspection); null clears */
   setRigNodeHighlight(sel: { partId: string; linkName: string } | null): void
+  /** author mode: draw one rig node's grip area (its pickup volume, in the node's own frame, metres): a box by its
+   *  half extents and centre, else a sphere of `radius` about the node's origin; and, for a gripper made for one part,
+   *  that part where it is held (`held`: its package, centre and turn in the node's frame); null clears */
+  setGripArea(
+    area: {
+      partId: string
+      linkName: string
+      box?: { half: readonly [number, number, number]; offset: readonly [number, number, number] }
+      radius?: number
+      held?: { packageId: string; at: readonly [number, number, number]; quat: readonly [number, number, number, number] }
+    } | null,
+  ): void
+  /** author mode: whether grip areas are drawn at all */
+  setGripAreaShown(on: boolean): void
+  readonly gripAreaShown: boolean
   /** re-apply every placed instance of a package after its geometry changed in the registry (edit/hot-reload) */
   refreshPackage(id: string): void
   /** author-mode gizmo placement for a rig node: its world position + its parent's world matrix; null if absent */
@@ -581,6 +608,8 @@ export interface IRenderView {
 
   /** current camera position + orbit target, for detecting whether the view has moved */
   cameraPose(): { px: number; py: number; pz: number; tx: number; ty: number; tz: number }
+  /** where the camera comes to rest: the end of the ease in flight, or cameraPose() when there is none */
+  restingPose(): { px: number; py: number; pz: number; tx: number; ty: number; tz: number }
   /**
    * The camera position + a point it really looks at: the orbit target, or, in pilot mode or a freelook flight (which
    * turn the camera and leave the target behind), a point straight ahead. What someone following this view is shown.

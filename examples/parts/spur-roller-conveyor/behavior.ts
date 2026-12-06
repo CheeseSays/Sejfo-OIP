@@ -65,11 +65,9 @@ function driveFeedbackParams(speedMs, group) {
   }
 }
 
-/** What a conveyor remembers between steps for its ramp, its pulse and its encoder. Make one at the top level. */
+/** What a conveyor remembers between steps for its ramp. Make one at the top level. */
 function conveyorDrive() {
   return {
-    pulseTravel: 0, // surface travel since the last pulse (in)
-    odo: 0, // encoder odometer: surface travel (m), signed with the direction of travel
     driven: 0, // what the drive is actually doing (m/s): the command, through the accel/decel ramp
     rampStarted: false, // past the first step, from which every change of command ramps
   }
@@ -110,14 +108,19 @@ function publishDrive(ctx, drive, cmd, v) {
   // the velocity as a share of the speed at 30
   const at30 = cmd.fpm ? ctx.params.speedAt30Fpm * FPM_MS : ctx.params.speedAt30
   if (ctx.params.velocityTag) ctx.writeNumber(ctx.params.velocityTag, at30 > 0 ? (v / at30) * 30 : 0)
-  // the encoder pulse
-  const pitch = ctx.params.inchesPerPulse > 0 ? ctx.params.inchesPerPulse : 1
-  drive.pulseTravel += (Math.abs(v) * ctx.dt) / 0.0254
-  const pulse = drive.pulseTravel >= pitch - 1e-9 // (a hair of tolerance: twelve twelfths of an inch do not sum to exactly one)
-  if (pulse) drive.pulseTravel = Math.max(0, drive.pulseTravel - pitch * Math.max(1, Math.floor(drive.pulseTravel / pitch + 1e-9)))
-  if (ctx.params.pulseTag) ctx.writeTag(ctx.params.pulseTag, pulse)
-  drive.odo += v * ctx.dt
-  if (ctx.params.encoderTag) ctx.writeNumber(ctx.params.encoderTag, drive.odo)
+  // the pulse and the encoder: the host counts the travel at this speed, on this step and on each one until the
+  // next call, so nothing here keeps the conveyor awake to count
+  if (ctx.params.pulseTag || ctx.params.encoderTag) {
+    const inches = ctx.params.inchesPerPulse > 0 ? ctx.params.inchesPerPulse : 1
+    ctx.countTravel({ speed: v, encoderTag: ctx.params.encoderTag, pulseTag: ctx.params.pulseTag, pulseEvery: inches * 0.0254 })
+  }
+}
+
+/** In react(), last: ask for the next tick while the drive ramps toward `target` (the command, gates applied, as
+ *  handed to rampedSpeed). A conveyor at its commanded speed waits for a tag to change: its surface keeps the speed
+ *  it was last given, and the host goes on counting its pulse and its encoder (publishDrive). */
+function driveAgain(ctx, drive, target) {
+  if (drive.driven !== target) ctx.again()
 }
 
 // ---- from examples/parts/_shared/conveyorFriction.js ----
@@ -178,8 +181,11 @@ function guardGapRuns(p, sign, lo, hi) {
 // `lip`: draw the top return over the panel. A family whose guard SHEET carries its return (the belt's swept L
 // section, split around the hole with it) needs it; one whose return is its own continuous part (the spurs' lip
 // boxes) must not, or the two coincide face to face and z-fight.
-function holePanel(g, holeY, lip) {
-  var H = 0.15, T = 0.005, LIP = 0.025, LIP_T = 0.005, R = 0.02, PW = 0.1
+//
+// `H`: the guard's height (the part's guardHeight; 0.15 when left out).
+function holePanel(g, holeY, lip, H) {
+  if (typeof H !== 'number') H = 0.15
+  var T = 0.005, LIP = 0.025, LIP_T = 0.005, R = 0.02, PW = 0.1
   var hole = []
   for (var k = 0; k < 16; k++) { var a = (k * Math.PI) / 8; hole.push([R * Math.cos(a), holeY + R * Math.sin(a)]) }
   var sheet = g.extrude([[-PW / 2, -0.005], [PW / 2, -0.005], [PW / 2, H], [-PW / 2, H]], 0, T, { axis: 'z', holes: [hole] })
@@ -215,7 +221,7 @@ function railCutsParam(group) {
  * `railCutAt(sign, x)`, the row's c at a rail end, or null (no cut). `railEndBands(x, into, c, yBot)` = where the rail
  * stops and what fills out to the cut: `{ sq, bands }`, `sq` the X the square (instanced) rail stops at and each band
  * `{ pts, y0, y1 }` a plan outline in (x, d) to extrude upright, d measured OUT from the guard line (the rail's wall is
- * d -0.01..0 under it, its top flange 0..0.02). `into` is +1 when the piece lies at larger x. The wall ends on the
+ * d -0.01..0 under it, its top flange -0.01..0.02, over the wall and out). `into` is +1 when the piece lies at larger x. The wall ends on the
  * host's outer wall face (c * d back), the flange on the host flange's outer edge, one flange width further out, so
  * sqrt(1 + c^2) * 0.02 further back.
  */
@@ -229,7 +235,7 @@ function railCutLookup(p) {
 function railEndBands(x, into, c, yBot) {
   var F = 0.02 * Math.sqrt(1 + c * c)
   function at(d, f) { return x + into * (c * d + f) }
-  var uMax = Math.max(-0.01 * c, 0, F, 0.02 * c + F)
+  var uMax = Math.max(-0.01 * c, 0, F - 0.01 * c, 0.02 * c + F)
   var sq = x + into * uMax
   function band(d0, d1, f, y0, y1) {
     var raw = [[sq, d0], [at(d0, f), d0], [at(d1, f), d1], [sq, d1]], pts = []
@@ -239,7 +245,7 @@ function railEndBands(x, into, c, yBot) {
     }
     return pts.length >= 3 ? { pts: pts, y0: y0, y1: y1 } : null
   }
-  var bands = [band(-0.01, 0, 0, yBot, -0.005), band(0, 0.02, F, -0.005, 0)].filter(function (b) { return b })
+  var bands = [band(-0.01, 0, 0, yBot, -0.005), band(-0.01, 0.02, F, -0.005, 0)].filter(function (b) { return b })
   return { sq: sq, bands: bands }
 }
 
@@ -372,6 +378,16 @@ function rollerTemplate(g) {
   for (var k = ROLLER_PROFILE.length - 1; k >= 0; k--) walk.push([ROLLER_PROFILE[k][0], ROLLER_PROFILE[k][1]])
   return g.lathe(walk, { axis: 'z', segments: 18, startAngle: Math.PI / 18 })
 }
+// A TAPERED tube, for a curve: the same profile with every radius scaled from `fIn` at the -Z hub to `fOut` at the +Z
+// hub (fractions of the template radius), so the tube is a cone and its hubs keep their proportions.
+function taperedTemplate(g, fIn, fOut) {
+  var zMax = ROLLER_PROFILE[0][1]
+  function at(rad, z) { return [rad * (fIn + (fOut - fIn) * (z + zMax) / (2 * zMax)), z] }
+  var walk = []
+  for (var i = 0; i < ROLLER_PROFILE.length; i++) walk.push(at(ROLLER_PROFILE[i][0], -ROLLER_PROFILE[i][1]))
+  for (var k = ROLLER_PROFILE.length - 1; k >= 0; k--) walk.push(at(ROLLER_PROFILE[k][0], ROLLER_PROFILE[k][1]))
+  return g.lathe(walk, { axis: 'z', segments: 18, startAngle: Math.PI / 18 })
+}
 // an axle stub: a capped unit cylinder along Z, centred
 function stubTemplate(g) {
   return g.lathe([[0, -0.5], [1, -0.5], [1, 0.5], [0, 0.5]], { axis: 'z', segments: 16 })
@@ -442,6 +458,9 @@ function layoutRollerBands(rollers, bands, fullAxle, radius) {
 //   o.dropSlivers  skip rollers of length <= ROLLER_SLIVER
 //   o.bandMaterial the package material id the bands are drawn in (default 'band')
 //   o.speed  the reported value (ctx.report) that turns the rollers, m/s at the tube surface (default 'speed')
+//   o.taper  { inner, outer }: the tube radius at its -Z and +Z ends, for a curve's rollers (every roller the same
+//            length). `radius` is then the radius at mid length. Each axle tips down toward its thick end by the
+//            cone's half angle, so the top of every tube lies in the conveying plane; the stubs follow the axle
 // A positive speed turns the tubes the way that carries cargo toward +X on a bed whose axles run along Z: about -Z.
 function rollerBed(g, rollers, o) {
   var R = o.radius, y = o.y || 0
@@ -449,20 +468,27 @@ function rollerBed(g, rollers, o) {
   var spin = { axis: [0, 0, -1], radius: R }
   if (o.speed) spin.speed = o.speed
   var bodies = [], stubs = [], drawn = []
+  var taper = o.taper && rollers.length ? o.taper : null
+  // the cone's half angle, which is also how far the axle tips: sin and cos of half of it, for the quaternion
+  var tilt = taper ? Math.atan2(taper.outer - taper.inner, Math.max(0.01, rollers[0].length)) : 0
+  var sh = Math.sin(tilt / 2), ch = Math.cos(tilt / 2), drop = Math.sin(tilt), flat = Math.cos(tilt)
   for (var i = 0; i < rollers.length; i++) {
     var r = rollers[i]
     if (o.dropSlivers && r.length <= ROLLER_SLIVER) continue
     drawn.push(r)
     var q = yawQuat(r.yaw)
+    // yaw, then the tip about the roller's own X: the +Z (thick) end goes down
+    if (taper) q = [q[3] * sh, q[1] * ch, -q[1] * sh, q[3] * ch]
     bodies.push({ position: [r.x, y, r.z], quaternion: q, scale: [sxy, sxy, Math.max(0.01, r.length) / ROLLER_TEMPLATE_BODY] })
     if (o.stub) {
       var ax = Math.sin(r.yaw), az = Math.cos(r.yaw), so = r.length / 2 + o.stub.protrude
       var ss = [o.stub.radius, o.stub.radius, o.stub.length]
-      stubs.push({ position: [r.x + ax * so, y, r.z + az * so], quaternion: q, scale: ss })
-      stubs.push({ position: [r.x - ax * so, y, r.z - az * so], quaternion: q, scale: ss })
+      stubs.push({ position: [r.x + ax * so * flat, y - so * drop, r.z + az * so * flat], quaternion: q, scale: ss })
+      stubs.push({ position: [r.x - ax * so * flat, y + so * drop, r.z - az * so * flat], quaternion: q, scale: ss })
     }
   }
-  var out = [{ desc: rollerTemplate(g), finish: 'roller', instances: bodies, spin: spin }]
+  var tube = taper ? taperedTemplate(g, taper.inner / R, taper.outer / R) : rollerTemplate(g)
+  var out = [{ desc: tube, finish: 'roller', instances: bodies, spin: spin }]
   if (o.stub) out.push({ desc: stubTemplate(g), finish: 'roller', instances: stubs, spin: spin, castShadow: false })
   if (o.bands) {
     var full = typeof o.fullAxle === 'number' ? o.fullAxle : (rollers.length ? rollers[0].length : 0)
@@ -509,6 +535,29 @@ function frameBottom(p) {
   return -Math.round((fh + 0.005) * 1e6) / 1e6
 }
 
+// ---- from examples/parts/_shared/guardHeight.js ----
+/** the guard height every conveyor had before it was a setting (core GUARD_HEIGHT), and the default */
+const GUARD_HEIGHT = 0.15
+/** A photo eye seated on a guard stands this far above the conveying surface (its housing is 0.16 m tall, seated
+ *  0.02 m below the surface, plus 5 mm). A guard lower than this has its top return left off where an eye stands, or
+ *  the return would pass through the eye's housing. */
+const EYE_CLEAR = 0.145
+
+function guardHeightParam(group) {
+  return {
+    guardHeight: { type: 'number', default: GUARD_HEIGHT, min: 0.06, max: 0.5, step: 0.01, label: 'Guard height (m)', ...(group ? { group } : {}), desc: 'How far the side guards stand above the conveying surface. Lower them to see and reach a small product, raise them for tall cartons on a fast line. Each conveyor keeps its own height, so two that meet with different heights show a step at the joint. A photo eye mounted on a guard looks across 0.08 m above the surface: over a guard lower than that, through a hole in a taller one.' },
+  }
+}
+
+/** The guard height at these params, rounded to a tenth of a millimetre so the default is the literal 0.15 the pooled
+ *  guard templates are shared by. */
+function guardHeightOf(p) {
+  var h = typeof p.guardHeight === 'number' && p.guardHeight > 0 ? p.guardHeight : GUARD_HEIGHT
+  return Math.round(h * 1e4) / 1e4
+}
+
+/** The underside of the guard's 5 mm top return, rounded so the default is the literal 0.145. */
+
 const drive = conveyorDrive() // the ramp, the pulse and the encoder, remembered between steps
 
 definePart({
@@ -533,6 +582,7 @@ definePart({
     },
     leftGuard: { type: 'boolean', default: true, label: 'Left guard', group: 'Guards', desc: 'Guard wall down the left side, looking along travel. A real barrier, so turning it off lets cargo leave the bed sideways - which on a spur is usually the point.' },
     rightGuard: { type: 'boolean', default: true, label: 'Right guard', group: 'Guards', desc: 'Guard wall down the right side, looking along travel. A real barrier, so turning it off lets cargo leave the bed sideways.' },
+    ...guardHeightParam('Guards'),
     // sensor-beam holes as [x m, y m, side ±1] rows: bed-local X (centre-origin), height above the deck, side −1
     // left / +1 right. HOST-FED (core/guardHoles.ts works them out from the scene's beams), so hidden.
     guardHoles: { type: 'numberList', arity: 3, default: [], hidden: true, label: 'Guard holes [x m, y m, side ±1]', group: 'Guards', desc: 'Where sensor beams cross the side guards. Worked out by the host from the scene; not for editing.' },
@@ -565,18 +615,22 @@ definePart({
     var CLASS = { light: [0.024, 0.075], medium: [0.03, 0.1], heavy: [0.04, 0.13] }
     var cls = CLASS[p.rollerClass] || CLASS.light
     var R = cls[0], PITCH = cls[1]
-    var RAIL_TOP = -0.005, FB = frameBottom(p), FWT = 0.01, FFW = 0.02, FFT = 0.005, GH = 0.15, GT = 0.005
-    var RAIL_INSET = 0.005, CAP_INSET = 0.01
+    var RAIL_TOP = -0.005, FB = frameBottom(p), FWT = 0.01, FFW = 0.02, FFT = 0.005, GH = guardHeightOf(p), GT = 0.005
+    // a full roller ends 2 mm inside each frame wall, as the straight roller's does; an end cut short by a splayed
+    // face stands CAP_INSET back from that face
+    var RAIL_INSET = 0.002, CAP_INSET = 0.01
     function frontX(z) { return L / 2 + tf * z }
     function backX(z) { return -L / 2 + tb * z }
-    // z-span of a roller at local x, clipped to the splayed end faces, inset off the rails.
+    // z-span of a roller at local x, clipped to the end faces, inset off the rails. The tube is R either side of its
+    // axle, so it is the tube's leading edge (x + R) that must stay behind the front face and its trailing edge
+    // (x - R) ahead of the back one: a roller centred on a square end would stand half out of the bed, in the
+    // conveyor butted against it.
     function clipAtX(x) {
       var zMin = -hw + RAIL_INSET, zMax = hw - RAIL_INSET
-      if (Math.abs(tf) > 1e-6) { var zf = (x - L / 2) / tf; if (tf > 0) zMin = Math.max(zMin, zf); else zMax = Math.min(zMax, zf) }
-      else if (x > L / 2) return null
-      if (Math.abs(tb) > 1e-6) { var zb = (x + L / 2) / tb; if (tb > 0) zMax = Math.min(zMax, zb); else zMin = Math.max(zMin, zb) }
-      else if (x < -L / 2) return null
-      zMin += CAP_INSET; zMax -= CAP_INSET
+      if (Math.abs(tf) > 1e-6) { var zf = (x + R - L / 2) / tf + (tf > 0 ? CAP_INSET : -CAP_INSET); if (tf > 0) zMin = Math.max(zMin, zf); else zMax = Math.min(zMax, zf) }
+      else if (x + R > L / 2 + 1e-9) return null
+      if (Math.abs(tb) > 1e-6) { var zb = (x - R + L / 2) / tb + (tb > 0 ? -CAP_INSET : CAP_INSET); if (tb > 0) zMax = Math.min(zMax, zb); else zMin = Math.max(zMin, zb) }
+      else if (x - R < -L / 2 - 1e-9) return null
       return zMax - zMin > 0.02 ? { zMin: zMin, zMax: zMax } : null
     }
 
@@ -597,7 +651,7 @@ definePart({
     // drive bands: an O-ring chaining each roller to the next at the +Z end, alternating two grooves measured in from
     // the unclipped roller end (so a splay-shortened end roller that doesn't reach the grooves carries none). Cord
     // and groove spacing scale with the roller class's radius (the kit's defaults).
-    var bands = { zWall: hw - RAIL_INSET - CAP_INSET }
+    var bands = { zWall: hw - RAIL_INSET }
     // axles at y = -R (the tube tops are the conveying plane); a full roller's stubs sit centred stubOff out from the
     // bed centreline, through the frame wall, and a splay-shortened roller's follow its clipped ends the same way
     var stubOff = hw + (FWT + STUB_PROT - STUB_ANCHOR) / 2, axle = w - 0.004
@@ -618,7 +672,7 @@ definePart({
     // (FB is rounded the way the belt's is, so a spur whose Frame height matches a belt's Frame height shares its rail)
     var railTemplate = g.merge(
       g.sweep([[FB, 0], [FB, 0.01], [-0.005, 0.01], [-0.005, 0]], UNIT_X, { caps: true }),
-      g.sweep([[-0.005, 0.01], [-0.005, 0.03], [0, 0.03], [0, 0.01]], UNIT_X, { caps: true }),
+      g.sweep([[-0.005, 0], [-0.005, 0.03], [0, 0.03], [0, 0]], UNIT_X, { caps: true }),
     )
     var extRows = Array.isArray(p.guardExtents) ? p.guardExtents : []
     var railInsts = []
@@ -678,8 +732,11 @@ definePart({
         // the guard's formed top: a 20 mm OUTWARD return along its top edge (as every conveyor guard has). Its own
         // part with NO collision: the host's collider is this guard part's AABB, and the return would widen it off
         // the one guard cross-section every family shares - the one butted guards merge on (core/guardRuns.ts).
-        var lip = guardBand(g, gLo, gHi, mitreAt(g_sign, gLo), mitreAt(g_sign, gHi), GT, GT + 0.02, GH - GT, GH, g_sign, hw + FWT)
-        guardParts.push({ desc: lip, finish: 'guard' })
+        // It runs whole over the hole panels, unless the guard is lower than an eye's housing: then it stops either
+        // side of each panel, as the sheet does, or it would pass through the eye standing there.
+        var lipRuns = GH < EYE_CLEAR ? gPieces : [[gLo, gHi]]
+        var lips = lipRuns.map(function (pc) { return guardBand(g, pc[0], pc[1], mitreAt(g_sign, pc[0]), mitreAt(g_sign, pc[1]), GT, GT + 0.02, GH - GT, GH, g_sign, hw + FWT) })
+        if (lips.length) guardParts.push({ desc: lips.length === 1 ? lips[0] : g.merge.apply(g, lips), finish: 'guard' })
       }
     }
 
@@ -758,7 +815,7 @@ definePart({
     // hole panels LAST (they come and go with the sensors in the scene; the host reconciles banks by index), one
     // part per hole height. VISUAL ONLY: no collision.
     Object.keys(holePanels).sort().forEach(function (k) {
-      var base = holePanel(g, holePanels[k].y, false)
+      var base = holePanel(g, holePanels[k].y, false, GH)
       var placed = holePanels[k].descs.map(function (d) {
         return d.sign > 0
           ? g.transform(base, { translate: [d.x, 0, hw + FWT] })
@@ -770,7 +827,7 @@ definePart({
     if (railFills.length) parts.push({ desc: g.merge.apply(g, railFills), finish: 'frame' })
     return parts
   },
-  step(ctx) {
+  react(ctx) {
     // Tag precedence: speedTag (REAL in) replaces the speed param; runTag (BOOL) gates to 0 only while a
     // controller DRIVES it (ctx.tagDriven — undriven, the authored speed rules); runningTag (BOOL out) = effective
     // speed ≠ 0. This drives the flat conveying deck; the host spins the rollers from the same commanded speed.
@@ -786,5 +843,7 @@ definePart({
     // drive feedback: the velocity as a share of the speed at 30, an encoder pulse and the odometer
     publishDrive(ctx, drive, cmd, s)
     ctx.setSurfaceVelocity({ x: ctx.forward.x * s, y: 0, z: ctx.forward.z * s })
+    // the next tick is needed only while the drive ramps or counts travel (conveyorDrive.js)
+    driveAgain(ctx, drive, running ? commanded : 0)
   },
 })

@@ -40,8 +40,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The sitemap's lastmod dates come from each page's last commit (scripts/lib/sitemap.mjs), which needs
+          # the history. blob:none fetches commits and trees only, which is all `git log -- <file>` reads.
+          fetch-depth: 0
+          filter: blob:none
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: npm
@@ -75,8 +79,10 @@ jobs:
       - name: Smoke-test the deployment
         # Pointed at whatever URL this deployment got, so a broken header, an uncompressed wasm or
         # a cached shell is caught on a preview instead of on the live domain. Also asserts the
-        # collab WebSocket, read out of the built bundle.
+        # collab WebSocket: the server the build was given, which has to be in the built bundle.
         run: node scripts/smoke-prod.mjs ${{ steps.deploy.outputs.deployment-url }}
+        env:
+          VITE_COLLAB_URL: wss://collab.openindustryproject.org
 
       - name: Measure the edge
         # Throughput/TTFB against CDN baselines. Pages measures 4.5-15 MB/s at 95-290 ms warm TTFB

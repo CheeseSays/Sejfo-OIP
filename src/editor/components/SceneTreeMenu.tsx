@@ -1,4 +1,5 @@
 import { commandDisabledReason, commandEnabled, commandEnabledOn, getCommand, runCommand, runCommandOn, type Command } from '../commands'
+import { partCommandIds } from '../partCommands'
 import { DESKTOP_SHELL } from '../desktop/desktopMenuBridge'
 import type { SdkPart } from '../../core/types'
 import { primaryKey } from '../keyHint'
@@ -167,6 +168,8 @@ export function SceneTreeMenu({ menu, state, store, controller, onClose, beginRe
             onClick={run(() => (menuIsPart ? store.setVisible(state.selectedIds, !allVisible) : menuNode.setHidden(!menuNode.flags.hidden)))}
           >
             {(menuIsPart ? allVisible : !menuNode.flags.hidden) ? t(M.hide) : t(M.show)}
+            {/* the chord acts on selected parts only, so a rig-link row shows none */}
+            {menuIsPart && <span className="context-shortcut">{bindingLabel('edit.toggleVisible')}</span>}
           </button>
         )}
         {menuNode.caps.lock && (
@@ -191,9 +194,9 @@ export function SceneTreeMenu({ menu, state, store, controller, onClose, beginRe
         {menuIsPart && oneCustom && (
           <>
             <div className="context-sep" />
-            {/* the part commands (commands.ts part.*) aimed at this part, as its row's icons and the Inspector header run
-                them; Reveal in Folder is the desktop's, and the browser leaves it out */}
-            {[focusId === oneCustom.id ? 'part.closeScene' : 'part.openScene', 'part.editBehavior', 'part.saveAsNew', 'part.openExternal', ...(DESKTOP_SHELL ? ['part.reveal'] : []), 'part.publish'].map((id) => {
+            {/* the part commands (commands.ts partCommandIds) aimed at this part, as its row's icons and the Inspector
+                header run them; the browser leaves out the desktop's own (Reveal in Folder, Put on Shelf) */}
+            {partCommandIds(focusId === oneCustom.id).filter((id) => DESKTOP_SHELL || !getCommand(id)?.shellOnly).map((id) => {
               const target = { partId: oneCustom.id }
               const enabled = commandEnabledOn(id, target)
               return (

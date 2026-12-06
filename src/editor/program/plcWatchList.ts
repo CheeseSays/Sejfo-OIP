@@ -8,6 +8,10 @@
 
 import { KEYWORDS } from '../../plc'
 import type { TagValue } from '../../plc'
+import { keySetOf } from '../../core/watchKeys'
+import { isWatchWord, watchBit, watchElementKey, watchElementsUnder, watchKeysOf } from '../../core/watchTable'
+import { currentDocumentId } from '../project/documentStore'
+import { ownSharedProject } from '../project/sharedProject'
 
 /** One watched name as the image answers it. */
 export interface WatchRow {
@@ -25,54 +29,83 @@ export interface WatchRow {
 /** Most values one row lists under a structured name. A large array has thousands; the rest are counted. */
 export const MAX_MEMBERS = 64
 
-// the image's keys by their upper-case spelling: ST names are case-insensitive. One per image object (the client
-// replaces the object on every frame that brings a new table, ten a second).
-const byUpper = new WeakMap<object, Map<string, string>>()
-function upperIndex(watch: Readonly<Record<string, TagValue>>): Map<string, string> {
-  let m = byUpper.get(watch)
-  if (!m) {
-    m = new Map()
-    for (const k of Object.keys(watch)) m.set(k.toUpperCase(), k)
-    byUpper.set(watch, m)
+// What a name resolves to depends on the image's keys alone, so it is kept per key set (core/watchKeys.ts), not per
+// image: the client replaces the image on every frame that brings a new table, with the same keys.
+interface KeyIndex {
+  /** the keys by their upper-case spelling: ST names are case-insensitive */
+  upper: Map<string, string>
+  /** upper-case name -> the one instance variable it means without its instance, or null */
+  owners: Map<string, string | null>
+  /** upper-case name -> the keys under it (the first {@link MAX_MEMBERS}) and how many more there are */
+  members: Map<string, { keys: readonly string[]; more: number }>
+}
+const indexes = new WeakMap<object, KeyIndex>()
+function keyIndex(watch: Readonly<Record<string, TagValue>>): KeyIndex {
+  const set = keySetOf(watch)
+  let ix = indexes.get(set)
+  if (!ix) {
+    const upper = new Map<string, string>()
+    for (const k of watchKeysOf(watch)) upper.set(k.toUpperCase(), k)
+    ix = { upper, owners: new Map(), members: new Map() }
+    indexes.set(set, ix)
   }
-  return m
+  return ix
+}
+function upperIndex(watch: Readonly<Record<string, TagValue>>): Map<string, string> {
+  return keyIndex(watch).upper
 }
 
 /** Look one watched name up in the running image. */
 export function resolveWatch(name: string, watch: Readonly<Record<string, TagValue>>): WatchRow {
-  const key = upperIndex(watch).get(name.toUpperCase()) ?? null
+  // (an element of an array too long to be among the keys is asked of the table: core/watchTable.ts)
+  const key = upperIndex(watch).get(name.toUpperCase()) ?? watchElementKey(watch, name)
   if (key !== null) return { name, key, value: watch[key], members: [], more: 0 }
   // `Status.3`: one bit of a word, which the image holds as the word (the toggle and write paths read it the same way,
   // controller/program.ts)
   const bit = /^(.+)\.([0-9]+)$/.exec(name)
   const wordKey = bit ? upperIndex(watch).get(bit[1]!.toUpperCase()) : undefined
   const word = wordKey !== undefined ? watch[wordKey] : undefined
-  if (bit && typeof word === 'number' && Number(bit[2]) < 32) {
-    return { name, key: `${wordKey}.${bit[2]}`, value: ((word >>> Number(bit[2])) & 1) === 1, members: [], more: 0 }
+  // (a 64-bit word reaches bit 63, and past 2^53 is held as its digits)
+  if (bit && isWatchWord(word) && Number(bit[2]) < 64) {
+    return { name, key: `${wordKey}.${bit[2]}`, value: watchBit(word, Number(bit[2]))!, members: [], more: 0 }
   }
   const prefix = name.toUpperCase()
   // a variable of a program instance, written without the instance (`Count` for `Line.Count`), as the code beside it
   // spells it: taken when exactly one instance holds the name
   const suffix = `.${prefix}`
-  let owner: string | null = null
-  let owners = 0
-  for (const [u, k] of upperIndex(watch)) {
-    if (!u.endsWith(suffix)) continue
-    owner = k
-    if (++owners > 1) break
+  const ix = keyIndex(watch)
+  let owner = ix.owners.get(prefix)
+  if (owner === undefined) {
+    owner = null
+    let owners = 0
+    for (const [u, k] of ix.upper) {
+      if (!u.endsWith(suffix)) continue
+      owner = k
+      if (++owners > 1) {
+        owner = null
+        break
+      }
+    }
+    ix.owners.set(prefix, owner)
   }
-  if (owners === 1 && owner !== null) return { name, key: owner, value: watch[owner], members: [], more: 0 }
-  const members: { key: string; value: TagValue }[] = []
-  let more = 0
-  for (const k of Object.keys(watch)) {
-    const u = k.toUpperCase()
-    if (u.length <= prefix.length || !u.startsWith(prefix)) continue
-    const next = u[prefix.length]
-    if (next !== '.' && next !== '[') continue
-    if (members.length < MAX_MEMBERS) members.push({ key: k, value: watch[k]! })
-    else more++
+  if (owner !== null) return { name, key: owner, value: watch[owner], members: [], more: 0 }
+  let under = ix.members.get(prefix)
+  if (!under) {
+    const keys: string[] = []
+    let more = 0
+    for (const [u, k] of ix.upper) {
+      if (u.length <= prefix.length || !u.startsWith(prefix)) continue
+      const next = u[prefix.length]
+      if (next !== '.' && next !== '[') continue
+      if (keys.length < MAX_MEMBERS) keys.push(k)
+      else more++
+    }
+    // an array too long to be among the keys (or a structure in one), or a function block, whose inputs and own
+    // variables are not among them: asked of the table
+    under = watchElementsUnder(watch, name, MAX_MEMBERS) ?? { keys, more }
+    ix.members.set(prefix, under)
   }
-  return { name, key: null, value: undefined, members, more }
+  return { name, key: null, value: undefined, members: under.keys.map((key) => ({ key, value: watch[key]! })), more: under.more }
 }
 
 /**
@@ -164,6 +197,17 @@ function readAll(): Stored {
  */
 export function watchListKey(docId: string | null, name: string, inRoom: boolean): string {
   return docId !== null && !inRoom ? `doc:${docId}` : name
+}
+
+/**
+ * This tab's key. A shared project of this browser's own is still its project (project/sharedProject.ts), so it keeps
+ * its document's list: sharing must not empty the owner's Watch. Someone else's shared project goes by its name.
+ */
+export function tabWatchListKey(projectName: string, collab: boolean): string {
+  const docId = currentDocumentId()
+  const own = collab ? ownSharedProject() : null
+  const ours = own !== null && !own.demo && own.docId === docId
+  return watchListKey(docId, projectName, collab && !ours)
 }
 
 /**

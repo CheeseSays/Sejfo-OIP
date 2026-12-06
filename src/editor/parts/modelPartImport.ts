@@ -8,6 +8,13 @@ import type { EditorController } from '../controller'
 
 export const isModelFile = (name: string): boolean => /\.(glb|step|stp|usd|usda|usdc|usdz)$/i.test(name)
 
+/** a robot description: URDF, or xacro that expands to it; kept here, beside isModelFile, so the Parts dock can tell
+ *  one without loading the importer */
+export const isUrdfFile = (name: string): boolean => /\.(urdf|xacro)$/i.test(name)
+
+/** a robot's folder as one file: a .zip holding its description and meshes */
+export const isRobotArchive = (name: string): boolean => /\.zip$/i.test(name)
+
 /** what Import part's file picker takes besides part files */
 export const MODEL_ACCEPT = '.glb,.step,.stp,.usd,.usda,.usdc,.usdz,model/gltf-binary'
 

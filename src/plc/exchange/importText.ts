@@ -109,7 +109,7 @@ function controllerShape(src: string): { controller: boolean; notes: string[] } 
       notes.push(`${resources} RESOURCEs are declared; a controller here is one RESOURCE, so move every TASK and PROGRAM instance into one before running it.`)
     }
     if (within(/\bSINGLE\s*:=/i) > 0) {
-      notes.push('An event task (SINGLE) is declared; this engine runs periodic tasks and continuous programs only, so give it an INTERVAL before running it.')
+      notes.push('An event task (SINGLE) is declared; this engine runs periodic tasks and programs with no task only, so give it an INTERVAL before running it.')
     }
     if (within(/\bPROGRAM\b[^;]*:\s*[A-Za-z_]\w*\s*\(/i) > 0) {
       notes.push("A PROGRAM instance wires its inputs and outputs in the CONFIGURATION, which is not implemented here; bind them in the scene as Instance.Variable instead.")

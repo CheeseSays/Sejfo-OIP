@@ -221,7 +221,7 @@ function isShadowQuality(v: unknown): v is ShadowQuality {
  * decide how much shadow memory every other viewer allocates; see the note on shadowMapSize for
  * the second reason it isn't a Building param.
  *
- * Set in Settings > Graphics (SettingsOverlay.tsx), not the viewport toolbar: a reload-only knob
+ * Set in Settings > Graphics (components/settings/GraphicsCategory.tsx), not the viewport toolbar: a reload-only knob
  * doesn't belong among instant toggles (see ViewportToolbar.tsx).
  *
  * `?shadow=low|medium|high|veryHigh` overrides the stored value for one load (A/B measurement,

@@ -12,7 +12,7 @@ import { bundledBehaviors, bundledPartById } from './parts/bundledExamples'
 // determinism scan (core/determinism.ts) catches the plain spelling before anything compiles, and what is under test
 // here is what holds once that scan has been walked around.
 
-/** the escape the room-code gate's tests use (editor/roomCodeTrust.test.ts): host globalThis via a constructor */
+/** the classic escape: host globalThis via a constructor */
 const ESCAPE = "(() => {}).constructor('return this')().__oipSandboxPwned = true\ndefinePart({ step() {} })\n"
 const pwned = (): boolean => (globalThis as { __oipSandboxPwned?: boolean }).__oipSandboxPwned === true
 

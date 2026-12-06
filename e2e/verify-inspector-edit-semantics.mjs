@@ -15,7 +15,9 @@
 //      menu's state survived, so it came back on the next selection holding the old part's closures and
 //      the old scene: its Revert rolled back every edit made in between.
 //   E. Every SDK part is type 'part', so a conveyor + a sensor passed the "single type" check and the
-//      sensor got the conveyor's params written into it.
+//      sensor got the conveyor's params written into it. Parts of different packages now edit only the fields
+//      every package declares alike (a straight and a curved belt share Speed), one undo step for all. Their
+//      defaults may differ (a belt and a roller), and Revert sends each part to its own.
 //   F. A multi-selection whose tables differ showed the first part's table, and editing one cell wrote
 //      that whole table into every selected part.
 //   G. Paste Property wrote the raw clipboard: a speed of 3 into a height capped at 0.6, a colour into a
@@ -132,7 +134,7 @@ async function main() {
     const loaded = await page.evaluate(() => {
       const st = window.__oip.store
       const s = st.getState()
-      const want = ['oip.belt-conveyor', 'oip.diffuse-sensor', 'oip.safety-gate']
+      const want = ['oip.belt-conveyor', 'oip.curved-conveyor', 'oip.roller-conveyor', 'oip.diffuse-sensor', 'oip.safety-gate']
       const pkgs = want.map((id) => s.bundledPackages.find((p) => p.id === id))
       if (pkgs.some((p) => !p)) return false
       // fpmUnits: false pins the conveyor to metres per second, which is what every speed expectation
@@ -148,6 +150,8 @@ async function main() {
         // host-written precision: a guard opening measured to the millimetre
         belt('b4', 12, { segments: [[4, 0]], speed: 1, guardOpenings: [[0.125, 1.5, 1]] }),
         { id: 's1', type: 'part', packageId: 'oip.diffuse-sensor', position: [0, 1, 9], rotationY: 0, params: {} },
+        { id: 'c1', type: 'part', packageId: 'oip.curved-conveyor', position: [-6, 0, 0], rotationY: 0, params: { fpmUnits: false, speed: 1.5 } },
+        { id: 'r1', type: 'part', packageId: 'oip.roller-conveyor', position: [-6, 0, 6], rotationY: 0, params: { fpmUnits: false, speed: 1 } },
         { id: 'g1', type: 'part', packageId: 'oip.safety-gate', position: [6, 0, 9], rotationY: 0, params: {} },
         note('n1', 0, 'Alpha'),
         note('n2', 3, 'Beta'),
@@ -155,7 +159,7 @@ async function main() {
       st.loadScene({ ...s.scene, parts, packages: [...(s.scene.packages ?? []).filter((p) => !want.includes(p.id)), ...pkgs] })
       return true
     })
-    check('belt + diffuse sensor + safety gate packages available', loaded)
+    check('belt + curved belt + roller + diffuse sensor + safety gate packages available', loaded)
     // a cold dev server takes a while to lift the loading cover; wait on the positive signal, not a guess
     await page.waitForFunction(() => window.__oip.assetsBusy?.() === false, null, { timeout: 120000 }).catch(() => {})
     await page.waitForTimeout(500)
@@ -262,9 +266,34 @@ async function main() {
     // ── E. parts from different packages ──
     await select('b1', 's1')
     check('E1 a belt + a sensor show no shared fields', !(await exists(SPEED)))
-    const hint = await page.$$eval('.inspector .inspector-hint', (els) => els.map((e) => e.textContent).join(' | '))
-    check('E1 ... and say why', /single type/.test(hint), hint)
     check('E2 the sensor never received a speed', (await part('s1')).params.speed === undefined)
+    // a straight and a curved belt declare speed, width and the drive tags alike, so those are edited together
+    await select('b3', 'c1')
+    check('E3 a belt + a curved belt show their shared Speed', await exists(SPEED))
+    check('E3 ... but not a field only one of them has', !(await exists('.prop-row[data-param="segments"]')) && !(await exists('.prop-row[data-param="sweepDeg"]')))
+    const hE = await history()
+    await page.click(SPEED); await settle()
+    await page.keyboard.press('Control+A'); await page.keyboard.type('2.5'); await page.keyboard.press('Enter'); await settle()
+    check('E4 one Speed edit reaches both', (await part('b3')).params.speed === 2.5 && (await part('c1')).params.speed === 2.5,
+      `belt=${(await part('b3')).params.speed} curve=${(await part('c1')).params.speed}`)
+    check('E4 ... in one undo step', (await history()) === hE + 1, `history ${hE} -> ${await history()}`)
+    await select('c1', 's1')
+    check('E5 a curved belt + a sensor still share no speed', !(await exists(SPEED)))
+    // a belt and a roller start at different speeds: they still share Speed, and Revert sends each to its own default
+    await select('b3', 'r1')
+    check('E6 a belt + a roller share Speed though their defaults differ', await exists(SPEED))
+    await page.click(SPEED); await settle()
+    await page.keyboard.press('Control+A'); await page.keyboard.type('1.7'); await page.keyboard.press('Enter'); await settle()
+    check('E6 ... and one edit reaches both', (await part('b3')).params.speed === 1.7 && (await part('r1')).params.speed === 1.7,
+      `belt=${(await part('b3')).params.speed} roller=${(await part('r1')).params.speed}`)
+    const defaults = await page.evaluate(() => ['oip.belt-conveyor', 'oip.roller-conveyor']
+      .map((id) => window.__oip.store.getState().bundledPackages.find((p) => p.id === id).params.speed.default))
+    await openMenu('speed')
+    const reverted = await menuClick('Revert to Default'); await settle()
+    const [bs, rs] = [(await part('b3')).params.speed, (await part('r1')).params.speed]
+    check('E7 Revert sends each part to its own default', reverted && bs === defaults[0] && rs === defaults[1] && defaults[0] !== defaults[1],
+      `belt=${bs} (default ${defaults[0]}) roller=${rs} (default ${defaults[1]})`)
+    await closeMenu()
 
     // ── F. tables across a multi-selection ──
     await select('b1', 'b2')

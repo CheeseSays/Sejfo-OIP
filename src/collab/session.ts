@@ -1,7 +1,7 @@
+import type { ModuleGate } from './moduleTrust'
 import type { HocuspocusProvider } from '@hocuspocus/provider'
 import type { Text as YText } from 'yjs'
 import type { Extension } from '@codemirror/state'
-import type { PackageGate } from './codeTrust'
 
 /**
  * A tiny external store (useSyncExternalStore-shaped) holding the live collaboration state
@@ -99,8 +99,16 @@ export interface CollabContext {
 interface AwarenessLike {
   clientID: number
   getStates(): Map<number, Record<string, unknown>>
+  getLocalState(): Record<string, unknown> | null
+  setLocalState(state: Record<string, unknown> | null): void
+  /** when each client's presence last arrived, or for this client was last sent */
+  meta: Map<number, { lastUpdated: number }>
   on(event: 'change', cb: () => void): void
+  on(event: 'update', cb: (changes: unknown, origin: unknown) => void): void
 }
+
+/** this client's presence is sent again when a message from the room finds it this old */
+const PRESENCE_RENEW_MS = 5000
 
 const OFFLINE: CollabSnapshot = { room: null, status: 'offline', peers: 0, selfId: null, runners: [], watchers: 0, owner: null, spotlight: false, offlineSince: null }
 let snapshot: CollabSnapshot = OFFLINE
@@ -265,34 +273,17 @@ export function getCollabContext(): CollabContext | null {
   return context
 }
 
-// --- the room's code trust gate (codeTrust.ts) ---
+// --- whether the room's compiled program may run here (moduleTrust.ts) ---
 
-let codeGate: PackageGate | null = null
+let moduleGate: ModuleGate | null = null
 
-/** how this room treats code someone else wrote: run it in the part sandbox, or hold it until allowed */
-export interface RoomCodeMode {
-  /** true: the part sandbox is on (core/parts/partSandbox.ts), so room code runs by default */
-  sandboxed: boolean
-  /** the server doc name, the key an Allow is remembered under (codeTrust.ts) */
-  docName: string
-  /** why this open holds other people's code even though the room would run it: the link said `?nocode`, or the
-   *  last open never finished (codeTrust.ts roomOpenDidNotFinish). Null: an ordinary open. */
-  safe?: 'link' | 'recovered' | null
-}
-let codeMode: RoomCodeMode | null = null
-
-/** set by the room boot; the join prompt and the behavior editor read it (null solo: nothing is ever held) */
-export function setRoomCodeGate(gate: PackageGate | null, mode: RoomCodeMode | null = null): void {
-  codeGate = gate
-  codeMode = gate ? mode : null
+/** set by the room boot; the prompt that allows a room's compiled program reads it */
+export function setRoomModuleGate(gate: ModuleGate | null): void {
+  moduleGate = gate
 }
 
-export function getRoomCodeGate(): PackageGate | null {
-  return codeGate
-}
-
-export function getRoomCodeMode(): RoomCodeMode | null {
-  return codeMode
+export function getRoomModuleGate(): ModuleGate | null {
+  return moduleGate
 }
 
 // The room's shared program is not read from here: the Y.Text is mirrored into store state by the
@@ -506,5 +497,15 @@ export function initCollabSession(room: string, prov: HocuspocusProvider): void 
     }
     awareness.on('change', update)
     update()
+    // The others drop a presence they have not heard from for 30 s, and y-protocols renews this one from a timer.
+    // A tab hidden for five minutes has its timers run once a minute, so it left everyone's list for half of
+    // each minute. A message from the room is not a timer. Renewing on one keeps a hidden tab listed for as
+    // long as someone else is here to see it: a visible peer sends at least every 18 s.
+    awareness.on('update', (_changes, origin) => {
+      if (origin === 'local') return
+      const local = awareness.getLocalState()
+      const last = awareness.meta.get(awareness.clientID)?.lastUpdated
+      if (local !== null && last !== undefined && Date.now() - last >= PRESENCE_RENEW_MS) awareness.setLocalState(local)
+    })
   }
 }

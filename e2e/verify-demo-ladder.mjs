@@ -81,7 +81,7 @@ try {
   await page.waitForFunction(() => Number(window.__oip.controller.plcWatch?.['Cases'] ?? 0) > 0, null, { timeout: 90000, polling: 500 }).catch(() => {})
   const live = await page.evaluate(() => {
     const w = window.__oip.controller.plcWatch ?? {}
-    return { cases: w['Cases'], pushed: w['Main.rowsPushed'], truck: w['Main.Truck.Step'] }
+    return { cases: w['Cases'], pushed: w['Main.rowsPushed'], truck: w['Main.Truck.TripStep'] }
   })
   expect(Number(live.cases) > 0, `and it drives the cell: ${String(live.cases)} cases past the eye, ${String(live.pushed)} rows pushed`)
   await page.screenshot({ path: 'e2e/out/demo-ladder-live.png' })

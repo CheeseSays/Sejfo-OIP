@@ -56,7 +56,7 @@
   flex: 0 0 5px;
   margin: 0 -2px;
   z-index: 1;
-  cursor: col-resize;
+  cursor: ew-resize;
   touch-action: none;
 }
 
@@ -153,6 +153,30 @@
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Where a controller runs, as the button that opens Controller Properties. Outlined at rest: a touch screen has no
+   hover to show that it is a control. */
+.org-kind-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  background: var(--control);
+  font: 11px ui-sans-serif, system-ui, sans-serif;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.org-kind-btn:hover {
+  border-color: var(--line);
+  color: var(--text);
+}
+
+.org-kind-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .org-kind.warn {

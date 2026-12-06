@@ -64,7 +64,7 @@ The main design choices:
 
    **A project can run several programs on tasks.** Its `controller`
    ([core/controller.ts](../src/core/controller.ts)) is a table of tasks (`name`, `intervalMs`, `priority`) and
-   program instances (`name`, the PROGRAM `type`, `task`). An instance with no `task` runs continuously. The
+   program instances (`name`, the PROGRAM `type`, `task`). An instance with no `task` runs once each step. The
    instance with no `type` runs the code outside every `PROGRAM`, whose variables are the top-level variables.
    Every POU sees them and they keep their bare names, so a program that gains a `PROGRAM` beside it renames
    nothing. A `PROGRAM` instance's own variables are addressed `Instance.Name` on part tags and in tests. The
@@ -207,6 +207,33 @@ ordinary project content: the two-way folder sync below writes them and reads ou
 no parts of its own and watches no parts folder (`apps/desktop/main.cjs`). `partsWorkspace.cjs` scans only a
 folder picked for **Import part > A folder of parts…**.
 
+#### A compiled program (format 8)
+
+A project may hold a program compiled outside the app to a WebAssembly module that conforms to the app's own interface
+([controller-module.md](controller-module.md)), with the manifest that names its variables. It is part of the program document: it runs in
+place of the program text, which is kept beside it, and it is undone, saved and replaced with it. The folder keeps it as
+`plc/assets/<sha256>.wasm` and `plc/module.json`, which `project.json`'s `module` names
+([projectModule.ts](../src/core/project/projectModule.ts)). A module that is missing, or is not the bytes its name says,
+refuses the project: dropping it would run the text instead.
+
+Only a project holding a module is written as format 8. Any other is still format 7, so an older build opens it.
+
+A module never runs on the page or on the sim worker. The page reads its manifest, and it runs on a worker that can be
+ended: the controller's own, or the project tests'. A CLI that cannot run it refuses the project.
+
+**In a room** the module is held by hash in the room's asset store, as part models are. One someone else put there does
+not run until it is allowed ([moduleTrust.ts](../src/collab/moduleTrust.ts)). The yes is to that module in that room, by
+the hash of its bytes and manifest, so a replacement asks again. Until then the store has its name and hash and none of
+its bytes. A held module is not taken for a missing one: a program edit here leaves it in the room, and the owner's
+project keeps its own when the room is written back.
+
+A standalone scene file does not carry a module.
+
+File > Load Compiled Program takes the two files, picked together, and Remove Compiled Program takes it out. While one
+is there the PLC panel shows it in place of the code. The text can be shown, read-only: `commitProgram` refuses an edit
+of it, and Assign I/O, a tag rename and the agent's program tools are refused with the reason. Importing a program
+replaces the module.
+
 #### The program as files (format 7)
 
 The program is one string in memory, in a room and in a `.oip` document's JSON. Only the folder (and so the
@@ -302,6 +329,10 @@ How a round works:
   written. A file changed only on disk is loaded. A file changed in both, differently, is a **conflict**, and
   nothing moves until the user picks "Use folder version" or "Keep my version" (`FolderLinkBanner`). Loading and
   writing can happen in the same round when they touch different files.
+- **A stuck sync moves nothing**, at a close either: a conflict, a folder that does not load, or a folder changed while
+  the project is shared. The document's registry row is marked `unwritten` while it holds edits the folder was never
+  given, and a marked document opens from its own copy with its baseline kept, so the sync asks again. Opened from the
+  folder, the edits would be lost. An unmarked one opens from the folder.
 - **There are two baselines**: what the disk held and what the app rendered, the last time they agreed. The
   store's rendering of a file is not always byte-identical to the file (defaults it fills in, an agent's JSON
   formatting). With one baseline that difference would read as an edit. Opening an agent's folder would rewrite
@@ -353,7 +384,9 @@ opens on your last work.
 
 **The project menu is the top bar's one document control** (`ProjectMenu.tsx`). Its label is the project's name,
 or "Palletizing demo" with an Example badge while the demo is open. It holds the project's actions: New Project
-(Ctrl+N), the projects list, Save, Import / Export Project, Open Demo. There are no scene actions in it, because a
+(Ctrl+N), the projects list, Save, Import / Export Project, Open Demo. A "Recent projects" block lists up to
+four other projects, the ones changed last, and a click opens one as its row in the projects list does
+(`openStoredDocument`). There are no scene actions in it, because a
 project holds one scene (format 4), so project and scene actions never sit side by side. New
 always means a new project, filed beside the one you leave. No action empties the current scene. New Project
 starts over without destroying anything, and select + Delete starts over in the same project, keeping its parts

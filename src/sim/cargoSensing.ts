@@ -33,6 +33,18 @@ export interface BeamEmitter {
   axis: Vec3
 }
 
+/** The world XZ box a part's beams lie in, and what it was measured from: an emitter is re-aimed by replacing its
+ *  origin and direction (RigDriver.drive), so the same objects and ranges mean the same box. */
+export interface BeamBounds {
+  x0: number
+  z0: number
+  x1: number
+  z1: number
+  origins: Vec3[]
+  dirs: Vec3[]
+  ranges: number[]
+}
+
 // Pilot push body: a kinematic capsule tracking the walking pilot (the pilot
 // capsule - radius 0.3, total height 1.8 measured up from the
 // feet). Driven by MoveKinematic each step like a diverter pusher, it imparts
@@ -100,10 +112,17 @@ export function rigBeams(part: SdkPart, geo: Extract<PartPackage['geometry'], { 
   return beams
 }
 
+function sameColor(a: readonly number[], b: readonly number[]): boolean {
+  return a === b || (a[0] === b[0] && a[1] === b[1] && a[2] === b[2])
+}
+
 // Cast one world beam against every cargo box; return the nearest hit (or a clear result at full range).
 // `snap` is the step's batched pose rows (null = stock build), `near` the rows the cargo registry's floor grid says may lie
 // near the beam (null = every row), `s` the sensor registry's scratch for the OBB test and `pilotBody` the walking pilot.
 // `hit.box` is left holding the cargo body the beam hit, or null when it is clear or hit the pilot (ctx.markHit).
+// `prev` is what this beam read on the step before. The same object is returned when the beam reads the same now,
+// so a beam with nothing new allocates nothing and its caller can tell by comparing the two. A reading is never
+// written in place.
 export function castBeamRows(
   origin: Vec3,
   dir: Vec3,
@@ -114,6 +133,7 @@ export function castBeamRows(
   s: { pos: Vec3; quat: Quat; half: Vec3 },
   pilotBody: Jolt.Body | null,
   hit?: { box: LiveBox | null },
+  prev?: FrameBeamHit,
 ): FrameBeamHit {
   if (hit) hit.box = null
   let bestT = Infinity
@@ -199,9 +219,15 @@ export function castBeamRows(
   if (pilotBody) {
     const p = pilotBody.GetPosition()
     const t = rayCapsuleY(origin, dir, p.GetX(), p.GetY(), p.GetZ(), (PILOT_BODY_HEIGHT - 2 * PILOT_BODY_RADIUS) / 2, PILOT_BODY_RADIUS)
-    if (t !== null && t <= range && t < bestT) return { hit: true, distance: t, color: PILOT_BEAM_COLOR }
+    if (t !== null && t <= range && t < bestT) {
+      if (prev && prev.hit && prev.distance === t && prev.marks === undefined && sameColor(prev.color, PILOT_BEAM_COLOR)) return prev
+      return { hit: true, distance: t, color: PILOT_BEAM_COLOR }
+    }
   }
-  if (!best) return { hit: false, distance: range, color: [0, 0, 0] }
+  if (!best) {
+    if (prev && !prev.hit && prev.distance === range) return prev
+    return { hit: false, distance: range, color: [0, 0, 0] }
+  }
   if (hit) hit.box = best
   const marks = marksOf(best)
   // the face: the axis along which the hit point sits furthest out in the body's own frame, in proportion to its half size
@@ -212,6 +238,7 @@ export function castBeamRows(
   // the yaw: where the body's local +X points in the world XZ plane, the same convention as ctx.heading()
   const fx = qApply(bq, [1, 0, 0])
   const yaw = Math.atan2(-fx[2], fx[0])
+  if (prev && prev.hit && prev.distance === bestT && prev.marks === (marks ?? undefined) && prev.face === face && prev.yaw === yaw && sameColor(prev.color, best.color)) return prev
   return { hit: true, distance: bestT, color: best.color, ...(marks ? { marks } : {}), face, yaw }
 }
 

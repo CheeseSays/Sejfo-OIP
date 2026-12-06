@@ -197,6 +197,71 @@ async function main() {
     await page.waitForTimeout(200)
     check('loading a scene releases every force, and the count goes', JSON.stringify(await forces(page)) === '{}' && (await toolbarCount(page)) === null, `${JSON.stringify(await forces(page))} ${await toolbarCount(page)}`)
 
+    // A block's own values: an output held against the block, an input as the call gives it, and a scan that reads them
+    await page.evaluate((src) => {
+      window.__oip.store.loadStProgram(src)
+      window.__oip.controller.run()
+    }, 'VAR Fill : TON; Cells : ARRAY[1..2] OF TON; Done : BOOL; Early : BOOL; N : INT; Seen : INT; END_VAR\nVAR_OUTPUT Lamp : BOOL; END_VAR\nFill(IN := TRUE, PT := T#1h, Q => Done);\nCells[2](IN := TRUE, PT := T#1h);\nEarly := Cells[2].Q;\nN := 1;\nSeen := N;\nLamp := TRUE;\n')
+    const blockValues = () => page.evaluate(() => { const w = window.__oip.controller.sim.plcState?.watch; return w ? { done: w.Done, early: w.Early, q: w['Fill.Q'], pt: w['Fill.PT'], seen: w.Seen } : null })
+    const until = async (ok) => {
+      for (let i = 0; i < 300; i++) {
+        const v = await blockValues()
+        if (v && ok(v)) return v
+        await page.waitForTimeout(100)
+      }
+      return null
+    }
+    check('a timer of an hour runs', !!(await until((v) => v.pt === 3600000 && v.done === false)), JSON.stringify(await blockValues()))
+    const refused = await page.evaluate(() => [['Fill.Q', '1'], ['Cells[2].PT', '50'], ['N', '7']].map(([k, v]) => window.__oip.controller.forcePlcValue(k, v)))
+    check('its output, a preset of one in an array, and a variable are forced', refused.every((w) => w === null), JSON.stringify(refused))
+    const forcedNow = await until((v) => v.done === true && v.early === true && v.seen === 7)
+    check('the program reads them in the same scan that writes them', !!forcedNow, JSON.stringify(forcedNow ?? (await blockValues())))
+    await add.fill('Fill.Q, Cells[2].IN')
+    await add.press('Enter')
+    await page.waitForTimeout(300)
+    check("the dock marks a forced block's value, and offers a force on another", (await forcedMark(page, 'Fill.Q')) && (await page.evaluate((s) => !!document.querySelector(`${s} [data-testid="plc-watch-force"]`), row('Cells[2].IN'))))
+    await page.evaluate(() => window.__oip.controller.releasePlcForces())
+    check('released, the block works them out again', !!(await until((v) => v.done === false && v.seen === 1)), JSON.stringify(await blockValues()))
+    await page.evaluate(() => window.__oip.controller.stop())
+
+    // ---- a single write inside a block, from the dock: kept, given again by the next call, or refused
+    await page.evaluate((src) => {
+      window.__oip.store.loadStProgram(src)
+      window.__oip.controller.run()
+    }, 'VAR Parts : CTU; Wait : TON; Given : TON; Ticks : DINT; END_VAR\nParts(CU := FALSE, PV := 50);\nWait(IN := TRUE);\nGiven(IN := TRUE, PT := T#1h);\nTicks := Ticks + 1;')
+    const image = () => page.evaluate(() => { const w = window.__oip.controller.plcWatch; return w ? { ticks: w.Ticks, cv: w['Parts.CV'], q: w['Parts.Q'], wait: w['Wait.PT'], given: w['Given.PT'] } : null })
+    const reach = async (ok) => {
+      for (let i = 0; i < 300; i++) {
+        const v = await image()
+        if (v && ok(v)) return v
+        await page.waitForTimeout(100)
+      }
+      return null
+    }
+    check('the program of counters and timers runs', !!(await reach((v) => v.ticks > 20 && v.given === 3600000)), JSON.stringify(await image()))
+    await add.fill('Parts.CV, Wait.PT, Given.PT, Parts.CU')
+    await add.press('Enter')
+    await page.waitForTimeout(300)
+    const typeInto = async (name, text) => {
+      await click(page, `${row(name)} [data-testid="plc-watch-write"]`)
+      const field = page.locator(`${row(name)} [data-testid="plc-watch-set"]`)
+      await field.fill(text)
+      await field.press('Enter')
+    }
+    const shown = () => page.evaluate(() => document.querySelector('[data-testid="plc-watch"]').textContent)
+    await typeInto('Parts.CV', '60')
+    check("a counter's count is written once, and the program goes on from it", !!(await reach((v) => v.cv === 60 && v.q === true)), JSON.stringify(await image()))
+    await typeInto('Wait.PT', '70')
+    check('a preset no call gives stays as written', !!(await reach((v) => v.wait === 70)), JSON.stringify(await image()))
+    await page.waitForTimeout(800)
+    check('...and nothing is said about it', !/Force it to hold one/.test(await shown()))
+    await typeInto('Given.PT', '70')
+    const told = await page.waitForFunction(() => /Given\.PT is given by the program at each call/.test(document.querySelector('[data-testid="plc-watch"]').textContent), null, { timeout: 8000, polling: 100 }).then(() => true, () => false)
+    check('one each call gives goes back, and the dock says to force it', told && (await image()).given === 3600000, JSON.stringify(await image()))
+    check("a counter's CU offers no write, and the controller refuses one", (await page.evaluate((s) => !document.querySelector(`${s} [data-testid="plc-watch-write"]`), row('Parts.CU'))) && /can be forced but not written once/.test((await page.evaluate(() => window.__oip.controller.writePlcValue('Parts.CU', '1'))) ?? ''))
+    check('none of it is an edit of the project, or a force', JSON.stringify(await forces(page)) === '{}')
+    await page.evaluate(() => window.__oip.controller.stop())
+
     // ---- the rungs mark a forced contact
     await page.evaluate((src) => {
       const st = window.__oip.store

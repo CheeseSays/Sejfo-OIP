@@ -6,7 +6,7 @@
 //
 // The PLC↔sim seam is the custom-part tag bus, not the built-in binding adapter (which reads
 // render-side sensor beams and is not headless): SimWorld itself casts sensor beams and lets each
-// part write its detections/state as tags (world.frame().tags), while PLC outputs + scheduled test
+// part write its detections/state as tags (world.behaviorTagWrites()), while PLC outputs + scheduled test
 // inputs flow back in via setBehaviorInputTags. That is the same path every first-party part uses -
 // the whole catalog is authored on the SDK (docs/architecture.md).
 
@@ -20,7 +20,7 @@ import type { FlowFact } from '../../core/flow/flowFacts'
 import { cargoInZone, ProbeSampler } from '../../core/project/projectProbe'
 import type { FrameExtras } from '../../core/project/projectProbe'
 import { describeFault, faultActive, FaultInjector, probePartErrors, TestEvaluator } from '../../core/project/projectTest'
-import type { ResolvedFault, TestFault, TestResult, TestSpec, TestValue, TraceRecorder } from '../../core/project/projectTest'
+import type { ResolvedFault, SampleValue, TestFault, TestResult, TestSpec, TestValue, TraceRecorder } from '../../core/project/projectTest'
 import { packageParamSpecs } from '../../core/packageParams'
 import { getPackage } from '../../core/parts/partRegistry'
 import type { PartInstance } from '../../core/types'
@@ -30,9 +30,10 @@ import { SimWorld } from '../../sim/world'
 import { MAX_SCANS_PER_STEP } from '../../sim/plcHost'
 import { DEFAULT_SCAN_MS } from '../program/stProgram'
 import { LocalPlcLink } from '../../plc/link/plcLink'
+import { moduleProgram, type PlcModule } from '../../plc/moduleProgram'
 import { wiredBindings } from '../../plc/wiring'
 import { controllerFor, controllerRuns, runnableSource } from '../../plc/controller'
-import { controllerTag, partsForController, tagsForController } from '../../core/io/controllerTag'
+import { CONTROLLER_SEP, controllerTag, partsForController, tagsForController } from '../../core/io/controllerTag'
 import { sceneSettings } from '../../core/scene/scenePlcs'
 import type { Controller } from '../../core/controller'
 import { TaskScheduler } from '../../plc/scanEngine'
@@ -40,18 +41,6 @@ import { SimController } from '../../plc/simController'
 type JoltModule = ConstructorParameters<typeof SimWorld>[0]
 
 const EPS = 1e-9
-
-/** Merge every part's tag map into one flat table. */
-function flattenTags(tags: Readonly<Record<string, Record<string, unknown>>> | undefined): Record<string, TestValue> {
-  const out: Record<string, TestValue> = {}
-  if (!tags) return out
-  for (const perPart of Object.values(tags)) {
-    for (const [k, v] of Object.entries(perPart)) {
-      if (typeof v === 'number' || typeof v === 'boolean') out[k] = v
-    }
-  }
-  return out
-}
 
 /** The project's scene, with its packages registered so the world can build its custom parts. Mirrors the app's
  *  boot: authored library authoritative, the scene's own snapshots non-authoritative. */
@@ -158,7 +147,7 @@ export interface Lockstep {
   stProgram: string
   controller?: Controller | null
   /** after every physics step that ran a scan: the watch tables of the scene's program and of this one */
-  compare: (time: number, main: Readonly<Record<string, TestValue>>, other: Readonly<Record<string, TestValue>>) => void
+  compare: (time: number, main: Readonly<Record<string, SampleValue>>, other: Readonly<Record<string, SampleValue>>) => void
 }
 
 /** A test's verdict, plus the flow facts of its run (core/flow/flowFacts.ts): what physically happened to the cargo
@@ -170,6 +159,16 @@ export interface ProjectTestOutcome extends TestResult {
   factsOverflow: number
 }
 
+/** Where a run's wall time went, in milliseconds. The runner fills in the one handed to it as `timing`. */
+export interface RunTiming {
+  /** building the world and the program, before the first step */
+  setupMs: number
+  /** the physics steps and the program's scans: the simulation itself */
+  simMs: number
+  /** the rest of the loop: reading each step's values, the checks, a trace */
+  checkMs: number
+}
+
 /**
  * Run one test spec against a project and return the per-check verdict. `Jolt` is an initialized
  * jolt-physics module (the caller owns `await initJolt()` so the runner stays synchronous, like
@@ -179,20 +178,30 @@ export interface ProjectTestOutcome extends TestResult {
 /** `trace`: a recorder fed every sample the checks see (core/project/projectTest.ts `TraceRecorder`), for a caller that has to
  *  say why a check failed; the run is deterministic, so a failed test can be run again with one to see its lead-up.
  *  `onFrame`: handed every step's frame, read-only, after the checks have sampled it (where the cargo is: `--cargo`).
- *  `flowFacts: false` runs without collecting flow facts (the outcome's list is then empty). */
+ *  `flowFacts: false` runs without collecting flow facts (the outcome's list is then empty).
+ *  `kept`: the compiled programs of the runs before, by controller name and source. A run that finds its program
+ *  there restarts it and does not compile it again (plc/types.ts `restart`): on a large program compiling is most
+ *  of a short test. The caller hands the same map to each run of one project, and to nothing running beside it.
+ *  `timing`: filled in with where the run's wall time went.
+ *  `module`: a program compiled outside the app, run on the default controller in place of the project's. It may never
+ *  return from a scan, so the caller is on a thread that can be ended. `onStep` is called as each step begins, by which
+ *  whoever would end it can tell. */
 export function runProjectTest(
   Jolt: JoltModule,
   project: ProjectJSON,
   spec: TestSpec,
-  opts?: { lockstep?: Lockstep; trace?: TraceRecorder; onFrame?: (frame: Readonly<BoxFrame>, extras: FrameExtras) => void; flowFacts?: boolean },
+  opts?: { lockstep?: Lockstep; trace?: TraceRecorder; onFrame?: (frame: Readonly<BoxFrame>, extras: FrameExtras) => void; flowFacts?: boolean; wakeAllParts?: boolean; kept?: Map<string, LocalPlcLink>; timing?: RunTiming; module?: PlcModule; onStep?: () => void },
 ): ProjectTestOutcome {
+  const tStart = performance.now()
+  // what runs the project's own module says so (opts.module), since it has to be able to end a scan that never returns
+  if (project.module && !opts?.module) throw new Error('this project runs a compiled program, which this command does not run')
   const { scene, stProgram, controller, stScanMs, hz } = prepareScene(project)
   const badProbes = probePartErrors(scene.parts, spec.checks)
   if (badProbes.length > 0) throw new Error(badProbes.join('; '))
   // The scene's own step rate. It is the rate the editor's Play runs at, and a test
   // stepping at another one validates a different machine: sensors sampled coarser or finer, PLC
   // outputs landing a different number of milliseconds after the input that caused them.
-  const world = new SimWorld(Jolt, scene, { hz, ...(opts?.flowFacts === false ? { flowFacts: false } : {}) })
+  const world = new SimWorld(Jolt, scene, { hz, ...(opts?.flowFacts === false ? { flowFacts: false } : {}), ...(opts?.wakeAllParts ? { wakeAllParts: true } : {}) })
   // what onFrame may ask beyond the frame, each read only when asked (the cargo snapshots' contacts)
   const frameExtras: FrameExtras = { contacts: () => world.cargoContacts() }
   // The scan time Play uses: the project's own (what the editor loads, sceneFile.ts), or the editor's default when it
@@ -204,21 +213,30 @@ export function runProjectTest(
   // controllerRuns), bound to its own tags, as Play runs it (sim/plcGroup.ts). The default one always runs here: a test
   // proves the program, whatever PLC a computer would hand the default controller's tags to.
   const plcs = scene.plcs ?? []
-  const runs = stProgram !== '' ? controllerRuns(stProgram, controller, defaultMs, { defaultName: plcs[0]?.name, simulated: plcs.slice(1).filter((c) => c.runsOn === 'app' && c.connect).map((c) => c.name) }) : []
+  const runs = stProgram !== '' && !opts?.module ? controllerRuns(stProgram, controller, defaultMs, { defaultName: plcs[0]?.name, simulated: plcs.slice(1).filter((c) => c.runsOn === 'app' && c.connect).map((c) => c.name) }) : []
   const mainRun = runs.find((r) => r.controller === null)
-  const declared = mainRun ? new LocalPlcLink(runnableSource(mainRun.source, mainRun.table), undefined) : null
-  const plc = declared ? declared.withBindings(wiredBindings(scene.parts, declared)) : null
+  /** the program of one controller bound to `parts`: the one a run before compiled, restarted, or compiled now */
+  const linkFor = (name: string | null, source: string, parts: typeof scene.parts): LocalPlcLink => {
+    const module = name === null ? opts?.module : undefined
+    const key = JSON.stringify(module ? [name, 'module', module.hash] : [name, source])
+    const had = opts?.kept?.get(key)
+    const again = had?.restartable ? had.restarted(wiredBindings(parts, had)) : null
+    const declared = again ? null : new LocalPlcLink(module ? moduleProgram(module) : source, undefined)
+    const link = again ?? declared!.withBindings(wiredBindings(parts, declared!))
+    opts?.kept?.set(key, link)
+    return link
+  }
+  const plc = opts?.module ? linkFor(null, '', scene.parts) : mainRun ? linkFor(null, runnableSource(mainRun.source, mainRun.table), scene.parts) : null
   const others = runs.flatMap((r) => {
     if (r.controller === null) return []
     const name = r.controller
-    const own = new LocalPlcLink(runnableSource(r.source, r.table), undefined)
-    const link = own.withBindings(wiredBindings(partsForController(scene.parts, name), own))
+    const link = linkFor(name, runnableSource(r.source, r.table), partsForController(scene.parts, name))
     const ctl = new SimController(link)
     return [{ name, link, ctl, scheduler: new TaskScheduler(ctl, { periodSec: defaultMs / 1000, maxCatchUp: MAX_SCANS_PER_STEP }), out: {} as Record<string, TestValue> }]
   })
   /** `tags` with `name` put on every key, as the parts spell another controller's tags */
-  const named = (tags: Readonly<Record<string, unknown>>, name: string): Record<string, TestValue> =>
-    Object.fromEntries(Object.entries(tags).map(([k, v]) => [controllerTag(name, k), v as TestValue]))
+  const named = (tags: Readonly<Record<string, unknown>>, name: string): Record<string, SampleValue> =>
+    Object.fromEntries(Object.entries(tags).map(([k, v]) => [controllerTag(name, k), v as SampleValue]))
   // Output ownership: the other half of attaching a program, and required.
   //
   // Feeding tag values (setBehaviorInputTags, below) is only what the app's `setTags` does. Attaching also
@@ -239,6 +257,16 @@ export function runProjectTest(
   const evaluator = new TestEvaluator(spec)
   const probes = new ProbeSampler(spec.checks)
   const needsMarks = probes.needsMarks
+  // What a step's sample holds. Every tag of the line, merged into one table, costs more than the step it describes
+  // on a large line, and the checks read a few of them. So once every checked tag has appeared (TestEvaluator.needsNames) a
+  // sample holds the tags the checks and the trace read, each looked up where it is. `wanted` is null for a trace of
+  // every tag, and `narrow` false for a program that can only hand over its whole table (the walker).
+  const traced = opts?.trace ? opts.trace.tags : undefined
+  const wanted = traced === null ? null : [...new Set([...evaluator.reads, ...(traced ?? [])])].filter((k) => k.charCodeAt(0) !== 0)
+  const plcRead = wanted && plc ? plc.tagReader(wanted) : null
+  // another controller's tags are spelled with its name in front (controllerTag)
+  const otherReads = others.map((o) => (wanted ? o.link.tagReader(wanted.map((k) => (k.startsWith(o.name + CONTROLLER_SEP) ? k.slice(o.name.length + CONTROLLER_SEP.length) : ''))) : null))
+  const narrow = wanted !== null && (!plc || plcRead !== null) && otherReads.every((r) => r !== null)
   const faults = resolveFaults(scene.parts, spec.faults ?? [], plc?.inputs)
   const injector = new FaultInjector(faults)
   // jams, each with the body it caught (null until it catches one, and again once released)
@@ -263,42 +291,56 @@ export function runProjectTest(
   // a later input for the same tag replaces it. Sorted so we can drain by time.
   const queue = [...(spec.inputs ?? [])].sort((a, b) => a.at - b.at)
   const overlay: Record<string, TestValue> = {}
+  // Nothing is scheduled yet and no fault is declared: each side reads the other's table as it stands, with no copy
+  // of it made. False from the first scheduled input on.
+  let plain = faults.length === 0
+  const NO_FAULT: Readonly<Record<string, TestValue>> = Object.freeze({})
 
-  let lastFrame = world.frame()
-  let worldTags = flattenTags(lastFrame.tags)
-  let plcOut: Record<string, TestValue> = {}
+  // The frame is the cargo: a probe, a jam and `onFrame` read it. A run with none of them builds no frame.
+  const needsFrame = !probes.empty || jams.length > 0 || opts?.onFrame !== undefined
+  let lastFrame: BoxFrame | null = needsFrame ? world.frame() : null
+  // The parts' tags as Play's scan reads them (sim/plcHost.ts): a fresh table each step, never written again.
+  let worldTags: Readonly<Record<string, TestValue>> = world.behaviorTagWrites()
+  let plcOut: Readonly<Record<string, TestValue>> = {}
   let flow: { facts: readonly FlowFact[]; overflow: number }
+  const tLoop = performance.now()
+  let simMs = 0
 
   try {
     for (let i = 0; i < steps; i++) {
+      opts?.onStep?.()
       const time = i / hz
       while (queue.length > 0 && queue[0]!.at <= time + EPS) {
         const inp = queue.shift()!
         overlay[inp.tag] = inp.value
+        plain = false
       }
 
       // faults in effect this step, each side handed what it would read without them (a `hold` fault keeps that).
       // They are applied last on their side: a fault is the wire itself failing, so it outranks both what the device does
       // and what the test pokes
-      const faultToPlc = injector.overrides('toPlc', time, { ...worldTags, ...overlay })
-      const faultToPart = injector.overrides('toPart', time, { ...plcOut, ...overlay })
+      const faultToPlc = faults.length === 0 ? NO_FAULT : injector.overrides('toPlc', time, { ...worldTags, ...overlay })
+      const faultToPart = faults.length === 0 ? NO_FAULT : injector.overrides('toPart', time, { ...plcOut, ...overlay })
 
-      // PLC scan (part→PLC inputs = last frame's tags + the test overlay); outputs hold between scans. Not before
-      // the parts' first step, which is when they first publish: Play's rule (sim/plcHost.ts interleave)
+      // PLC scan (part→PLC inputs = the parts' tags of the last step + the test overlay); outputs hold between scans.
+      // Not before the parts' first step, which is when they first publish: Play's rule (sim/plcHost.ts interleave)
       if (ctl && scheduler && world.stepCount > 0) {
-        const inputs = { ...worldTags, ...overlay, ...faultToPlc }
+        const inputs = plain ? worldTags : { ...worldTags, ...overlay, ...faultToPlc }
         ctl.setExternalInputs(inputs)
+        const t0 = performance.now()
         const scanned = scheduler.advance(dt).scans > 0
-        if (scanned) plcOut = { ...ctl.processImage.outputs } as Record<string, TestValue>
+        // the link's own table: frozen, and the same one until an output changes (LocalPlcLink)
+        if (scanned) plcOut = ctl.processImage.outputs as Readonly<Record<string, TestValue>>
         for (const o of others) {
           o.ctl.setExternalInputs(tagsForController(inputs, o.name))
-          if (o.scheduler.advance(dt).scans > 0) o.out = named(o.ctl.processImage.outputs, o.name)
+          if (o.scheduler.advance(dt).scans > 0) o.out = named(o.ctl.processImage.outputs, o.name) as Record<string, TestValue>
         }
         if (ls && lsCtl && lsScheduler && plc && lsPlc) {
           lsCtl.setExternalInputs(inputs)
           lsScheduler.advance(dt)
-          if (scanned) ls.compare(time, plc.watch as Record<string, TestValue>, lsPlc.watch as Record<string, TestValue>)
+          if (scanned) ls.compare(time, plc.watch as Record<string, SampleValue>, lsPlc.watch as Record<string, SampleValue>)
         }
+        simMs += performance.now() - t0
       }
 
       // a jam in effect catches the first loose body in its zone (as the last frame placed it) and holds it there;
@@ -306,7 +348,7 @@ export function runProjectTest(
       for (const j of jams) {
         const on = faultActive(j.fault, time)
         if (on && !j.caught) {
-          for (const id of cargoInZone(j.fault.zone, lastFrame)) {
+          for (const id of cargoInZone(j.fault.zone, lastFrame!)) {
             if (!world.pinBody(id, true)) continue
             j.body = id
             j.caught = true
@@ -319,28 +361,57 @@ export function runProjectTest(
       }
 
       // PLC outputs + the test overlay drive the parts, then advance the physics one tick
-      world.setBehaviorInputTags({ ...plcOut, ...Object.assign({}, ...others.map((o) => o.out)), ...overlay, ...faultToPart })
+      // (the bus keeps its table when the one handed to it holds the same values, so the link's own table costs nothing
+      // on a step where no output changed)
+      const toParts = plain && others.length === 0 ? plcOut : { ...plcOut, ...Object.assign({}, ...others.map((o) => o.out)), ...overlay, ...faultToPart }
+      world.setBehaviorInputTags(toParts as Record<string, TestValue>)
+      const t1 = performance.now()
       world.step()
+      simMs += performance.now() - t1
 
-      // sample after the step: the unified table the checks see = part tags, then the PLC's own
+      // sample after the step: the table the checks see = part tags, then the PLC's own
       // variables (its view is authoritative on a name clash), then the test stimulus, then the
       // world probes read off the same frame. Probes are written last and under NUL-prefixed keys, so
       // nothing a scene or program can name is able to shadow them (core/project/projectTest probeKey).
-      const frame = world.frame()
+      const frame = needsFrame ? world.frame() : null
       lastFrame = frame
-      worldTags = flattenTags(frame.tags)
+      // the frame's own time, worked out as the frame works it out
+      const simTime = frame ? frame.simTime : world.stepCount / world.hz
+      worldTags = world.behaviorTagWrites()
+      const probed = frame ? probes.values(frame, needsMarks ? world.cargoMarks() : undefined) : NO_FAULT
       // A faulted input reads what the PLC reads (stuck, or lost to comms) - what the device really sensed is a probe's
       // to say. A dead actuator's command reads what the PLC commanded: the program's own view, from its watch.
-      const sample: Record<string, TestValue> = {
-        ...worldTags,
-        ...(plc ? (plc.tagView as Record<string, TestValue>) : {}),
-        ...Object.assign({}, ...others.map((o) => named(o.link.tagView, o.name))),
-        ...overlay,
-        ...faultToPlc,
-        ...probes.values(frame, needsMarks ? world.cargoMarks() : undefined),
+      let sample: Record<string, SampleValue>
+      if (!narrow || evaluator.needsNames) {
+        sample = {
+          ...worldTags,
+          ...(plc ? (plc.tagView as Record<string, SampleValue>) : {}),
+          ...Object.assign({}, ...others.map((o) => named(o.link.tagView, o.name))),
+          ...overlay,
+          ...faultToPlc,
+          ...probed,
+        }
+      } else {
+        // the same table, for the keys that are read: each from the last of those layers that holds it
+        sample = {}
+        const fromPlc = plcRead?.()
+        const fromOthers = otherReads.map((read) => read!())
+        for (let k = 0; k < wanted!.length; k++) {
+          const key = wanted![k]!
+          let v: unknown
+          if (Object.hasOwn(faultToPlc, key)) v = faultToPlc[key]
+          else if (Object.hasOwn(overlay, key)) v = overlay[key]
+          else {
+            for (let o = fromOthers.length - 1; o >= 0 && v === undefined; o--) v = fromOthers[o]![k]
+            if (v === undefined && fromPlc) v = fromPlc[k]
+            if (v === undefined && Object.hasOwn(worldTags, key)) v = worldTags[key]
+          }
+          if (v !== undefined) sample[key] = v as SampleValue
+        }
+        Object.assign(sample, probed)
       }
-      evaluator.sample(frame.simTime, sample)
-      opts?.onFrame?.(frame, frameExtras)
+      evaluator.sample(simTime, sample)
+      if (frame) opts?.onFrame?.(frame, frameExtras)
       // the trace also shows each fault coming and going (`actuatorDead(m1)  FALSE -> 1.000s TRUE`), so a failure's
       // lead-up names its cause beside its effects. Trace only: no check can name a fault row
       if (opts?.trace) {
@@ -348,8 +419,14 @@ export function runProjectTest(
         for (const r of faults) rows[describeFault(r.fault)] ||= faultActive(r.fault, time)
         // a jam's row is whether it is holding a body: it turns true when a box actually sticks, not when it arms
         for (const j of jams) rows[describeFault(j.fault)] ||= j.body !== null
-        opts.trace.sample(frame.simTime, { ...sample, ...rows })
+        opts.trace.sample(simTime, { ...sample, ...rows })
       }
+    }
+    if (opts?.timing) {
+      const loopMs = performance.now() - tLoop
+      opts.timing.setupMs = tLoop - tStart
+      opts.timing.simMs = simMs
+      opts.timing.checkMs = loopMs - simMs
     }
     // A jam that caught nothing tested nothing: every check after it held on a line that never jammed. Refused like
     // a fault that resolves to no tag, only here, because only the run can say whether cargo ever reached the zone.

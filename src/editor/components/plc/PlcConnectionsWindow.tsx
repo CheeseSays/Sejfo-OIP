@@ -6,6 +6,7 @@
 // it in its own place, from the PLC connections… button beside the controller's name, so the window is always about that
 // one controller.
 
+import { readyModule } from '../../program/plcModule'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import { createPortal } from 'react-dom'
@@ -98,7 +99,7 @@ function dirMisfit(v: PlcVariable, dir: ConnectionField['dir']): 'input' | 'outp
 
 function whereText(source: VariableSource): string {
   if (source.kind === 'ads') return t(M.whereAds, { endpoint: adsEndpoint(source.netId, source.port) })
-  if (source.kind === 'eip') return t(M.whereEip, { endpoint: eipEndpoint(source.gateway, source.path) })
+  if (source.kind === 'eip') return t(M.whereEip, { endpoint: eipEndpoint(source) })
   if (source.kind === 'opcua') return t(M.whereOpcUa, { endpoint: source.endpoint })
   return t(M.whereProgram)
 }
@@ -129,7 +130,8 @@ export function PlcConnectionsWindow({
   const [reads, setReads] = useState(0)
   const program = state.stProgram
   const { stDialect: dialect, controller: table, stScanMs: scanMs } = state
-  const check = useMemo(() => ({ source: program, dialect, controller: table, scanMs }), [program, dialect, table, scanMs])
+  const compiled = readyModule(state)
+  const check = useMemo(() => ({ source: program, dialect, controller: table, scanMs, ...(compiled ? { module: compiled } : {}) }), [program, dialect, table, scanMs, compiled])
   const [programGroups, setProgramGroups] = useState<PlcVariableGroup[] | null>(null)
   // the groups opened by hand; null until the first click, while only the first group is open
   const [opened, setOpened] = useState<ReadonlySet<string> | null>(null)

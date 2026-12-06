@@ -351,8 +351,7 @@ definePart({
     expect(w.frame().positions[0]).toBeLessThan(-0.6) // reverse → −X
   })
 
-  // A belt-like custom part (declares a `path` handle) merges its deck into a butted cluster like a built-in
-  // belt - so two SDK belts end-to-end ride one compound body and cargo crosses the seam without snagging.
+  // Two belt-like custom parts (each declares a `path` handle) end to end: cargo crosses the seam without snagging.
   const clusterBeltSrc = `
 definePart({
   params: {
@@ -372,7 +371,7 @@ definePart({
 })
 `
 
-  it('two butted SDK belts merge their decks - a box conveys across the seam (both belts drive it)', () => {
+  it('two butted SDK belts - a box conveys across the seam (both belts drive it)', () => {
     const pkg = buildPackage({ id: 'oip.cluster-belt', name: 'Cluster Belt', geometry: { kind: 'drawn', conveys: true, bounds: { length: 4, width: 1, top: 0.28 } } }, clusterBeltSrc)
     // length 4 + 2·pulley(0.14): centres 2.14 from the butt, so 'a'@−2.14 (front end at x=0) meets 'b'@+2.14.
     const part = (id: string, x: number): SdkPart => ({ id, type: 'part', packageId: pkg.id, position: [x, 1, 0], rotationY: 0, params: { segments: [[4, 0]], width: 1, height: 0.28, speed: 1.5 } } as unknown as SdkPart)

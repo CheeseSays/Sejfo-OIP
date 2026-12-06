@@ -1,10 +1,12 @@
 import { Box3, BufferGeometry, Color, ConeGeometry, CylinderGeometry, DoubleSide, EdgesGeometry, Float32BufferAttribute, Group, LineBasicMaterial, LineSegments, Mesh, MeshStandardMaterial } from 'three'
 import type { Material, Object3D, Texture } from 'three'
-import { arrayInstanceDeltas, idleJointValues, pitchCapMessage, resolvedBoxSize, resolvedCylinder, resolvedMeshScale, restQuatOf } from '../../../core/rig/rigPose'
+import { arrayInstanceDeltas, pitchCapMessage, resolvedBoxSize, resolvedCylinder, resolvedMeshScale, restQuatOf } from '../../../core/rig/rigPose'
 import { reportPartDiagnostic } from '../../../core/parts/partDiagnostics'
+import { rigPoseColumns, robotDeclOfScript, robotKinematicsOf } from '../../../core/robot/robotIk'
 import type { SeamContext, SubPose } from '../../../core/rig/rigPose'
 import type { RollerGrid } from '../../../core/conveyor/rollerGrid'
 import type { RigParams } from '../../../core/rig/rigPose'
+import { showParamShows } from '../../../core/rig/rigLinkBody'
 import { resolvePartParams } from '../../../core/geometry/geometryEval'
 import { rigInclineRad } from '../../../core/parts/partGeometry'
 import type { GuardOpenings } from '../../../core/guards/guardOpenings'
@@ -298,7 +300,7 @@ export function buildRig(geo: Extract<PartPackage['geometry'], { kind: 'rig' }>,
   // dead grey. `opacity` (the lamp's own) makes the lit state translucent - a tinted lens over an inner
   // core, the built-in stack light's optics; off stays opaque.
   const lampMats: LampMat[] = []
-  // showParam links: a boolean param gates the whole link's visibility (a structural side-guard toggle). Refresh
+  // showParam links: a param gates the whole link's visibility (a structural side-guard toggle, a robot's own hand). Refresh
   // sets group.visible from the resolved param; the sim skips its collision body in parallel (world.buildRigBodies).
   const showParamLinks: { group: Group; param: string }[] = []
   // array-links: a count-driven primitive link (box/cylinder/cone) whose N copies share one uniform scale and
@@ -820,13 +822,21 @@ export function buildRig(geo: Extract<PartPackage['geometry'], { kind: 'rig' }>,
       }
     : undefined
 
-  const gizmo = buildRigGizmo(geo, root, linkGroups, applyJoints, paramSpecs)
-  // the authored idle pose: a `pose` numberList param whose first row is [j1..j6] degrees (posable-joint
-  // order; cosmetic self-driven joints are not in the row) → the rig's at-rest pose. Only an array is valid,
-  // matching the numberList grid the Inspector edits; a legacy JSON string is ignored.
+  // a robot's gizmo drags its grip point, which is the tool's it carries (core robotKinematics): read per refresh
+  const robotDecl = geo.posable === true ? robotDeclOfScript(pkg.behavior) : null
+  const gripEnd = (params: Record<string, ParamValue>): string | undefined => (robotDecl ? robotKinematicsOf(geo, robotDecl, params)?.end : undefined)
+  const gizmo = buildRigGizmo(geo, root, linkGroups, applyJoints, paramSpecs, gripEnd(resolvePartParams(paramSpecs, {})))
+  // the authored idle pose: a `pose` numberList param whose first row is the rig's at-rest pose, in the columns and
+  // units Capture Pose writes (core rigPoseColumns: a robot's controller joints in ° and mm, any other rig's posable
+  // joints in ° and m). Only an array is valid, matching the numberList grid the Inspector edits; a legacy JSON
+  // string is ignored.
+  const poseColumns = gizmo ? rigPoseColumns(geo, robotDecl) : []
   const applyIdlePose = gizmo
     ? (poseParam: unknown): void => {
-        gizmo.applyIdle(idleJointValues(geo, poseParam))
+        const idle: Record<string, number> = {}
+        const row = Array.isArray(poseParam) && Array.isArray(poseParam[0]) ? (poseParam[0] as unknown[]) : undefined
+        if (row) poseColumns.forEach(({ joint, unit }, i) => { const d = row[i]; if (typeof d === 'number') idle[joint.name] = d / unit })
+        gizmo.applyIdle(idle)
       }
     : undefined
 
@@ -862,7 +872,7 @@ export function buildRig(geo: Extract<PartPackage['geometry'], { kind: 'rig' }>,
         // guard never comes back.
         for (const sp of showParamLinks) {
           if (sp.group.userData.authorHidden) continue
-          const want = rp[sp.param] !== false
+          const want = showParamShows(sp.param, rp)
           if (sp.group.visible === want) continue
           sp.group.visible = want
           bumpStructureVersion(root)
@@ -897,6 +907,8 @@ export function buildRig(geo: Extract<PartPackage['geometry'], { kind: 'rig' }>,
       // footprint describe one part.
       const resolvedParams = resolvePartParams(paramSpecs, p.params as Record<string, ParamValue>)
       gizmo?.setSizes?.(resolvedParams)
+      const end = gripEnd(resolvedParams)
+      if (end !== undefined) gizmo?.setEnd(end)
       const params = resolvedParams as RigParams
       // Pass the part placement as the seam so world-phase beds (roller grids) align across butted parts;
       // the centred default ignores it (docs/seam-resolvers.md).

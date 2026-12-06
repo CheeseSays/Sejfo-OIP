@@ -1,8 +1,11 @@
 import type { BoxFrame } from '../core/frame'
 import { FlowFactLog } from '../core/flow/flowFactLog'
 import { clearPartDiagnostics, notePartDiagnosticsDropped, reportPartDiagnostic } from '../core/parts/partDiagnostics'
+import { partSandboxActive } from '../core/parts/partSandbox'
 import { PART_CALL_BEACON_BYTES, readPartCallBeacon } from '../core/parts/partScript'
 import { DEFAULT_SIM_HZ } from '../core/types'
+import { markKeySet } from '../core/watchKeys'
+import { memoryTable, type WatchLayout } from '../core/watchTable'
 import type { SceneJSON, SimRate } from '../core/types'
 import type { WiredBindings } from '../plc/link/plcLink'
 import type { PlcRun } from './plcGroup'
@@ -11,7 +14,7 @@ import type { PlcFrameState } from './plcHost'
 import { scenePatch } from './scenePatch'
 import type { MainToWorker, StepStats, WorkerToMain } from './protocol'
 import { SimClockRate } from './simClockRate'
-import { FrameWireDecoder } from './frameWire'
+import { FrameWireDecoder, RecordDecoder } from './frameWire'
 
 /** how a {@link SimClient.stepBy} request ended (protocol.ts 'stepped') */
 export type StepDone = Omit<Extract<WorkerToMain, { type: 'stepped' }>, 'type' | 'seq'>
@@ -26,8 +29,9 @@ export interface PlcFault {
   offset?: number
 }
 
-/** How long a running world may send no frame before the worker is taken to be stuck: the first frame waits on the
- *  world build (and, cold, the Jolt compile), later ones arrive many times a second whether paused or not. */
+/** How long a running world may show no sign of life before the worker is taken to be stuck: the first frame waits
+ *  on the world build (and, cold, the Jolt compile). After it, a running loop sends frames many times a second, and a
+ *  paused one, which sends none, ticks its loop counter (or, without shared memory, sends 'alive'). */
 export const SIM_HANG_FIRST_FRAME_MS = 30_000
 export const SIM_HANG_MS = 10_000
 
@@ -39,10 +43,17 @@ export class SimClient {
   onHang: (part: string | null) => void = (p) => console.error('[sim] the simulation stopped responding', p ?? '')
   /** the worker dropped the attached program to STOP - the controller mirrors the detach + shows why */
   onPlcFault: (fault: PlcFault) => void = (f) => console.error('[sim] PLC fault', f.message)
+  /** The run log's taps (editor/runLog.ts), null unless it is on: each message on its way to the worker, and each
+   *  frame of a run before {@link onFrame} has it. */
+  postTap: ((msg: MainToWorker) => void) | null = null
+  frameTap: ((frame: BoxFrame) => void) | null = null
 
   /** the in-worker PLC's latest state (watch / %I / %Q / scan telemetry), refreshed with every
    *  frame while a program is attached; null when none is (or before the first frame lands) */
   plcState: PlcFrameState | null = null
+  // the last whole copy of the program's inputs and outputs, which a frame carries only the changes to
+  private readonly plcInputs = new RecordDecoder<TagValue>()
+  private readonly plcOutputs = new RecordDecoder<TagValue>()
   /** the running program's held forces, last set by {@link setForces} */
   forces: Readonly<Record<string, number | boolean>> = {}
 
@@ -85,13 +96,19 @@ export class SimClient {
   private _running = false
   /** shared with the worker: which part's code it is running (core/parts/partScript.ts); null where memory cannot be shared */
   private beacon: SharedArrayBuffer | null = null
-  /** when the last frame arrived (or the run started), and whether one has arrived this run */
-  private lastFrameAt = 0
+  /** shared with the worker: its step loop's tick count, a sign of life while paused; null where memory cannot be shared */
+  private progress: Int32Array | null = null
+  private observedTicks = 0
+  /** when the worker last showed it was alive (a frame, a loop tick, an 'alive', or the run starting), and whether a
+   *  frame has arrived this run */
+  private lastAliveAt = 0
   private framed = false
   private watchdog: ReturnType<typeof setInterval> | null = null
   /** callers waiting on a 'stepped' or 'cargoDetail' answer, by seq; each gets null when the run ends first */
   private readonly waiters = new Map<number, (msg: StepDone | CargoDetail | null) => void>()
   private nextSeq = 1
+  /** the key set of the program whose table arrived last (core/watchKeys.ts), by the worker's number for it */
+  private watchKeySet: { of: number; set: object; layout: WatchLayout | null } | null = null
 
   /** create + wire the worker on first use; idempotent */
   private ensureWorker(): Worker {
@@ -104,11 +121,18 @@ export class SimClient {
     // ?perfparts additionally enables the O(parts) profiling timers (per-part script/rig cost, the beams
     // and zones sub-phases) - off by default because a worker performance.now() is ~350 ns and they run
     // per part per step, inflating the very numbers they report.
-    const name = `jolt${params?.has('joltthreads') ? '-threads' : ''}${params?.has('joltraw') ? '-raw' : ''}${params?.has('jsconveyor') ? '-jsconv' : ''}${params?.has('perfparts') ? '-perfparts' : ''}`
+    // ?plcthread puts the controller on a worker of its own whatever the program's size, ?plcthread=0 keeps it on
+    // the sim worker (sim/plcThread.ts). Without either it goes there wherever it can.
+    const plcThread = !params?.has('plcthread') ? '' : params.get('plcthread') === '0' ? '-noplcthread' : '-plcthread'
+    // ?plcengine=walker runs the program on the walker, the typed engine's reference (plc/interpreter.ts), to tell a
+    // fault of a device's WebAssembly engine from one of the program
+    const walker = params?.get('plcengine') === 'walker' ? '-walker' : ''
+    const name = `jolt${params?.has('joltthreads') ? '-threads' : ''}${params?.has('joltraw') ? '-raw' : ''}${params?.has('jsconveyor') ? '-jsconv' : ''}${params?.has('perfparts') ? '-perfparts' : ''}${plcThread}${walker}`
     const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name })
     if (typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated === true) {
       this.beacon = new SharedArrayBuffer(PART_CALL_BEACON_BYTES)
-      worker.postMessage({ type: 'beacon', buffer: this.beacon } satisfies MainToWorker)
+      this.progress = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+      worker.postMessage({ type: 'beacon', buffer: this.beacon, progress: this.progress.buffer as SharedArrayBuffer } satisfies MainToWorker)
     }
     worker.onmessage = (e: MessageEvent<WorkerToMain>) => {
       const msg = e.data
@@ -123,16 +147,29 @@ export class SimClient {
         // the worker sends these two only when they changed (protocol.ts 'frame'); keep the last copy before
         // the not-running early-out below, so a frame dropped here can't leave the cache a frame behind
         this.frameWire.accept(msg)
-        this.lastFrameAt = performance.now()
+        this.lastAliveAt = performance.now()
         this.framed = true
         this.stepStats = msg.stepStats
         if (msg.flowFacts) this.flowFacts.accept(msg.flowFacts)
         // (the variable table rides only some frames - plcHost.ts WATCH_HZ: between them the last one stands)
-        this.plcState = msg.plc ? { ...msg.plc, watch: msg.plc.watch ?? this.plcState?.watch ?? {} } : null
+        if (msg.plc) {
+          // the table itself, or a copy of the program's memory to read it from (core/watchTable.ts); neither on a
+          // frame between two sends, where the last one stands
+          const { watchBytes, watchLayout, watchKeys, inputs: inputsSent, outputs: outputsSent, ioKept, ioPatches, ...plc } = msg.plc
+          // the inputs and outputs cross as far as they changed (frameWire.ts): these are the whole of each
+          const inputs = this.plcInputs.accept(inputsSent, ioPatches?.inputs, ioKept?.includes('inputs') === true) ?? {}
+          const outputs = this.plcOutputs.accept(outputsSent, ioPatches?.outputs, ioKept?.includes('outputs') === true) ?? {}
+          if (watchKeys !== undefined && this.watchKeySet?.of !== watchKeys) this.watchKeySet = { of: watchKeys, set: {}, layout: null }
+          if (watchLayout && this.watchKeySet) this.watchKeySet.layout = watchLayout
+          const layout = this.watchKeySet?.layout
+          const watch = plc.watch ?? (watchBytes && layout ? memoryTable(layout, watchBytes) : undefined)
+          if (watch && watchKeys !== undefined && this.watchKeySet) markKeySet(watch, this.watchKeySet.set)
+          this.plcState = { ...plc, inputs, outputs, watch: watch ?? this.plcState?.watch ?? {} }
+        } else this.plcState = null
         if (!this._running) return
         // a paused frame advanced no sim time: sampling it would measure real time passing with the sim still
         if (!msg.paused) this.clock.sample(performance.now(), msg.simTime, this.requestedScale)
-        this.onFrame({
+        const frame: BoxFrame = {
           count: msg.count,
           ids: msg.ids,
           positions: msg.positions,
@@ -143,20 +180,15 @@ export class SimClient {
           caps: msg.caps,
           partIds: this.frameWire.partIds,
           simTime: msg.simTime,
-          ...(msg.joints ? { joints: msg.joints } : {}),
-          ...(msg.subPoses ? { subPoses: msg.subPoses } : {}),
-          ...(msg.copySpeeds ? { copySpeeds: msg.copySpeeds } : {}),
-          ...(msg.lamps ? { lamps: msg.lamps } : {}),
-          ...(msg.values ? { values: msg.values } : {}),
-          ...(msg.displays ? { displays: msg.displays } : {}),
-          ...(msg.tags ? { tags: msg.tags } : {}),
-          ...(msg.basePoses ? { basePoses: msg.basePoses } : {}),
-          ...(msg.conveyorSpeeds ? { conveyorSpeeds: msg.conveyorSpeeds } : {}),
-          ...(msg.beamHits ? { beamHits: msg.beamHits } : {}),
+          // (the records by part, each the last copy where the frame did not change it: frameWire.ts)
+          ...this.frameWire.records,
           ...(this.frameWire.dressings ? { dressings: this.frameWire.dressings } : {}),
-          ...(msg.marks ? { marks: msg.marks } : {}),
           ...(this.frameWire.shapes ? { shapes: this.frameWire.shapes, shapeRefs: this.frameWire.shapeRefs } : {}),
-        })
+        }
+        this.frameTap?.(frame)
+        this.onFrame(frame)
+      } else if (msg.type === 'alive') {
+        this.lastAliveAt = performance.now()
       } else if (msg.type === 'stepped' || msg.type === 'cargoDetail') {
         const done = this.waiters.get(msg.seq)
         this.waiters.delete(msg.seq)
@@ -222,28 +254,35 @@ export class SimClient {
     this.clock.reset()
     this.ensureWorker()
     this.lastSent = scene
-    this.post({ type: 'start', scene, hz, deferStepping: opts?.deferStepping })
+    this.post({ type: 'start', scene, hz, deferStepping: opts?.deferStepping, sandboxed: partSandboxActive() })
     this.armWatchdog()
   }
 
   /**
    * Watch a run for a worker that stopped answering: part code stuck where the loop budget cannot reach it (deep
-   * recursion, a pathological regex) or a call that never returns. A hidden page's timers are throttled and its
-   * frames may lag, so a hidden page restarts the clock instead of judging.
+   * recursion, a pathological regex) or a call that never returns. Part code runs on the loop's thread, so a stuck call
+   * stops the loop counter too: a counter that moved means a live worker, paused or not, however late this check runs.
+   * A hidden page's timers are throttled and its frames may lag, so a hidden page restarts the clock instead of judging.
    */
   private armWatchdog(): void {
-    this.lastFrameAt = performance.now()
+    this.lastAliveAt = performance.now()
+    this.observedTicks = this.progress ? Atomics.load(this.progress, 0) : 0
     this.framed = false
     if (this.watchdog !== null) return
     this.watchdog = setInterval(() => {
       if (!this._running) return
       const now = performance.now()
+      const ticks = this.progress ? Atomics.load(this.progress, 0) : this.observedTicks
+      if (ticks !== this.observedTicks) {
+        this.observedTicks = ticks
+        this.lastAliveAt = now
+      }
       // (the sim layer has no DOM types; the page's document is read through globalThis)
       if ((globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden') {
-        this.lastFrameAt = now
+        this.lastAliveAt = now
         return
       }
-      if (now - this.lastFrameAt < (this.framed ? SIM_HANG_MS : SIM_HANG_FIRST_FRAME_MS)) return
+      if (now - this.lastAliveAt < (this.framed ? SIM_HANG_MS : SIM_HANG_FIRST_FRAME_MS)) return
       const inPart = this.beacon ? readPartCallBeacon(this.beacon) : null
       this.endHungWorker()
       this.onHang(inPart?.label || null)
@@ -267,6 +306,7 @@ export class SimClient {
     this.worker?.terminate()
     this.worker = null
     this.beacon = null
+    this.progress = null
     this.dropWaiters()
   }
 
@@ -495,6 +535,7 @@ export class SimClient {
   }
 
   private post(msg: MainToWorker): void {
+    this.postTap?.(msg)
     // every caller but start()/prewarm() guards on _running, and those ensure the
     // worker first, so a null worker here means "not running" → nothing to send
     this.worker?.postMessage(msg)

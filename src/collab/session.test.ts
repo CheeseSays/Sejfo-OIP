@@ -29,8 +29,8 @@ function makeFakeProvider() {
     awareness: {
       clientID: 1,
       getStates: () => states,
-      on: (_event: 'change', cb: () => void) => {
-        changeCb = cb
+      on: (event: 'change' | 'update', cb: () => void) => {
+        if (event === 'change') changeCb = cb
       },
     },
     on: (_event: string, _cb: (e: unknown) => void) => {},
@@ -349,5 +349,50 @@ describe('ST editor carets read checked peer state', () => {
       states.set(2, { user: { name: 'Otter', color: '#17becf' }, cursor: bad })
       expect(safe().get(2)?.cursor).toBeNull()
     }
+  })
+})
+
+// A tab hidden for five minutes runs its timers once a minute, and the others drop a presence 30 s old. So this
+// client renews its presence when a message from the room arrives, which no timer throttles.
+describe('presence renewal on a message from the room', () => {
+  function makeProvider(lastSent: number) {
+    const meta = new Map([[1, { lastUpdated: lastSent }]])
+    let onUpdate: (changes: unknown, origin: unknown) => void = () => {}
+    let renewals = 0
+    const prov = {
+      awareness: {
+        clientID: 1,
+        meta,
+        getStates: () => new Map<number, Record<string, unknown>>(),
+        getLocalState: () => ({ user: { name: 'Us' } }),
+        setLocalState: () => {
+          renewals++
+          meta.set(1, { lastUpdated: Date.now() })
+        },
+        on: (event: string, cb: (changes: unknown, origin: unknown) => void) => {
+          if (event === 'update') onUpdate = cb
+        },
+      },
+      on: () => {},
+      setAwarenessField: () => {},
+    }
+    initCollabSession('room', prov as unknown as HocuspocusProvider)
+    return { message: (origin: unknown) => onUpdate({}, origin), renewals: () => renewals }
+  }
+
+  it('sends a stale presence again, once', () => {
+    const p = makeProvider(Date.now() - 20_000)
+    p.message({})
+    p.message({})
+    expect(p.renewals()).toBe(1)
+  })
+
+  it('leaves a fresh presence alone, and does not answer its own send', () => {
+    const fresh = makeProvider(Date.now())
+    fresh.message({})
+    expect(fresh.renewals()).toBe(0)
+    const stale = makeProvider(Date.now() - 20_000)
+    stale.message('local')
+    expect(stale.renewals()).toBe(0)
   })
 })

@@ -57,6 +57,10 @@
       "description": "this part is cargo with its own body ({@link CargoDecl})",
       "$ref": "#/$defs/CargoDecl"
     },
+    "assembly": {
+      "description": "the product this cargo part is the base of ({@link AssemblyDecl})",
+      "$ref": "#/$defs/AssemblyDecl"
+    },
     "origin": {
       "description": "where a project's copy came from, written by the app ({@link PartOrigin})",
       "$ref": "#/$defs/PartOrigin"
@@ -161,6 +165,10 @@
         "posable": {
           "description": "Opts the rig into the in-scene teach-by-pose gizmo (joint rings + IK end-effector handle, shown whenever the\nplaced part is selected: pose the arm, then Inspector → Capture Pose). Set it only for manipulators you\nhand-teach (robot / gantry / AGV lift). Leave it off for parts whose joints are driven by the sim/PLC (safety\ngate, diverter, blade-stop, turntable); an interactive pose gizmo there is a false affordance. Omitted/false\n= no in-scene pose gizmo (the joints still articulate; FK/sim are unaffected).",
           "type": "boolean"
+        },
+        "tool": {
+          "description": "The link the teach gizmo's end-effector handle drags: the tool point (a robot's flange or TCP frame). The IK\nmoves only the joints between the rig root and this link, so a gripper's finger joints, which branch off\nbeside it, keep their place. Omitted = the link of the last posable joint.",
+          "type": "string"
         },
         "inclineParam": {
           "description": "Marks the rig a whole-bed incline conveyor: names a `number` param (degrees) that tilts the whole bed about\nthe rig root, around local +Z (cross-bed), so the +X head lifts by run·sin while the origin stays put\nThe host tilts render + collision from the one param, regrows the trestle legs\nto the floor, and carries cargo up the slope. `leg` links stay vertical. Omitted = flat.",
@@ -413,7 +421,7 @@
           "type": "boolean"
         },
         "showParam": {
-          "description": "Param-gated structural toggle: the name of a boolean param that must be true for this link to exist. When\nit resolves false, the link is omitted entirely: no rendered mesh and no collision body (both, unlike the\nrender-only `hidden`), so a part can drop an optional structural member from the Inspector, like the\nbelt/curved conveyors' side-guard toggles (roller-conveyor `leftGuard`/`rightGuard`). Resolved with the\nparam default, so an unset default-true param keeps the link. A missing/non-boolean param reads as shown.",
+          "description": "Param-gated structural toggle: the name of a boolean param that must be true for this link to exist. When\nit resolves false, the link is omitted entirely: no rendered mesh and no collision body (both, unlike the\nrender-only `hidden`), so a part can drop an optional structural member from the Inspector, like the\nbelt/curved conveyors' side-guard toggles (roller-conveyor `leftGuard`/`rightGuard`). Resolved with the\nparam default, so an unset default-true param keeps the link. A missing/non-boolean param reads as shown.\n`'param=value'` names an enum param instead: the link exists only while that param is `value` (a robot's own\nhand, shown while its `tool` param is `'hand'`).",
           "type": "string"
         },
         "onEdge": {
@@ -1168,9 +1176,48 @@
             "bladeWidth",
             "bladeThickness"
           ]
+        },
+        "takes": {
+          "description": "The one part this gripper is made for ({@link RigGripTakes}). With it the gripper takes a single body of that\npart and holds it at a set place, where without it it takes every body in its volume as it lies.",
+          "$ref": "#/$defs/RigGripTakes"
         }
       },
       "additionalProperties": false
+    },
+    "RigGripTakes": {
+      "description": "A gripper made for one part: fingers shaped to a housing, a cup placed for one board. When it closes it takes the\nnearest body of `part` in its volume, and no other cargo, and holds it at `at` / `rotation` in the link's frame:\nthe body is moved there as it is taken, the way real jaws centre what they close on. So a piece picked a little\noff is put down where the gripper is, not off by the same amount.\n\n- `part`: the package id of the cargo part it takes.\n- `at`: where that part's centre is held, in the link's frame (m; a cargo part's origin is its centre). Absent =\n  the link's origin.\n- `rotation`: how the part is turned there, Euler XYZ in radians like a link's. Absent = as the link.\n- `reach`: the furthest the body's centre may be from `at` and still be taken (m). Absent = anywhere in the volume.\n- `maxTurn`: the most it may be turned from `rotation` and still be taken, in degrees. One number is the whole\n  turn, about any axis. Three are the turn about each of the held part's own X, Y and Z, so a part may be free\n  about one axis and held close about the others: a can standing on its Y is `[5, 180, 5]`. Absent = any way round.\n- `snap`: `false` holds the body as it lies instead of moving it to `at` / `rotation`, which then only say which\n  body is nearest and what the limits are measured from. Absent = moved.\n\nWith neither limit the gripper takes whatever it finds of its part. With them it leaves a body that lies too far\noff, and `ctx.measured.grips` stays false, so a program can tell a bad presentation from a good one. A body that is\npart of a unit load is not taken: the gripper is made for the part on its own.",
+      "type": "object",
+      "properties": {
+        "part": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Vec3Tuple"
+        },
+        "rotation": {
+          "$ref": "#/$defs/Vec3Tuple"
+        },
+        "reach": {
+          "type": "number"
+        },
+        "maxTurn": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/$defs/Vec3Tuple"
+            }
+          ]
+        },
+        "snap": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "part"
+      ]
     },
     "GridAxisSpec": {
       "description": "One axis of a grid array-link (see RigLink.array.grid): the params giving the lattice's full span,\nper-edge inset, and desired spacing along this axis. The static `size`/`pitch`/`margin` are the\nfallbacks when a param is missing or non-numeric (e.g. an instance saved without that param), the\nsame rule as every other param-driven size or offset.",
@@ -1249,6 +1296,25 @@
         "cosmetic": {
           "description": "Self-driven dressing the behavior animates from its own state (an AGV's rolling wheels, a piston that\ntracks the lift at a ratio), not an author-commandable axis. The rig gizmo skips it (no ring, never the\nIK end-effector) and the authored idle `pose` row indexes only non-cosmetic joints. FK/sim treat it like\nany other joint.",
           "type": "boolean"
+        },
+        "mimic": {
+          "description": "This joint follows another: it is posed at the leader's value × `multiplier` (default 1) + `offset` (default 0),\nthen held to its own limits. A gripper's second finger is the usual case. The host poses it everywhere the\nleader is posed (the sim, the rendered FK, the teach gizmo), so the behavior commands only the leader, and\n`ctx.setJoint` on a follower changes nothing. The leader must be another joint of the rig that follows none.\nThe teach gizmo and the PLC panel leave a follower out.",
+          "type": "object",
+          "properties": {
+            "joint": {
+              "type": "string"
+            },
+            "multiplier": {
+              "type": "number"
+            },
+            "offset": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "joint"
+          ]
         },
         "rest": {
           "description": "The settled (idle/held) value the behavior slews this joint to, as a param binding: resolves\n`params[param] × scale + add` in the joint's native unit (revolute radians, prismatic metres) - e.g. a\nturntable's `{ param: 'deckAngleDeg', scale: π/180 }`. Lets the host mirror the at-rest pose without\nrunning the behavior (the pilot's surface-carry direction on a settled deck). Omit for joints that rest\nat 0 or whose rest isn't a single param's function.",
@@ -1735,7 +1801,7 @@
       ]
     },
     "ConveyorDecl": {
-      "description": "What kind of conveyor a part is, declared (package format 4; format 3 inferred it from drag handles). Only a\ndeclared conveyor is one to its neighbours: guard openings where another conveyor butts it, end-to-end and\nside-merge snapping, deck merging, and the host's matching of guards and roller grids where two conveyors meet.\n\n- `bed`: the shape of the conveying bed, which decides how neighbours meet it. Each kind names the declaration\n  that gives its geometry, and a missing one is a validation error:\n  - `'straight'`: a centre-origin rectangle, sized by the `number` params carrying `face` handles on x (length)\n    and z (width). The roller conveyor.\n  - `'spur'`: a straight bed whose ends splay: the length face handle also names `angleFrontParam` /\n    `angleBackParam`. The spur conveyors.\n  - `'path'`: a tail-origin bent belt, its segments edited by a `path` handle. The belt conveyor.\n  - `'arc'`: a curve, swept by an `arc` handle. The curved conveyors.\n  - `'turntable'`: a deck turning on a revolute joint whose link is a cylinder (its rim is where neighbours butt).\n  Omit `bed` for a part that conveys but is not a conveyor to its neighbours (a powered deck inside a machine).\n- `surface`: what cargo rides on, which sets its grip: `'belt'` when cargo rests on a surface that moves with it (a\n  belt, slats, a mat-top chain), `'roller'` when it rides over rollers or wheels that turn under it (also the\n  default for a conveying part that declares no `conveyor`).\n- `speedParam`: the `number` param that is the conveying speed (m/s, negative = reverse). The host mirrors it\n  outside the behavior's tick (belt scroll and roller spin, the flow arrow, the pilot riding the surface, a\n  spawner's \"is my conveyor running\" before the first tick); without it those stay still until the behavior runs.\n- `reverseParam`: a hidden `boolean` param the snap flips to turn a curve's flow around when it mates two ends\n  that both discharge into the junction (rotating a curve 180 degrees would swap its radii). The effective speed\n  is `speed x (reverse ? -1 : 1)`; the behavior folds it the same way.\n- `frictionParam`: the `number` param that is the running surface's friction against a standard carton, the\n  figure a belt datasheet quotes (a smooth PVC belt about 0.4, a rough-top about 0.9, a low-friction modular\n  belt about 0.2). Other cargo grips by its own friction against the same surface. Without it the surface grips\n  as its `surface` kind does: about 0.59 against a carton for a belt, 0.42 for rollers.\n\nThe handles are only the viewport's drag affordances; they don't decide what a part is.",
+      "description": "What kind of conveyor a part is, declared (package format 4; format 3 inferred it from drag handles). Only a\ndeclared conveyor is one to its neighbours: guard openings where another conveyor butts it, end-to-end and\nside-merge snapping, and the host's matching of guards and roller grids where two conveyors meet.\n\n- `bed`: the shape of the conveying bed, which decides how neighbours meet it. Each kind names the declaration\n  that gives its geometry, and a missing one is a validation error:\n  - `'straight'`: a centre-origin rectangle, sized by the `number` params carrying `face` handles on x (length)\n    and z (width). The roller conveyor.\n  - `'spur'`: a straight bed whose ends splay: the length face handle also names `angleFrontParam` /\n    `angleBackParam`. The spur conveyors.\n  - `'path'`: a tail-origin bent belt, its segments edited by a `path` handle. The belt conveyor.\n  - `'arc'`: a curve, swept by an `arc` handle. The curved conveyors.\n  - `'turntable'`: a deck turning on a revolute joint whose link is a cylinder (its rim is where neighbours butt).\n  Omit `bed` for a part that conveys but is not a conveyor to its neighbours (a powered deck inside a machine).\n- `surface`: what cargo rides on, which sets its grip: `'belt'` when cargo rests on a surface that moves with it (a\n  belt, slats, a mat-top chain), `'roller'` when it rides over rollers or wheels that turn under it (also the\n  default for a conveying part that declares no `conveyor`).\n- `speedParam`: the `number` param that is the conveying speed (m/s, negative = reverse). The host mirrors it\n  outside the behavior's tick (belt scroll and roller spin, the flow arrow, the pilot riding the surface, a\n  spawner's \"is my conveyor running\" before the first tick); without it those stay still until the behavior runs.\n- `reverseParam`: a hidden `boolean` param the snap flips to turn a curve's flow around when it mates two ends\n  that both discharge into the junction (rotating a curve 180 degrees would swap its radii). The effective speed\n  is `speed x (reverse ? -1 : 1)`; the behavior folds it the same way.\n- `frictionParam`: the `number` param that is the running surface's friction against a standard carton, the\n  figure a belt datasheet quotes (a smooth PVC belt about 0.4, a rough-top about 0.9, a low-friction modular\n  belt about 0.2). Other cargo grips by its own friction against the same surface. Without it the surface grips\n  as its `surface` kind does: about 0.59 against a carton for a belt, 0.42 for rollers.\n- `endRollerInset`: for an `arc` roller bed, how far in from each end its first and last axles stand, in metres\n  along the centreline. Half the roller pitch keeps every tube inside the bed and makes the spacing across a joint\n  one pitch: a straight roller bed butted to the curve takes its pitch grid from that axle, one pitch on from it.\n  Absent or 0: the end axle is on the end face itself, where the straight bed leaves the joint line to it.\n\nThe handles are only the viewport's drag affordances; they don't decide what a part is.",
       "type": "object",
       "properties": {
         "bed": {
@@ -1761,6 +1827,9 @@
         },
         "frictionParam": {
           "type": "string"
+        },
+        "endRollerInset": {
+          "type": "number"
         }
       },
       "additionalProperties": false,
@@ -2174,6 +2243,95 @@
         }
       },
       "additionalProperties": false
+    },
+    "AssemblyDecl": {
+      "description": "A product assembled from other cargo, declared on the cargo part that is its base (a fixture, a lower housing).\nEach slot is one component's place on the base. During a run, a loose piece of the slot's part whose bounding box\noverlaps the slot's box is moved to the slot's exact pose and joined to the base, so it travels with it as one\nrigid body (the unit load a machine's ctx.join makes). Nothing holds a piece that snaps: one in a gripper snaps\nwhen the gripper lets go. A base that something holds (a fixture clamped on a carrier) takes pieces all the same,\nand stays held.\n\nThe product's state is on its marks, for a station to read (ctx.marked, ctx.sense): each slot's `name` is `true`\nonce its piece is placed, and `assembled` is `true` once every slot is filled.\n\n`mode` says what holds a placed piece:\n- `'fixed'` (the default): the piece is fixed to the base, and the product is one rigid body from then on. Nothing\n  shakes it apart; a hand can lift a piece out.\n- `'loose'`: the snap only puts the piece exactly in place, once. It stays its own body, kept there by gravity and\n  friction like anything set down, so a product moved too hard comes apart. A slot counts as filled while its\n  piece is still in its place, and opens again when the piece has left it.\n\nA slot is one of two kinds. A plain slot takes a component of the product: once placed it is part of it, and\ncounts toward `assembled`. A `hold` slot is a fixture's: it locates a part and keeps it there, always rigidly, but\nwhat it holds stays a thing of its own. Taking the held part out takes it with everything assembled on it and\nleaves the fixture behind, so a product is built in one fixture, lifted out and set down in another. A fixture\ncarries each hold slot's name while it is filled, and `occupied` while any is. A hold slot for a part also takes\nwhat that part's product `becomes`.\n\n`product` names the finished product: a mark of that name is set with `assembled`, so a line of several products\ncan tell them apart.\n\n`becomes` swaps a finished product for one body: the moment the last piece is placed on a fixed assembly, the\nbase and its pieces are removed and one cargo body of `becomes.part` stands where they were (`at` / `quat`: its\ncentre and turn in the base's frame), carrying the product's marks, and in the same fixture slot if the product\nwas held in one. It is one-way: there are no pieces to take off afterwards. A light model there keeps a long line\nof finished products cheap to draw.\n\nFastening (a screw driven, a weld, a clip pressed home) is not a step of its own: `mode` is all that says whether a\nplaced piece is fixed.",
+      "type": "object",
+      "properties": {
+        "slots": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AssemblySlot"
+          }
+        },
+        "mode": {
+          "enum": [
+            "fixed",
+            "loose"
+          ]
+        },
+        "product": {
+          "type": "string"
+        },
+        "becomes": {
+          "$ref": "#/$defs/AssemblyBecomes"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slots"
+      ]
+    },
+    "AssemblySlot": {
+      "description": "One component's place in an {@link AssemblyDecl}.\n\n- `name`: what the slot is called, unique in the assembly; also the mark that says it is filled.\n- `part`: the package id of the cargo part that goes here.\n- `at`: where that part's centre sits, in the base's own frame (m; a cargo part's origin is its centre).\n- `quat`: how it is turned there, a quaternion (x, y, z, w) in the base's frame. Absent = as the base.\n- `tolerance`: how far outside its assembled bounding box a piece is still caught (m, each side). Default\n  {@link ASSEMBLY_TOLERANCE}.\n- `after`: slots that must be filled first (an assembly sequence). Absent = any time.\n- `reach`: the furthest the piece's centre may be from its place and still be caught (m). Overlapping boxes alone\n  catch a long piece from most of its length away; this says how near it has to be put. Absent = no limit.\n- `maxTurn`: the most the piece may be turned from its assembled orientation and still be caught (degrees, about\n  any axis). Absent = any way round, which suits a piece that fits more than one way (a fuse, a washer).\n- `hold`: this is a fixture's slot: what is put here is held, not made part of the product (see AssemblyDecl).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Vec3Tuple"
+        },
+        "quat": {
+          "$ref": "#/$defs/Vec4Tuple"
+        },
+        "tolerance": {
+          "type": "number"
+        },
+        "after": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reach": {
+          "type": "number"
+        },
+        "maxTurn": {
+          "type": "number"
+        },
+        "hold": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "part",
+        "at"
+      ]
+    },
+    "AssemblyBecomes": {
+      "description": "What a finished product is swapped for ({@link AssemblyDecl} `becomes`).",
+      "type": "object",
+      "properties": {
+        "part": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Vec3Tuple"
+        },
+        "quat": {
+          "$ref": "#/$defs/Vec4Tuple"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "part"
+      ]
     },
     "PartOrigin": {
       "description": "Where a project's copy of a part came from, per source: the fingerprint of the version that\nsource had when the copy was made, so the app can tell whether the source, this project, or both have changed it\nsince. One copy can have more than one: a project's version of a built-in that is also on\nthe shelf. Package format 5 spelled `app` as `basedOn` and `shelf` as `fromShelf`.\n\n- `app`: this is a project's own version of the built-in part of the same id, or, with\n  `appPart`, of the built-in `appPart` names: a variant made from it under its own id (\"Save as a New Part\").\n- `appPart`: the id of the built-in a variant was made from. Absent on a copy of the same id.\n- `shelf`: this was copied from the parts shelf.\n- `library`: this was installed from a part library. Read through the index signature.\n\nA key this build does not know is kept and ignored, so a later source does not make an older build refuse the part.",

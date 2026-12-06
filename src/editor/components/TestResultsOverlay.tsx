@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import type { HeldModule } from '../../core/project/projectModule'
+import { Fragment, useEffect, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { ProjectJSON } from '../../core/project/project'
 import { runProjectTests } from '../project/projectTestsRun'
@@ -8,6 +9,7 @@ import { CloseIcon } from './toolbarIcons'
 import { defineMessages, t } from '../../core/i18n'
 
 const M = defineMessages('testResults', {
+  notAllowed: 'The compiled program “{name}” has not been allowed to run here, so nothing was tested.',
   couldNotRun: 'The tests could not run.',
   running: 'Running {n} of {total}…',
   allPassed: {
@@ -32,15 +34,18 @@ const M = defineMessages('testResults', {
  * already cloned (see App), so a mid-run edit can't change what is being graded.
  */
 interface TestResultsOverlayProps {
+  /** the room's compiled program, when it has not been allowed to run here */
+  held?: HeldModule | null
   project: ProjectJSON
   onClose: () => void
 }
 
-export function TestResultsOverlay({ project, onClose }: TestResultsOverlayProps): ReactElement {
+export function TestResultsOverlay({ project, held, onClose }: TestResultsOverlayProps): ReactElement {
   const [runs, setRuns] = useState<ProjectTestRun[]>([])
   const [done, setDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const total = project.tests?.length ?? 0
+  const notAllowed = held?.name ?? null
 
   // Capture-phase Esc, like ShortcutsOverlay: the editor controller also listens for Escape, and the
   // dialog on top takes the key first.
@@ -55,16 +60,26 @@ export function TestResultsOverlay({ project, onClose }: TestResultsOverlayProps
     return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose])
 
-  // One run per mount. The guard is a ref rather than a dep list because StrictMode double-invokes
-  // effects in dev, and a second run here would step every scene's physics twice.
-  const started = useRef(false)
+  // One run per mount, stopped when the overlay closes: a test left running would step a large line to its end
+  // with nobody reading the result, beside the run of an overlay opened again. A run stopped before its first test
+  // has cost nothing, so an effect React runs twice in dev (StrictMode) starts it again cleanly.
   useEffect(() => {
-    if (started.current) return
-    started.current = true
+    const stop = new AbortController()
     let live = true
-    runProjectTests(project, (run) => {
-      if (live) setRuns((prev) => [...prev, run])
-    })
+    // a room's compiled program that may not run here is not in `project`, and the text it stands in for is not what runs
+    if (notAllowed) {
+      setError(t(M.notAllowed, { name: notAllowed }))
+      setDone(true)
+      return
+    }
+    runProjectTests(
+      project,
+      (run) => {
+        if (live) setRuns((prev) => [...prev, run])
+      },
+      undefined,
+      stop.signal,
+    )
       .then(() => live && setDone(true))
       .catch((e: unknown) => {
         if (!live) return
@@ -73,8 +88,9 @@ export function TestResultsOverlay({ project, onClose }: TestResultsOverlayProps
       })
     return () => {
       live = false
+      stop.abort()
     }
-  }, [project])
+  }, [project, notAllowed])
 
   const failed = runs.filter((r) => !r.ok).length
   const summary = error

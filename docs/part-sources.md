@@ -141,7 +141,7 @@ capability, a shape kind, a param type), that project needs the old app again. S
   `RETIRED_SHAPE_KINDS` keeps its grace period (`npm run retired-kinds`).
 - **A test proves it.** A corpus of old part versions (every built-in as shipped, plus representative authored
   parts) loads and runs against every build; one that stops loading or behaves differently fails it. Same family as
-  `scripts/shipped-behaviors.mjs` and the snap goldens.
+  the snap goldens.
 
 The other direction needs no promise: a part that needs a newer app asks for the update, and updating the app never
 changes a project's parts.
@@ -283,6 +283,9 @@ have not arrived is left out of the read until they do (the bridge handles a par
 first-party asset is a `url` with a `sha256` ([Shipped asset bytes](#shipped-asset-bytes)), which every app version
 serving that hash has, so it travels as it is.
 
+- An upload is queued in memory, so a tab closed before it lands leaves the room naming bytes the server never
+  got. The page asks before leaving while one is pending, the browser the room was shared from sends a missing
+  model again from its own project, and a model the server refuses for good (too large) is said in a notice.
 - Client: `src/collab/roomAssets.ts`, hooked into `schema.ts` `packageFields` / `packageFromMap`; configured in
   `main.tsx` when a room boots (viewers fetch, only editors upload).
 - Server: `server/assets.mjs` on the collab VM's own disk (`/var/lib/oip-collab/assets`):
@@ -299,7 +302,12 @@ An update in a room is a library change for everyone in it, which is right (expl
 is allowed: "Use the app's new version", Update all and Keep go out over the room like a part edit, each with its
 line in the room's change feed ("Updated “Diverter” to the app's version") so the others know why their part changed
 (`store.updateFromApp` / `keepProjectVersion` through `sharePackageChange`). The update prompt shows in a room too,
-and Update all says that everyone there gets the change.
+and Update all says that everyone there gets the change. Gate: `e2e/verify-collab-part-updates.mjs`.
+
+A part must fingerprint the same on every peer, or an untouched copy reads as edited. So a package's empty
+`materials` or `assets` list is sent like a filled one. A room written before that holds such a part without the
+list, and reading it puts the list back when the part's own records match only with it
+(`withRecordedEmptyMaterials`, core/parts/partOrigin.ts).
 
 ## Gates
 

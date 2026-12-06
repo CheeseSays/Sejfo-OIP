@@ -118,6 +118,7 @@ function createProjectTools(deps) {
           "default projects folder. `open` marks the one the editor you drive has open, and `openInAnotherWindow` one another " +
           'editor window has open. open_project takes a name or a path from here.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        annotations: { readOnlyHint: true },
       },
       run: async () => text({ projects: listProjects(), projectsFolder: projectsRoot() }),
     },

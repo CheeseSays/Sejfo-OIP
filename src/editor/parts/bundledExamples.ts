@@ -47,10 +47,8 @@ export function bundledThumbnailIds(): string[] {
 }
 
 /**
- * The behavior source of every committed first-party part, by package id: the code this app ships. A room runs a
- * peer's copy of a part without asking only when its code is one of these (collab/codeTrust.ts). Read from the
- * data rather than built packages because the room boot needs it before loadBundledExamples runs, and a built
- * package's `behavior` is this source verbatim (validatePart keeps it; roomCodeTrust.test.ts pins that).
+ * The behavior source of every committed first-party part, by package id. Read from the data, so it needs no built
+ * package; a built package's `behavior` is this source verbatim (validatePart keeps it).
  */
 export function bundledBehaviors(): Map<string, string> {
   return new Map(bundledPartData().map((item) => [item.manifest.id, item.behavior]))

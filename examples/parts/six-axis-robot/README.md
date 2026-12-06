@@ -9,13 +9,14 @@ joint pose.
 
 ## What's here
 
-- **`part.js`** is the source to read, and a robot controller in miniature. The robot owns its jobs: short
-  programs of steps (Move to a named waypoint, stopping on it or blending through it; Vacuum on/off; Wait; Wait for
-  an input; Set an output) taught in the Inspector. A PLC runs a job by number (command tag + an Execute edge) and
-  waits for Done. An Enable input holds the arm where it is while the cell is unsafe. Motion is one coordinated
-  trapezoidal profile per move, and blend points overlap two moves so each joint's speed changes smoothly instead
-  of jumping. A robot with no jobs falls back to single moves (the command is a waypoint row). It is authored only
-  against `ctx`, with no host handles and no `Date`/`Math.random` (the determinism gate enforces it).
+- **`part.js`** is the source to read. It declares a `robot`, so it runs the app's robot controller
+  ([src/core/robot/robotController.ts](../../../src/core/robot/robotController.ts)), the one every robot part shares,
+  with `ctx.robot.step()`. The robot owns its jobs: short programs of steps (Move to a named waypoint, stopping on it
+  or blending through it; Vacuum on/off; Wait; Wait for an input; Set an output) taught in the Inspector. A PLC runs a
+  job by number (command tag + an Execute edge) and waits for Done. An Enable input holds the arm where it is while
+  the cell is unsafe. Motion is one coordinated trapezoidal profile per move, and blend points overlap two moves so
+  each joint's speed changes smoothly instead of jumping. A robot with no jobs falls back to single moves (the
+  command is a waypoint row). The script declares the params the controller reads and the job steps' labels.
   [src/sim/sixAxisRobotJobs.test.ts](../../../src/sim/sixAxisRobotJobs.test.ts) pins the job contract, and
   [src/editor/palletizerCell.test.ts](../../../src/editor/palletizerCell.test.ts) runs the demo's jobs against it.
 - **`rig.json`** is the rig: a tree of 21 links (12 transform-only `frame` pivots and 9 per-node `mesh` links) and
@@ -32,7 +33,7 @@ joint pose.
 
 ## How it's built
 
-`part.js` is the source: the kinematics, the rig (`rig()`), the flange lamp `geometry()` and the controller.
+`part.js` is the source: the kinematics, the rig (`rig()`), the flange lamp `geometry()` and the robot declaration the host's controller runs.
 `rig.json` + `behavior.ts` are **built** from it, so edit `part.js`, not the output. The committed `rig.json`
 names its GLB + textures as URL assets (`/models/SixAxisRobot.glb` and `/models/sixaxis/…`, served from
 `public/models/`), so it loads on its own in the app. The multi-MB model files are not committed in this folder.

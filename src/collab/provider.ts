@@ -1,3 +1,5 @@
+import type { ProjectModule } from '../core/project/projectModule'
+import { writePlcModule } from './schema'
 import { HocuspocusProvider } from '@hocuspocus/provider'
 import * as Y from 'yjs'
 import { IndexeddbPersistence } from 'y-indexeddb'
@@ -18,6 +20,8 @@ export interface RoomConnection {
   whenSynced: Promise<void>
   /** true once the SERVER has synced, so the doc is the room as it is now rather than this browser's cached copy */
   serverSynced(): boolean
+  /** resolves once the server has synced, which may be never (offline) */
+  whenServerSynced: Promise<void>
 }
 
 /** how long to wait on the server before booting offline from the IndexedDB cache */
@@ -44,6 +48,8 @@ export function connectRoom(resolved: ResolvedRoom): RoomConnection {
   })
 
   let serverDone = false
+  let serverAnswered = (): void => {}
+  const whenServerSynced = new Promise<void>((resolve) => (serverAnswered = resolve))
   const whenSynced = new Promise<void>((resolve) => {
     let idbDone = false
     let timedOut = false
@@ -60,6 +66,7 @@ export function connectRoom(resolved: ResolvedRoom): RoomConnection {
     })
     provider.on('synced', () => {
       serverDone = true
+      serverAnswered()
       tryResolve()
     })
     setTimeout(() => {
@@ -68,7 +75,7 @@ export function connectRoom(resolved: ResolvedRoom): RoomConnection {
     }, SERVER_SYNC_TIMEOUT_MS)
   })
 
-  return { ydoc, provider, idb, whenSynced, serverSynced: () => serverDone }
+  return { ydoc, provider, idb, whenSynced, serverSynced: () => serverDone, whenServerSynced }
 }
 
 /**
@@ -92,6 +99,8 @@ export function seedIfEmpty(
   stDialect?: string,
   /** the creator's own authored/forked package ids, seeded as edits rather than snapshots (schema.editedPackageIds) */
   edited?: ReadonlySet<string>,
+  /** the project's compiled program, which the creator's own gate is told of by the caller */
+  module?: ProjectModule,
 ): boolean {
   let seeded = false
   ydoc.transact(() => {
@@ -104,6 +113,7 @@ export function seedIfEmpty(
     // ...and its controller table rides with the program, so a room gets the tasks along with the logic, and its
     // dialect too, so a program this build cannot run reaches the room as what it is rather than as IEC
     if (stProgram && stProgram !== '') writeStDoc(ydoc, stProgram, stScanMs, undefined, controller ?? undefined, stDialect)
+    if (module) writePlcModule(ydoc, module)
     // the step rate belongs to the project, so it seeds whether or not there is a program (a default-rate
     // seed writes nothing: absent already reads as the default)
     if (simHz !== undefined) writeSimHz(ydoc, simHz)

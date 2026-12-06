@@ -8,7 +8,7 @@ that way.
 
 | Layer | Where | What it stops |
 |---|---|---|
-| **Code-trust gate** | `src/collab/codeTrust.ts` | A room's code from running at all until it is allowed (or, where the sandbox is on, until it is known to be someone else's). Trusted without asking: code this app ships, in any build (`src/editor/parts/shippedBehaviors.ts`), and code this browser wrote. |
+| **No sandbox, no room** | `src/editor/main.tsx` `openWithoutSandbox`, `bootRoom`; `NO_SANDBOX` in `src/sim/worker.ts` and `projectTests.worker.ts` | A room's code running anywhere the sandbox could not start. |
 | **SES lockdown** | `src/core/realmLockdown.ts`, run by `src/core/lockdownBoot.ts`, which `src/editor/main.tsx` and `src/sim/worker.ts` import first (on a dev server only, the page skips it when localStorage has `oip-web/no-lockdown`; the worker always locks down) | Tampering with the intrinsics the app relies on, and every path from a handed-in function back to the host (`fn.constructor('return this')`). |
 | **Compartment** | `src/core/parts/partScript.ts` `compileSandboxed` | Part code seeing anything but the language's own globals: no `window`, storage, network, DOM, workers or app objects. |
 | **The boundary** | `resolvePartParams`, `src/core/hostCopy.ts`, the `ctx` setters in `src/sim/embeddedBehavior.ts` | A part corrupting host data it is handed, or handing back data that changes after it was checked. |
@@ -64,7 +64,7 @@ These apply to every module, because the whole page and the sim worker run locke
   timers run in the `unit-unlocked` project automatically (`vite.config.ts`), as do specs marked
   `@unlocked-realm`.
 - Lockdown failing (an unsupported browser) is survivable: `partSandboxActive()` is false, part code compiles
-  unsandboxed, and rooms fall back to asking before they run someone else's code.
+  unsandboxed, and no shared project opens.
 
 ## What part code is handed, and what comes back
 
@@ -104,22 +104,23 @@ hole in SES.
 
 - **Memory exhaustion, and hangs that are not loops** (deep recursion, a pathological regex). SES has no memory cap
   or interrupt, and the loop budget only stops loops. In the simulation worker the watchdog below ends such a run. In
-  the page (a `geometry()` that never returns) a part can still freeze or crash its tab: the recovery open in
-  [Rooms](#rooms) keeps such a room openable, a listed part was run at each of its settings in a capped process before
+  the page (a `geometry()` that never returns) a part can still freeze or crash its tab ([Rooms](#rooms)). A listed part was run at each of its settings in a capped process before
   it was listed ([part-libraries.md](part-libraries.md), "Trust"). Nothing in the page caps part code's memory or
   time.
 - **Timing side channels.** These are low risk: part code gets no clock (`Date` and `performance` are shims, and
   `Math.random` throws).
-- **Bugs in SES itself.** The defence in depth is the gate, the desktop main-process checks, and keeping `ses`
-  current.
+- **Bugs in SES itself.** The defence in depth is the desktop main-process checks, and keeping `ses` current.
 
 ## Hangs in the simulation
 
 The sim worker runs `step()`, `init()` and the worker's own `geometry()` calls. The page watches it
-([sim/client.ts](../src/sim/client.ts)): a running world sends frames many times a second, paused or not, so a run
-that sends none for 10 s (30 s before its first frame, which waits on the world build and a cold Jolt compile) is stuck.
+([sim/client.ts](../src/sim/client.ts)). A running world sends frames many times a second. A paused one sends none, but
+its step loop keeps ticking a counter the page shares with the worker (where memory cannot be shared, it sends a small
+'alive' message once a second instead). Part code runs on the loop's thread, so a stuck call stops both. A run that
+shows neither for 10 s (30 s before its first frame, which waits on the world build and a cold Jolt compile) is stuck.
 The page ends the worker, stops the run and says so; the next Play starts a fresh worker. A hidden tab restarts the
-clock instead of judging, since its timers are throttled.
+clock instead of judging, since its timers are throttled. A check that runs late, after the page was hidden, still
+sees the counter has moved and leaves a live worker alone.
 
 To say which part, part code marks itself in a small buffer the page shares with the worker
 ([core/parts/partScript.ts](../src/core/parts/partScript.ts) `setPartCallBeacon`). The outermost call into part code (an entry point
@@ -130,29 +131,32 @@ cross-origin isolated) the run is still ended, without a name. Gated by `e2e/ver
 
 ## Rooms
 
-Where `partSandboxActive()` holds, in a browser or the desktop, a room's foreign code runs sandboxed by default,
-with nothing shown. On the desktop an escape would also meet the main process's folder grants and endpoint consent.
-Where lockdown failed, `RoomCodePrompt` asks first: the code is held until allowed.
+Where `partSandboxActive()` holds, in a browser or the desktop, a room's code runs sandboxed with nothing asked. On
+the desktop an escape would also meet the main process's folder grants and endpoint consent.
 
-**Staying openable when a room's code freezes the page.** The sandbox confines code; it cannot stop it spinning. A
-hostile part that hangs `geometry()` on open would freeze the page on every open. Two
-safe opens hold the foreign code for that open, and the prompt says why (`RoomCodeMode.safe`):
+Where lockdown failed, no shared project opens: the editor opens on its own and says why, before anything of the room
+is read. A shared project of the user's own opens view only, as last saved, since the room would write over an edit
+made outside it. Sharing is refused the same way. A worker whose own lockdown failed, under a page whose did not,
+refuses the run.
 
-- **`&nocode` in the link.** Anyone can use it to get into a room deliberately.
-- **Recovery.** Before foreign code runs, the boot marks the room as opening (`oip-web/room-opening`,
-  `codeTrust.ts markRoomOpening`). This happens at the first review, when a peer adds more code, and when a held room
-  is allowed. A normal leave (`pagehide`) or 30 s of staying responsive clears the mark. A frozen tab that gets
-  closed, or a crash, fires neither, so the next open finds the mark and is safe by itself. The user only has to
-  reopen the link.
+Nothing holds a room's code back, or swaps it for other code. The store has the code its author wrote, so whatever
+saves, copies or syncs it needs no exception.
 
-In the page, that is all the protection there is. A hostile link can cost one frozen tab, as any website can.
+The sandbox confines code; it cannot stop it hanging the page (above). An editor of a room can put such a part in it.
+A visitor closes the tab, as with any website. The owner has the server's room snapshots to restore
+([server/DEPLOY.md](../server/DEPLOY.md)).
+
+What a room hands over as a part is checked as a stored project's parts are (`packageFromMap` in
+`src/collab/schema.ts`), and one that fails is left out. One bad part makes a project unopenable, and a room is
+written back into its owner's project. A part that is left out, or whose model has not arrived, is not a deleted one:
+the owner's project keeps its own definition of it, and is not written while it has none
+(`src/editor/project/roomUnread.ts`).
 
 ## Gates
 
 - `src/editor/partSandbox.test.ts`: escapes blocked, no host globals, intrinsics frozen, determinism and the loop
   budget intact, every built-in part still builds.
-- `src/editor/roomCodeTrust.test.ts` (`@unlocked-realm`): the gate as the last line of defence where the sandbox
-  is absent.
-- `src/collab/codeTrust.test.ts`, `src/editor/parts/shippedBehaviors.test.ts`, `src/core/sha256.test.ts`.
+- `src/editor/roomParts.test.ts`: what a room hands over as a part, and what is written back of it.
+- `e2e/verify-collab-code-trust.mjs`: a stranger's part runs and does not get out, and no room opens without the sandbox.
 - `apps/desktop/folderGrants.test.cjs` and `endpointConsent.test.cjs`.
 - Every e2e gate runs the app locked down, since the app locks itself down at boot.

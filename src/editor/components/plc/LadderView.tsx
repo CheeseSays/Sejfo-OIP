@@ -40,6 +40,7 @@ import { activeClipboard } from '../../dialogHost'
 import { fmt } from './ladderWatch'
 import { CloseIcon } from '../toolbarIcons'
 import { defineMessages, t } from '../../../core/i18n'
+import { withWatchValue } from '../../../core/watchKeys'
 import { tNodes } from '../../i18nNodes'
 import { FRONT } from './ladderSel'
 import type { Sel } from './ladderSel'
@@ -113,6 +114,7 @@ const M = defineMessages('ladder', {
   replaceAllHint: 'Replace every match in the scope, as one undo step',
   replaceAll: 'Replace All',
   showReplace: 'Replace…',
+  hideReplace: 'Hide the replace field',
   wholeWordHint: 'Match the whole name: Belt1 is not found in Belt10 or Belt1_Run, and is in Belt1.Run',
   wholeWord: 'Match whole word',
   wrapHint: 'Past the last match, go on from the first (and the other way about)',
@@ -167,8 +169,10 @@ interface LadderViewProps {
   onEdit: (next: string) => void
   onUndo: () => void
   onRedo: () => void
-  /** what is wrong with the program, positioned in `source` */
-  getDiagnostics: (source: string) => Diagnostic[]
+  /** What is wrong with the program, positioned in `source`. Asked for, not worked out while drawing: checking a
+   *  program reads all of it, so the panel asks the program worker (program/programWorkerClient.ts) and the sheet
+   *  draws its rungs first and marks the problems when the answer is in. */
+  getDiagnostics: (source: string) => Promise<Diagnostic[]>
   /** select the element the problem at this source offset is about, opening its routine (`n` makes each ask new) */
   revealProblem?: { offset: number; n: number } | null
   /** what the running controller faulted on, as problems of the elements it happened in: drawn exactly like an error
@@ -219,7 +223,25 @@ const PLACE = /^\s*[A-Za-z_][A-Za-z0-9_]*(\s*(\.\s*[A-Za-z_0-9]+|\[[^\]]*\]))*\s
 const NO_FAULTS: readonly Diagnostic[] = []
 
 export function LadderView({ revealProblem = null, faults = NO_FAULTS, source, onEdit, onUndo, onRedo, getDiagnostics, getWatch, live: running, readOnly, getTags, getDevices, revealRoutine = null, revealRung, onRevealedRoutine, idle, onShowText, onRenameTag, toggleBit, writeLive, getForces, onForcesChange, onWatch, onForce, onRelease }: LadderViewProps): ReactElement {
-  const routines = useMemo(() => LADDER.read(source, faults.length > 0 ? [...getDiagnostics(source), ...faults] : getDiagnostics(source)), [source, faults])
+  // the program's problems, for the text they were found in: an edit draws without them until its own are in
+  const [checked, setChecked] = useState<{ source: string; found: readonly Diagnostic[] } | null>(null)
+  const askDiagnostics = useRef(getDiagnostics)
+  askDiagnostics.current = getDiagnostics
+  useEffect(() => {
+    let live = true
+    void askDiagnostics.current(source).then(
+      (list) => {
+        // (none is the answer the sheet already drew: the same list, so the rungs are not read again for it)
+        if (live) setChecked({ source, found: list.length > 0 ? list : NO_FAULTS })
+      },
+      () => undefined,
+    )
+    return () => {
+      live = false
+    }
+  }, [source])
+  const problems = checked?.source === source ? checked.found : NO_FAULTS
+  const routines = useMemo(() => LADDER.read(source, faults.length > 0 ? [...problems, ...faults] : problems), [source, faults, problems])
   // A PROGRAM drawn here that no task runs is not what is running, so nothing here is lit: its variables would
   // otherwise answer from the program that is running, which shares its names when it is another version of it
   const idleRoutine = routines.find((r) => r.pou !== '' && idle?.running !== undefined && idle.programs.has(r.pou.toUpperCase()))
@@ -729,7 +751,7 @@ export function LadderView({ revealProblem = null, faults = NO_FAULTS, source, o
   const toggle = (): void => {
     const bit = toggleTarget()
     // shown at once: the frame that carries the new value is a step away, and a second Ctrl+T must read this one
-    if (bit && toggleBit?.(bit.key)) setWatch((w) => (w && bit.key in w ? { ...w, [bit.key]: !bit.value } : w))
+    if (bit && toggleBit?.(bit.key)) setWatch((w) => (w && bit.key in w ? withWatchValue(w, bit.key, !bit.value) : w))
   }
   /** A live value being typed: under which element's field, for which variable of the running program. */
   const [liveEdit, setLiveEditState] = useState<{ at: Sel; field: number; key: string; draft: string } | null>(null)
@@ -769,6 +791,13 @@ export function LadderView({ revealProblem = null, faults = NO_FAULTS, source, o
       return
     }
     if (e.target !== e.currentTarget) return // a field inside owns its own keys
+    // Escape on the sheet closes Find when it is open, and is the sheet's either way: the 3D editor's window-level
+    // Escape would otherwise clear the selected parts from under the ladder
+    if (e.key === 'Escape') {
+      if (finding) closeFind()
+      e.stopPropagation()
+      return
+    }
     const edit = resolveKeyAction(e, 'editor')
     if (edit === 'edit.undo') onUndo()
     else if (edit === 'edit.redo') onRedo()
@@ -1594,7 +1623,12 @@ export function LadderView({ revealProblem = null, faults = NO_FAULTS, source, o
           <button className="ld-btn" data-testid="ladder-find-next" disabled={findQuery === ''} title={withKey(t(M.nextMatch), 'ladder.findNext')} onClick={() => findStep(1)}>
             ↓
           </button>
-          {finding.replace ? (
+          {!readOnly && (
+            <button className="ld-btn" data-testid="ladder-find-show-replace" aria-pressed={finding.replace} title={finding.replace ? t(M.hideReplace) : withKey(t(M.replace), 'ladder.replace')} onClick={() => setFinding({ replace: !finding.replace })}>
+              {t(M.showReplace)}
+            </button>
+          )}
+          {finding.replace && (
             <>
               <button className="ld-btn" data-testid="ladder-replace" disabled={findQuery === '' || readOnly} title={t(readOnly ? M.readOnly : M.replaceHint)} onClick={replaceOne}>
                 {t(M.replace)}
@@ -1603,12 +1637,6 @@ export function LadderView({ revealProblem = null, faults = NO_FAULTS, source, o
                 {t(M.replaceAll)}
               </button>
             </>
-          ) : (
-            !readOnly && (
-              <button className="ld-btn" data-testid="ladder-find-show-replace" title={withKey(t(M.replace), 'ladder.replace')} onClick={() => setFinding({ replace: true })}>
-                {t(M.showReplace)}
-              </button>
-            )
           )}
           <label className="ld-find-opt" title={t(M.wholeWordHint)}>
             <input type="checkbox" data-testid="ladder-find-whole" checked={findWhole} onChange={(e) => setFindWhole(e.target.checked)} /> {t(M.wholeWord)}

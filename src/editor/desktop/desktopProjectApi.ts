@@ -30,6 +30,8 @@ export interface FolderRecord {
   baseline?: FolderBaseline | null
   /** the working copy is the library's stand-in for an unreadable folder: the folder wins once readable */
   trustDisk?: boolean
+  /** the document holds edits its folder was never given: it opens from its own copy, so they are not lost */
+  unwritten?: boolean
   openedAt?: number
   detached?: boolean
 }
@@ -40,6 +42,7 @@ export interface FolderRecordPatch {
   signature?: string
   baseline?: FolderBaseline | null
   trustDisk?: boolean
+  unwritten?: boolean
   /** move it to the top of File > Open Recent */
   touch?: boolean
 }

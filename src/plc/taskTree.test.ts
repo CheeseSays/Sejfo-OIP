@@ -26,7 +26,7 @@ describe('the controller table as a tree of tasks', () => {
     expect(t.tasks).toHaveLength(1)
     expect(t.tasks[0]).toMatchObject({ index: 0, intervalMs: 100 })
     expect(t.tasks[0]!.programs.map((p) => p.type)).toEqual([null, 'Line', 'Spare'])
-    expect(t).toMatchObject({ continuous: [], lost: [], unscheduled: [], topLevelUnrun: false })
+    expect(t).toMatchObject({ untasked: [], lost: [], unscheduled: [], topLevelUnrun: false })
   })
 
   const table: Controller = {
@@ -47,7 +47,7 @@ describe('the controller table as a tree of tasks', () => {
       ['MainTask', ['0:Main']],
       ['Fast', ['1:L1']],
     ])
-    expect(t.continuous.map((p) => p.name)).toEqual(['L2'])
+    expect(t.untasked.map((p) => p.name)).toEqual(['L2'])
   })
 
   it('a PROGRAM the code has and no instance runs is unscheduled; scheduling it puts an instance on the first task', () => {
@@ -70,7 +70,7 @@ describe('the controller table as a tree of tasks', () => {
     expect(tree(removeProgram(table, 0), tagsOnly).topLevelUnrun).toBe(false)
   })
 
-  it('an instance of a PROGRAM the code no longer has is marked, not dropped; one on a task that is gone is lost, not continuous', () => {
+  it('an instance of a PROGRAM the code no longer has is marked, not dropped; one on a task that is gone is lost, not untasked', () => {
     const stale: Controller = {
       tasks: table.tasks,
       programs: [
@@ -80,7 +80,7 @@ describe('the controller table as a tree of tasks', () => {
     }
     const t = tree(stale)
     expect(t.tasks[0]!.programs[0]).toMatchObject({ name: 'Gone', exists: false })
-    expect(t.continuous).toEqual([])
+    expect(t.untasked).toEqual([])
     expect(t.lost.map((p) => p.name)).toEqual(['Lost'])
   })
 

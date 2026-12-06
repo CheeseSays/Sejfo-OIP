@@ -31,6 +31,28 @@ export const GHOST_SPEC_UP_DOT = 0.98 // speculative gate: normal more than ~11d
 export const GHOST_RAM_DEPTH = 0.002 // shallow-ram gate: <= 2 mm deep
 export const GHOST_RAM_UP_DOT = Math.cos(Math.PI / 4) // shallow-ram gate: <= cos 45deg
 
+// The seam-edge gate. A box lying flat on a bed reaches the next bed corner first, and the collision test pairs that
+// corner with the next bed's top edge: a contact that nearly touches, with a normal leaning 2 to 11 degrees off the
+// surface. It is too close for the speculative gate and too upright for the shallow-ram gate, so it resolved, and
+// lifted the corner 3-4 mm at every seam a turned box crossed. A body lying flat on a surface can only be supported
+// along the surface normal, so for such a body a shallow contact that leans is a ghost.
+//
+// A box coming off an incline onto the next bed is not flat on that bed, and meets its edge the same way: it rides
+// a few millimetres into the incline, so its leading edge clips the next bed's end. Measured on a 0.6 m carton
+// cresting from a 10 degree belt onto a level one that is a separate body: 17% slower for that step. Support for a
+// body that is not flat pushes along the surface normal, or along one of the body's own axes where the bed's edge
+// bears on one of its faces, which is how a box tipping over a bed's end is held. A shallow contact along neither
+// is edge against edge, and is a ghost too.
+export const SEAM_EDGE_NORMAL_COS = 0.9995 // a normal within 1.8 deg of the surface normal is real support
+// How deep a contact the seam-edge gate may drop. Deeper than the shallow-ram gate's 2 mm: a box entering a dip between
+// two beds lands on the next one 2 to 3 mm in on its first step there, with a normal that leans until the step
+// after. At 2 mm that first contact resolved, and took 3 to 8% off the speed of a carton crossing from one belt to
+// another. Keep it under the height of a lip that should stop cargo: a deck 5 mm proud of the bed it sits in does.
+export const SEAM_EDGE_DEPTH = 0.003
+// the body lies flat: one of its axes within 2 deg of the surface normal. Also how close a contact's normal must be
+// to one of the body's axes to count as the bed's edge bearing on one of its faces.
+export const SEAM_EDGE_FLAT_COS = 0.9994
+
 // Coupled planar friction (forked Jolt, ContactSettings::mFrictionCoupling; see the fork's
 // patches/README.md). Tangential and torsional friction physically draw on the same Coulomb budget.
 // Cargo stalled against an obstruction has already used its traction being dragged forward, so it
@@ -43,10 +65,27 @@ export const GHOST_RAM_UP_DOT = Math.cos(Math.PI / 4) // shallow-ram gate: <= co
 // 0 restores stock Jolt exactly (the patch's arithmetic is then bit-identical to upstream).
 export const FRICTION_COUPLING = 1
 
+// Friction at the centre of pressure (forked Jolt, ContactSettings::mFrictionAtPressureCenter; see the fork's
+// patches/README.md). Stock Jolt applies a contact's friction at the plain average of its points. Where the weight
+// does not bear evenly on them, the friction then acts beside the normal force, and a box sliding on two decks at
+// once (a bed of small belts, a seam) or hanging over a deck's end is turned though both surfaces pull the same way.
+// Applied to driven deck facets only. false restores stock Jolt exactly.
+export const FRICTION_AT_PRESSURE_CENTER = true
+
+/** {@link SEAM_EDGE_NORMAL_COS}, or -1 (the gate off) when a probe switched it off for a comparison */
+export function seamEdgeNormalCos(): number {
+  return (globalThis as { __oipNoSeamGate?: boolean }).__oipNoSeamGate === true ? -1 : SEAM_EDGE_NORMAL_COS
+}
+
+/** {@link FRICTION_AT_PRESSURE_CENTER}, unless a probe switched it off for a comparison */
+export function pressureCenterOn(): boolean {
+  return FRICTION_AT_PRESSURE_CENTER && (globalThis as { __oipNoPressureCenter?: boolean }).__oipNoPressureCenter !== true
+}
+
 // Native ConveyorContactListener facet table (forked jolt-physics build). Layout per slot:
 // [kind (0 unused / 1 linear / 2 arc), vx, vy, vz, omega, cx, cz, nx, ny, nz, fx, fy, fz, friction, x2] - 16
 // float64s. The velocity and friction fields are mirrored from ConveyorEntry by ConveyorFacets.sync each step
-// (friction 0 = none: the body's applies, which for a merged deck is its lowest member's);
+// (friction 0 = none: the body's applies);
 // the axes (surface normal, flow) are body-local and therefore static, so they are written once at
 // registration. A conveyor body advertises its block in its 32-bit user data: bit 31 tag, bits
 // 12..30 base slot, bits 0..11 entry count (count 0 = gates only, e.g. a conveying rig's frame rail).
@@ -99,14 +138,19 @@ export function axesAgree(a: FacetAxes | null | undefined, b: FacetAxes): boolea
   return dn >= 0.999 && Math.abs(df) >= 0.999
 }
 
+/** is this entry's surface moving? A stopped belt lets its cargo sleep. */
+const entryRuns = (e: ConveyorEntry): boolean => (e.kind === 'linear' ? e.vx !== 0 || e.vy !== 0 || e.vz !== 0 : e.omega !== 0)
+
 /** The per-contact JS listener (ContactListenerJS). `conveyors` / `conveyorAxes` are SimWorld's live maps, read on
- *  every contact; `surfaceVel` / `angularVel` its reusable Jolt temporaries. */
+ *  every contact; `surfaceVel` / `angularVel` its reusable Jolt temporaries. `conveyed` collects the dynamic bodies
+ *  (by pointer) a running entry drove this step, for ConveyorFacets.keepConveyedAwake. */
 export function createConveyorContactListener(
   J: JoltModule,
   conveyors: ReadonlyMap<number, ConveyorEntry[]>,
   conveyorAxes: ReadonlyMap<number, (FacetAxes | null)[]>,
   surfaceVel: Jolt.Vec3,
   angularVel: Jolt.Vec3,
+  conveyed: Set<number>,
 ): Jolt.ContactListenerJS {
   const onConveyorContact = (
     body1Ptr: number,
@@ -157,8 +201,24 @@ export function createConveyorContactListener(
         settings.mInvMassScale2 = 0
         settings.mInvInertiaScale1 = 0
         settings.mInvInertiaScale2 = 0
+        // A sensor too: cargo is cast along its path (LinearCast), and a cast body stops at a contact that is only
+        // massless, losing the rest of that step's travel there. Measured on a pallet crossing a seam at 2 m/s, whose
+        // thin runners are cast: 44% of line speed for a step, and 50 mm behind. It passes through a sensor.
+        settings.mIsSensor = true
         return
       }
+    }
+    // Seam-edge gate, mirroring the native listener's IsSeamEdgeGhost
+    if (
+      (e1 !== undefined && !arr2 && isSeamEdgeGhost(conveyorAxes, body1, key1, i1, body2, nx, ny, nz, depth)) ||
+      (e2 !== undefined && !arr1 && isSeamEdgeGhost(conveyorAxes, body2, key2, i2, body1, -nx, -ny, -nz, depth))
+    ) {
+      settings.mInvMassScale1 = 0
+      settings.mInvMassScale2 = 0
+      settings.mInvInertiaScale1 = 0
+      settings.mInvInertiaScale2 = 0
+      settings.mIsSensor = true // as above: a cast body does not stop at it
+      return
     }
     // Running-surface gate, mirroring the native listener's OnRunningSurface: a facet only
     // conveys contacts that land on the surface it declares. Rejected here the contact still
@@ -193,15 +253,21 @@ export function createConveyorContactListener(
     }
     add(e1, -1)
     add(e2, 1)
+    // A callback may not change a body, so the cargo is only noted here, as the native listener does.
+    if (e1 && entryRuns(e1) && body2.IsDynamic()) conveyed.add(body2Ptr)
+    if (e2 && entryRuns(e2) && body1.IsDynamic()) conveyed.add(body1Ptr)
     surfaceVel.Set(vx, vy, vz)
     settings.mRelativeLinearSurfaceVelocity = surfaceVel
     angularVel.Set(0, wy, 0)
     settings.mRelativeAngularSurfaceVelocity = angularVel
     // Driven facets only, mirroring the native listener: a registered-but-undriven body (a
     // conveying rig's frame rail, empty entry list) resolves to no entry and stays uncoupled.
-    if (e1 || e2) settings.mFrictionCoupling = FRICTION_COUPLING
-    // A facet with its own friction (a merged deck's member) combines it with the cargo's as Jolt combines two
-    // bodies', in place of the deck body's single value.
+    if (e1 || e2) {
+      settings.mFrictionCoupling = FRICTION_COUPLING
+      ;(settings as { mFrictionAtPressureCenter?: boolean }).mFrictionAtPressureCenter = pressureCenterOn()
+    }
+    // A facet with its own friction combines it with the cargo's as Jolt combines two bodies', in place of the
+    // body's single value.
     if (e1?.friction !== undefined) settings.mCombinedFriction = Math.sqrt(e1.friction * body2.GetFriction())
     else if (e2?.friction !== undefined) settings.mCombinedFriction = Math.sqrt(e2.friction * body1.GetFriction())
   }
@@ -254,20 +320,24 @@ export function syncFacetBlock(t: Float64Array | null, entries: readonly Conveyo
   if (!t) return
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
-    if (!e) continue
-    const o = (base + i) * FACET_STRIDE
-    t[o + 13] = e.friction ?? 0
-    if (e.kind === 'linear') {
-      t[o] = 1
-      t[o + 1] = e.vx
-      t[o + 2] = e.vy
-      t[o + 3] = e.vz
-    } else {
-      t[o] = 2
-      t[o + 4] = e.omega
-      t[o + 5] = e.cx
-      t[o + 6] = e.cz
-    }
+    if (e) syncFacet(t, e, base + i)
+  }
+}
+
+/** One entry's live values into its slot of the facet table. */
+export function syncFacet(t: Float64Array, e: ConveyorEntry, slot: number): void {
+  const o = slot * FACET_STRIDE
+  t[o + 13] = e.friction ?? 0
+  if (e.kind === 'linear') {
+    t[o] = 1
+    t[o + 1] = e.vx
+    t[o + 2] = e.vy
+    t[o + 3] = e.vz
+  } else {
+    t[o] = 2
+    t[o + 4] = e.omega
+    t[o + 5] = e.cx
+    t[o + 6] = e.cz
   }
 }
 
@@ -332,6 +402,35 @@ export function onRunningSurface(conveyorAxes: ReadonlyMap<number, (FacetAxes | 
   if (!a) return true // facet declares no running surface: ungated
   const s = facetAxisWorld(body, a.n)
   return s[0] * ox + s[1] * oy + s[2] * oz >= SURFACE_GATE_COS
+}
+
+/**
+ * Is this contact a seam-edge ghost ({@link SEAM_EDGE_NORMAL_COS})? Mirrors the native listener's IsSeamEdgeGhost
+ * (JoltJS.h). `ox, oy, oz` is the contact normal pointing out of the conveyor body.
+ */
+export function isSeamEdgeGhost(conveyorAxes: ReadonlyMap<number, (FacetAxes | null)[]>, conveyor: Jolt.Body, key: number, index: number, rider: Jolt.Body, ox: number, oy: number, oz: number, depth: number): boolean {
+  if (depth > SEAM_EDGE_DEPTH) return false
+  const a = conveyorAxes.get(key)?.[index]
+  if (!a) return false // undeclared: no surface to lie flat on
+  const s = facetAxisWorld(conveyor, a.n)
+  const along = s[0] * ox + s[1] * oy + s[2] * oz
+  if (along >= seamEdgeNormalCos() || along <= 0) return false // real support, or another side of the body
+  // the surface normal in the rider's own frame: flat when it runs along one of the rider's axes
+  const q = rider.GetRotation()
+  const qx = q.GetX()
+  const qy = q.GetY()
+  const qz = q.GetZ()
+  const qw = q.GetW()
+  // rows of the rotation matrix dotted with s = the conjugate rotation applied to s
+  const lx = (1 - 2 * (qy * qy + qz * qz)) * s[0] + 2 * (qx * qy + qw * qz) * s[1] + 2 * (qx * qz - qw * qy) * s[2]
+  const ly = 2 * (qx * qy - qw * qz) * s[0] + (1 - 2 * (qx * qx + qz * qz)) * s[1] + 2 * (qy * qz + qw * qx) * s[2]
+  const lz = 2 * (qx * qz + qw * qy) * s[0] + 2 * (qy * qz - qw * qx) * s[1] + (1 - 2 * (qx * qx + qy * qy)) * s[2]
+  if (Math.max(Math.abs(lx), Math.abs(ly), Math.abs(lz)) >= SEAM_EDGE_FLAT_COS) return true // it lies flat on this surface
+  // not flat: a ghost unless the surface's edge bears on one of the rider's faces (the normal along one of its axes)
+  const mx = (1 - 2 * (qy * qy + qz * qz)) * ox + 2 * (qx * qy + qw * qz) * oy + 2 * (qx * qz - qw * qy) * oz
+  const my = 2 * (qx * qy - qw * qz) * ox + (1 - 2 * (qx * qx + qz * qz)) * oy + 2 * (qy * qz + qw * qx) * oz
+  const mz = 2 * (qx * qz + qw * qy) * ox + 2 * (qy * qz - qw * qx) * oy + (1 - 2 * (qx * qx + qy * qy)) * oz
+  return Math.max(Math.abs(mx), Math.abs(my), Math.abs(mz)) < SEAM_EDGE_FLAT_COS
 }
 
 /**

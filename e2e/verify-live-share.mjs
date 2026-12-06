@@ -16,12 +16,12 @@
 //
 // Run: node e2e/verify-live-share.mjs [--headed]
 /* global process, console, window, document, localStorage, location, navigator, URL, setTimeout, clearTimeout */
-import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { chromium } from 'playwright'
 import { freePort } from './_port.mjs'
+import { startCollabServer } from './_collabServer.mjs'
 import { startServer } from './_server.mjs'
 import { docNameFor } from './_collabRoom.mjs'
 
@@ -37,24 +37,10 @@ function check(name, ok, info = '') {
 const collabPort = await freePort()
 const dbPath = join(tmpdir(), `oip-collab-live-${collabPort}.sqlite`)
 process.env.VITE_COLLAB_URL = `ws://localhost:${collabPort}`
-const collab = spawn('node', ['index.mjs'], {
-  cwd: join(here, '..', 'server'),
-  env: { ...process.env, PORT: String(collabPort), DB_PATH: dbPath },
-  shell: true,
-  stdio: ['ignore', 'pipe', 'pipe'],
-})
+const collab = await startCollabServer({ port: collabPort, dbPath })
 let collabLog = ''
 collab.stderr.on('data', (d) => (collabLog += String(d)))
 collab.stdout.on('data', (d) => (collabLog += String(d)))
-await new Promise((resolve, reject) => {
-  const t = setTimeout(() => reject(new Error('collab server did not start')), 15000)
-  collab.stdout.on('data', (d) => {
-    if (String(d).includes('listening')) {
-      clearTimeout(t)
-      resolve()
-    }
-  })
-})
 
 const { url: APP_URL } = await startServer({ isolated: true })
 
@@ -131,10 +117,18 @@ try {
     return (await window.__oip.savedProject())
   })
   check('the Share popover has no Live switch to turn on', (await editor.locator('[data-testid=share-live-switch]').count()) === 0)
+  // a link carries the camera it was copied at, as the visitor's opening view (controller/linkCamera.ts)
+  const SHARED_AT = { px: -6.5, py: 8, pz: 11.25, tx: 2, ty: 0.5, tz: -3 }
+  await editor.evaluate((p) => window.__oip.view.setCameraPose(p, { instant: true }), SHARED_AT)
   await editor.locator('button.share-option', { hasText: 'Can edit' }).click()
+  const EDIT_LINK = await editor.evaluate(() => navigator.clipboard.readText()).catch(() => '')
+  check('a copied link carries the camera it was copied at', new URL(EDIT_LINK || 'about:blank').searchParams.get('cam') === '-6.5_8_11.25_2_0.5_-3', EDIT_LINK.replace(/room=[^&]+/, 'room=...'))
   await editor.waitForFunction(() => window.__oip.store.getState().collab, undefined, { timeout: 30000 })
   await editor.waitForSelector('.collab-status.connected', { timeout: 30000 })
   check('sharing entered the project in place: no reload', await editor.evaluate(() => window.__noReload === true && new URL(location.href).searchParams.has('room')))
+  const afterShare = await editor.evaluate(() => window.__oip.view.cameraPose())
+  check("sharing the demo leaves the sharer's camera where it was", ['px', 'py', 'pz', 'tx', 'ty', 'tz'].every((k) => Math.abs(afterShare[k] - SHARED_AT[k]) < 0.05), JSON.stringify(afterShare))
+  check("...and the sharer's own address has no camera",!new URL(editor.url()).searchParams.has('cam'), editor.url().replace(/room=[^&]+/, 'room=...'))
   const ROOM = new URL(editor.url()).searchParams.get('room')
   if (!(await editor.locator('.share-popover').isVisible())) await editor.locator('button.share-button').click()
   await editor.locator('button.share-option', { hasText: 'Can view' }).click()
@@ -147,6 +141,8 @@ try {
   await editor.keyboard.press('Escape')
   const VIEW_URL = `${APP_URL}?room=${docNameFor(ROOM)}&view=1`
 
+  // the owner frames the line somewhere no viewer starts, and then stands still
+  await editor.evaluate(() => window.__oip.view.setCameraPose({ px: 4, py: 6, pz: 7, tx: 1, ty: 0, tz: -1 }, { instant: true }))
   const viewer = await newPage()
   await joinRoom(viewer, VIEW_URL)
   const viewerDoc0 = await viewer.evaluate(() => JSON.stringify(window.__oip.store.getState().scene))
@@ -175,10 +171,23 @@ try {
   check('the cargo the viewer draws moves', moved(v0, v1) > 0.2, `${moved(v0, v1).toFixed(2)} m`)
   check('the viewer plays close behind the owner', e1.simTime - v1.simTime < 1.5 && v1.simTime > 0, `editor ${e1.simTime.toFixed(2)} s, viewer ${v1.simTime.toFixed(2)} s`)
   check('the chip says whose run the viewer is watching', /^Watching \S/.test(await viewer.locator('[data-testid=live-chip]').innerText()))
+  // the owner's camera has stood still since the viewer joined: no change brings it, and the viewer still takes it
+  const [ownerLook, viewerCam] = [await editor.evaluate(() => window.__oip.view.lookPose()), await viewer.evaluate(() => window.__oip.view.cameraPose())]
+  check("the viewer is at the owner's view, though it has not moved since", Math.max(...['px', 'py', 'pz', 'tx', 'ty', 'tz'].map((k) => Math.abs(ownerLook[k] - viewerCam[k]))) < 0.05, JSON.stringify({ ownerLook, viewerCam }))
   const counters = await viewer.evaluate(() => window.__oip.controller.plcGlobalTags)
   const editorCases = await editor.evaluate(() => window.__oip.controller.plcGlobalTags?.['Main.Cases'] ?? window.__oip.controller.plcGlobalTags?.Cases)
   const viewerCases = counters?.['Main.Cases'] ?? counters?.Cases
   check("the viewer reads the owner's PLC variables, so a counter on a note is not blank", typeof viewerCases === 'number' && Math.abs(viewerCases - editorCases) <= 2, `viewer ${viewerCases}, editor ${editorCases}`)
+  // a viewer's Watch shows the followed run's values (WatchPanel.tsx), read only: the run is someone else's
+  await viewer.evaluate(() => window.__oip.store.revealPanel('watch'))
+  await viewer.locator('[data-testid=plc-watch-add-name]').fill('Cases')
+  await viewer.locator('[data-testid=plc-watch-add-name]').press('Enter')
+  await viewer.waitForFunction(() => /^\d+$/.test(document.querySelector('[data-testid=plc-watch-row] [data-testid=plc-watch-value]')?.textContent?.trim() ?? ''), undefined, { timeout: 10000 }).catch(() => {})
+  const viewerWatch = await viewer.evaluate(() => ({
+    value: document.querySelector('[data-testid=plc-watch-row] [data-testid=plc-watch-value]')?.textContent?.trim() ?? '',
+    writable: document.querySelector('[data-testid=plc-watch-row] [data-testid=plc-watch-write]') !== null,
+  }))
+  check("a viewer's Watch shows the followed run's values, read only", /^\d+$/.test(viewerWatch.value) && !viewerWatch.writable, JSON.stringify(viewerWatch))
   // a locked display (a display link's Present): a visitor may move the camera; a button goes back to the followed view,
   // and the screen goes back by itself after half a minute untouched
   await viewer.evaluate(() => window.__oip.store.setState({ presenting: true, presentLocked: true }))
@@ -211,9 +220,19 @@ try {
   // ── an editor joining mid-run is offered the run, and starts at the same point once it says Watch ──
   await editor.waitForTimeout(3000)
   const late = await newPage(true)
-  await joinRoom(late, `${APP_URL}?room=${ROOM}`, 180000)
+  // through the link the owner copied, which opens where the owner was looking then, not where they look now
+  const lateLink = new URL(`${APP_URL}?room=${ROOM}`)
+  lateLink.searchParams.set('cam', new URL(EDIT_LINK || 'about:blank').searchParams.get('cam') ?? '')
+  await joinRoom(late, lateLink.toString(), 180000)
   await late.waitForSelector('[data-testid=live-chip]', { timeout: 20000 }).catch(() => {})
   await late.waitForTimeout(1500)
+  const opened = await late.evaluate(() => window.__oip.view.cameraPose())
+  check('a link opens on the camera it carries', ['px', 'py', 'pz', 'tx', 'ty', 'tz'].every((k) => Math.abs(opened[k] - SHARED_AT[k]) < 0.05), JSON.stringify(opened))
+  check('...which then leaves the address, and is filed as this room\'s camera', await late.evaluate((p) => {
+    if (new URL(location.href).searchParams.has('cam')) return false
+    const slots = JSON.parse(localStorage.getItem('oip-web/viewport-state') ?? '[]')
+    return slots.some((s) => s.key.startsWith('@room:') && Math.abs(s.pose.px - p.px) < 0.05 && Math.abs(s.pose.tz - p.tz) < 0.05)
+  }, SHARED_AT))
   const offered = await late.locator('[data-testid=live-chip]').innerText().catch(() => '')
   check('an editor is offered the run, not taken over by it', !(await drawn(late)).following && /is running · Watch$/.test(offered), offered)
   await late.locator('[data-testid=live-chip]').click()
@@ -344,12 +363,15 @@ try {
   // the shared demo is owned by whoever shared it: they can stop sharing it, which closes it for everyone
   await editor.locator('button.share-button').click()
   await editor.locator('[data-testid=share-stop-sharing]').click()
+  // the viewer is watched from the moment it closes: its notice says why for 8 s (NoticeToast), and the owner's own
+  // reload, checked first, can take longer than that
+  const viewerTold = viewer
+    .waitForFunction(() => !new URL(location.href).searchParams.has('room') && /shared project was closed/.test(document.body.innerText), undefined, { timeout: 60000, polling: 200 })
+    .then(() => true, () => false)
   await editor.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 }).catch(() => {})
   await waitForApp(editor)
   check("Stop sharing the demo goes back to the demo on one's own", await editor.evaluate(() => !window.__oip.store.getState().collab && new URL(location.href).searchParams.get('scene') === 'demo'))
-  await viewer.waitForFunction(() => !new URL(location.href).searchParams.has('room'), undefined, { timeout: 30000 }).catch(() => {})
-  await waitForApp(viewer)
-  check('...and the viewer is sent back, told it was closed', /shared project was closed/.test(await viewer.evaluate(() => document.body.innerText)))
+  check('...and the viewer is sent back, told it was closed', await viewerTold)
 } catch (err) {
   failures++
   console.log(`FAIL  ${err.stack ?? err}`)

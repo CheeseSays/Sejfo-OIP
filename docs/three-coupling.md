@@ -109,6 +109,14 @@ imported MASK model brings the cost. Measure its frame cost before adding a patc
 
 These use public API but lean on r187 *behavior*. Each has a canary or gate.
 
+- **GPU time per frame** ([frameMeter.ts](../src/render/viewport/frameMeter.ts)) - after each
+  `resolveTimestampsAsync()` the view reads `backend.timestampQueryPool.render.timestamps` (documented fields,
+  the map three's own Inspector reads through `getTimestamp(uid)`), whose keys end `:f<frameId>` (`Backend`'s
+  timestamp uid), and counts every frame once. It relies on three inserting a frame's passes together and frames
+  in order. If the pool or the key format moves, the stats window's gpu line shows "-" and "limited by the GPU"
+  falls back to elimination; nothing else reads it. Canary: `frameMeter.test.ts` pins the parsing; after a bump,
+  `?stats` on the demo must show a gpu line with a value.
+
 - **OrbitControls private fields** ([view.ts](../src/render/viewport/view.ts)) - the wheel belongs to
   the view's cursor zoom ([wheelZoom.ts](../src/render/viewport/wheelZoom.ts)), so the constructor
   detaches `OrbitControls._onMouseWheel` from the canvas (`enableZoom = false` would also kill the
@@ -128,6 +136,13 @@ These use public API but lean on r187 *behavior*. Each has a canary or gate.
   mid-gesture; a wrapper around the frame loop's call alone would leave part of each turn about the target.
   If either moves, Shift+middle stops swapping or the selection drifts on screen while orbiting.
   Gate: `e2e/verify-nav-style.mjs`.
+
+- **OrbitControls ends a drag on a document `pointerup`** ([view.ts](../src/render/viewport/view.ts)
+  `endLostNavigation`) - a drag whose release was lost (Alt-Tab mid-orbit) is ended by dispatching a synthetic
+  `pointerup` for the held pointer on `domElement.ownerDocument`, where r187 adds its pointerup listener at
+  pointerdown. If OrbitControls moves that listener, the synthetic release goes unheard and the camera again
+  follows the hover until the next click. The gate reads `controls._pointers` to see the pointer let go.
+  Gate: `e2e/verify-drag-lost-release.mjs`.
 
 - **Owned world-matrix walk** - `scene.matrixWorldAutoUpdate = false`; the view owns the walk,
   poseRev/structRev drive freezes. Canary: `src/render/viewport/matrixWalk.test.ts` (in
@@ -186,8 +201,9 @@ These use public API but lean on r187 *behavior*. Each has a canary or gate.
   pass (`Renderer._renderObjects` → `_renderBundles` → `renderBundles.push`) but the backend only
   replays them in `finishRender` → `executeBundles`, *after* every non-bundled opaque and transparent
   draw. Two consequences we depend on. (1) Nothing drawn in the base transparent pass can sit on top
-  of bundled content - which is why the flow arrows, sensor beams and the floor grid all render from
-  the post-main overlay sub-pass instead (viewRegistries.ts `collectOverlays`). (2) The relative order of two
+  of bundled content - which is why the flow arrows, the floor grid, see-through cargo and
+  stretch film render from the post-main overlay sub-pass instead (viewRegistries.ts `collectOverlays`), and why the sensor beams
+  are opaque and write depth (sensorBeamOverlay.ts). (2) The relative order of two
   bundle groups is a draw order, so a group holding `depthWrite:false` transparent draws must come
   last among them: [bundleGroups.ts](../src/render/bundleGroups.ts) `mountOpaqueBundleGroupBefore`
   mounts the opaque-only merges (instance pool output, part batches) ahead of `view.partsGroup`,
@@ -211,6 +227,14 @@ These use public API but lean on r187 *behavior*. Each has a canary or gate.
   (owned by `ViewWarmState` in viewWarm.ts; RenderView forwards it under that name as a test hook)
   is what e2e waits on (see verify-render-bundles.mjs). A wait that returns before the warm settles
   measures compile noise, not the change under test.
+- **A compile scoped to a root still walks the whole target scene** - `compileAsync(root, camera, scene)` projects
+  only `root`, then traverses every visible object of `scene` to collect its lights. So one call per object costs
+  objects x scene. The interaction warm compiles the pooled hidden sources in batches for that reason (`borrowed`
+  in viewWarm.ts): a holder `Group` whose `children` are the sources themselves, left under their own parents. That
+  relies on the projection reading only `visible`, `children` and each object's own world matrix, and on
+  `compileAsync` updating the root's matrices only when `matrixWorldAutoUpdate` is set, which the holder turns off.
+  If a three bump makes the projection read `parent`, or update matrices unconditionally, the batch must go back to
+  one root per source or the sources be compiled under a real common ancestor.
 - **Shared uniform groups are version-gated** - the per-frame tick uniforms (roller/turntable spin,
   belt and chain scroll) join one shared uniform group
   ([tickUniformGroup.ts](../src/render/parts/tickUniformGroup.ts)), relying on `Bindings._update`

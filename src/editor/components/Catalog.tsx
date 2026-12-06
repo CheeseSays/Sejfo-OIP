@@ -1,5 +1,5 @@
 import { partCreditText } from '../parts/partCredit'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, DragEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { versionedAssetUrl } from '../../core/assetVersions'
 import { PART_DEFS } from '../../core/types'
@@ -29,7 +29,12 @@ import { getOipPartsApi } from '../desktop/desktopPartsBridge'
 import { importPartsFolder } from '../parts/packageSource'
 import { defineMessages, t, type MessageId } from '../../core/i18n'
 import { importPartFiles, partFilesOf } from '../parts/importPartFiles'
-import { isModelFile, MODEL_ACCEPT, newPartFromModel } from '../parts/modelPartImport'
+import { readPartDrop, receivePartDrops, type PartDrop } from '../parts/partDrop'
+import { ImportRunning } from './ImportRunning'
+import { isModelFile, isRobotArchive, isUrdfFile, MODEL_ACCEPT, newPartFromModel, partNameFromFile } from '../parts/modelPartImport'
+import { RobotOptionsDialog } from './RobotOptionsDialog'
+import { ProductImportDialog } from './ProductImportDialog'
+import { addProduct, readProductModel, type ProductModel } from '../parts/productImport'
 
 const M = defineMessages('catalog', {
   title: 'Parts',
@@ -37,11 +42,24 @@ const M = defineMessages('catalog', {
   viewOnlyLink: 'View only: editing is disabled on this link',
   newPartTitle: 'New blank part:a single box you can reshape, add nodes to, and script (the same portable format the built-ins use)',
   newPart: '＋ New part',
-  importTitle: 'Import a shared part file (.oippart or .part.json) into this project, or make a new part from a model (.glb, STEP or USD)',
-  importTitleDesktop: 'Import shared part files or a folder of parts into this project, or make a new part from a model',
+  importTitle: 'Import shared part files into this project, or make a new part from a model (.glb, STEP or USD) or a robot (a URDF file, or a .zip of its folder)',
+  importTitleDesktop: 'Import shared part files or a folder of parts into this project, or make a new part from a model or a robot (a URDF file, or a .zip of its folder)',
   importModel: 'A model…',
+  importProduct: 'A product assembly…',
+  importProductTitle: 'Make a product from one model (.glb): each named object becomes a part, and the pieces snap onto the base during a run',
+  importProductFailed: "Couldn't import the product:\n{error}",
   importModelTitle: 'Make a new part from a model: a .glb, a STEP file from CAD, or a USD model (.usd, .usda, .usdc, .usdz)',
   oneModelAtATime: 'A model opens as a new part of its own, so one is imported at a time: {file} was imported.',
+  importRobot: 'A robot (unzipped folder)…',
+  importRobotFile: 'A robot (.zip or URDF file)…',
+  importRobotFileTitle:
+    "Make a new part from a robot description: pick a .zip of the robot's folder, which brings its meshes, or its .urdf or .xacro file together with the files it names.",
+  importRobotTitle:
+    "Make a new part from a robot description: pick the folder holding its .urdf or .xacro file and its meshes (STL, COLLADA or OBJ). The folder, or a .zip of it, can also be dropped on this panel or the 3D view. Its links and joints become the part's nodes and joints.",
+  whichUrdf: 'Import {file}',
+  importingRobot: 'Importing the robot {file}: {time} so far.',
+  // i18n-ok: {arg} and {value} are a xacro argument's name and value, as the file spells them
+  whichArg: '{arg}: {value}',
   importFiles: 'Part files…',
   importFilesTitle: 'Import shared part files (.oippart or .part.json) into this project',
   importFolder: 'A folder of parts…',
@@ -207,6 +225,26 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
   for (const u of updates) if (!updateById.has(u.id)) updateById.set(u.id, u)
   const importRef = useRef<HTMLInputElement>(null)
   const importModelRef = useRef<HTMLInputElement>(null)
+  const importRobotRef = useRef<HTMLInputElement>(null)
+  const importProductRef = useRef<HTMLInputElement>(null)
+  const [productModel, setProductModel] = useState<ProductModel | null>(null)
+  // a product model: read here, then asked about (ProductImportDialog) before anything is added
+  const onPickProduct = (e: ChangeEvent<HTMLInputElement>): void => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !controller || state.readOnly) return
+    void file
+      .arrayBuffer()
+      .then((buf) => setProductModel(readProductModel(file.name, new Uint8Array(buf))))
+      .catch((err: unknown) => alert(t(M.importProductFailed, { error: err instanceof Error ? err.message : String(err) })))
+  }
+  const importRobotFileRef = useRef<HTMLInputElement>(null)
+  // where Import part's menu opened, so a follow-up choice (which URDF of a folder) opens in the same place
+  const menuAt = useRef({ x: 0, y: 0 })
+  // a xacro robot's on/off arguments being asked about before it imports
+  // the robot import under way, shown as a clock and Cancel (ImportRunning)
+  const [robotRun, setRobotRun] = useState<{ file: string; startedAt: number; abort: AbortController } | null>(null)
+  const [robotOptions, setRobotOptions] = useState<{ files: ReadonlyMap<string, Blob>; root: string; args: Record<string, string>; switches: Record<string, boolean> } | null>(null)
   const q = query.trim().toLowerCase()
   const searching = q !== ''
   const store = controller?.store ?? null
@@ -217,18 +255,119 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
   // A model file becomes a new part of its own, opened to convert it (parts/modelPartImport.ts); part files import.
   const importFiles = async (files: File[]): Promise<void> => {
     if (!controller || state.readOnly || files.length === 0) return
-    const models = files.filter((f) => isModelFile(f.name))
     const parts = partFilesOf(files.filter((f) => !isModelFile(f.name)))
+    // a .zip is a robot's folder in one file; part files picked with it still import
+    const zip = files.find((f) => isRobotArchive(f.name))
+    if (zip) {
+      if (parts.length > 0) await importPartFiles(controller, parts)
+      const { noUrdfZipMessage, zipFiles } = await import('../parts/urdfPartImport')
+      const read = await zipFiles(zip)
+      if ('error' in read) alert(read.error)
+      else await importRobotFiles(read.files, noUrdfZipMessage(zip.name))
+      return
+    }
+    // a .urdf or .xacro takes the other files picked with it as its meshes and includes, found by name; alone it imports its primitives and
+    // the summary asks for the folder. Part files picked with it still import.
+    const robots = files.filter((f) => isUrdfFile(f.name))
+    if (robots.length > 0) {
+      if (parts.length > 0) await importPartFiles(controller, parts)
+      const picked = new Map(files.map((f) => [f.name, f]))
+      // Several picked together: the robot is the one that builds something, not a macro library picked as its
+      // include, which is how a picked folder is read. One alone is taken as it is, so its own error is the one shown.
+      const roots = robots.length > 1 ? await (await import('../parts/urdfPartImport')).urdfRootsOf(picked) : []
+      if (roots.length > 1) {
+        setMenu({
+          ...menuAt.current,
+          items: roots.map((root, i) => ({ label: t(M.whichUrdf, { file: root }), testid: `catalog-import-urdf-${i}`, onClick: () => void importRobot(picked, root) })),
+        })
+        return
+      }
+      await importRobot(picked, roots[0] ?? robots[0]!.name)
+      return
+    }
+    const models = files.filter((f) => isModelFile(f.name))
     if (parts.length > 0) await importPartFiles(controller, parts)
     if (models.length === 0) return
     newPartFromModel(controller, models[0]!)
     if (models.length > 1) alert(t(M.oneModelAtATime, { file: models[0]!.name }))
+  }
+  // the robot importer (its three.js mesh loaders, the URDF reader and the GLB writer) loads only when a robot is
+  // imported: most sessions never do, and it would cost every first frame
+  // A xacro description whose argument names a model the folder lacks (UR's ur_type) asks which, and imports again;
+  // one with on/off arguments that change the robot (a hand) asks about those once (`asked`), then imports.
+  const importRobot = async (files: ReadonlyMap<string, Blob>, root: string, args: Record<string, string> = {}, asked = false): Promise<void> => {
+    if (!controller || state.readOnly) return
+    const { newPartFromUrdf } = await import('../parts/urdfPartImport')
+    const abort = new AbortController()
+    setRobotRun({ file: root.split('/').pop() ?? root, startedAt: Date.now(), abort })
+    const { message, choose, switches } = await newPartFromUrdf(controller, files, root, args, !asked, abort.signal).finally(() =>
+      setRobotRun((r) => (r?.abort === abort ? null : r)),
+    )
+    if (switches) {
+      setRobotOptions({ files, root, args, switches })
+      return
+    }
+    if (choose) {
+      setMenu({
+        ...menuAt.current,
+        items: choose.choices.map((value, i) => ({
+          label: t(M.whichArg, { arg: choose.arg, value }),
+          testid: `catalog-import-arg-${i}`,
+          onClick: () => void importRobot(files, root, { ...args, [choose.arg]: value }, asked),
+        })),
+      })
+      return
+    }
+    if (message) alert(message)
+  }
+  // a robot's folder (picked, dropped or unpacked from a .zip): its URDF, or a choice when the top of the folder has
+  // several (a description package often holds one per model of a robot family). `none` is said when it has none.
+  const importRobotFiles = async (files: ReadonlyMap<string, Blob>, none: string): Promise<void> => {
+    const { urdfRootsOf } = await import('../parts/urdfPartImport')
+    const roots = await urdfRootsOf(files)
+    if (roots.length === 0) {
+      alert(none)
+      return
+    }
+    if (roots.length === 1) {
+      void importRobot(files, roots[0]!)
+      return
+    }
+    setMenu({
+      ...menuAt.current,
+      items: roots.map((root, i) => ({ label: t(M.whichUrdf, { file: root }), testid: `catalog-import-urdf-${i}`, onClick: () => void importRobot(files, root) })),
+    })
+  }
+  const onPickRobotFolder = async (e: ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const list = Array.from(e.target.files ?? [])
+    e.target.value = ''
+    if (list.length === 0) return
+    const { folderFiles, noUrdfMessage } = await import('../parts/urdfPartImport')
+    await importRobotFiles(folderFiles(list), noUrdfMessage(list[0]!.webkitRelativePath.split('/')[0] ?? ''))
+  }
+  // folders dropped on the dock are read as a picked robot folder is
+  const importDroppedFolders = async (dirs: readonly FileSystemEntry[]): Promise<void> => {
+    if (!controller || state.readOnly) return
+    const { droppedFolderFiles, noUrdfMessage } = await import('../parts/urdfPartImport')
+    await importRobotFiles(await droppedFolderFiles(dirs), noUrdfMessage(dirs[0]!.name))
   }
   const onImportFile = (e: ChangeEvent<HTMLInputElement>): void => {
     const files = Array.from(e.target.files ?? [])
     e.target.value = ''
     void importFiles(files)
   }
+  // a drop on the dock, or one the viewport handed over: folders are a robot's, anything else goes by its file type
+  const importDrop = (drop: PartDrop): void => {
+    // a follow-up choice (which of several robot files) opens where the drop landed
+    menuAt.current = drop.at
+    if (drop.dirs.length > 0) void importDroppedFolders(drop.dirs)
+    else void importFiles(drop.files)
+  }
+  const importDropRef = useRef(importDrop)
+  useEffect(() => {
+    importDropRef.current = importDrop
+  })
+  useEffect(() => receivePartDrops((drop) => importDropRef.current(drop)), [])
   // drop-import affordance: depth-counted so enter/leave churn over child elements doesn't flicker it
   const dragDepth = useRef(0)
   const [dropping, setDropping] = useState(false)
@@ -346,7 +485,7 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
         setDropping(false)
         if (state.readOnly || !dragHasFiles(e)) return
         e.preventDefault()
-        void importFiles(Array.from(e.dataTransfer.files))
+        importDrop(readPartDrop(e))
       }}
     >
       <div className="dock-header">
@@ -365,19 +504,21 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
           data-testid="catalog-import"
           title={state.readOnly ? t(M.viewOnly) : getOipPartsApi() ? t(M.importTitleDesktop) : t(M.importTitle)}
           onClick={(e) => {
-            // the desktop also imports a folder of parts (packageSource.ts), where a browser cannot read one
-            if (!getOipPartsApi() || !store) {
-              importRef.current?.click()
-              return
-            }
             const r = e.currentTarget.getBoundingClientRect()
+            menuAt.current = { x: r.left, y: r.bottom }
             setMenu({
               x: r.left,
               y: r.bottom,
               items: [
                 { label: t(M.importFiles), title: t(M.importFilesTitle), testid: 'catalog-import-files', onClick: () => importRef.current?.click() },
-                { label: t(M.importFolder), title: t(M.importFolderTitle), testid: 'catalog-import-folder', onClick: () => void importPartsFolder(store) },
+                // the desktop also imports a folder of parts (packageSource.ts), where a browser cannot read one
+                ...(getOipPartsApi() && store
+                  ? [{ label: t(M.importFolder), title: t(M.importFolderTitle), testid: 'catalog-import-folder', onClick: () => void importPartsFolder(store) }]
+                  : []),
                 { label: t(M.importModel), title: t(M.importModelTitle), testid: 'catalog-import-model', onClick: () => importModelRef.current?.click() },
+                { label: t(M.importProduct), title: t(M.importProductTitle), testid: 'catalog-import-product', onClick: () => importProductRef.current?.click() },
+                { label: t(M.importRobotFile), title: t(M.importRobotFileTitle), testid: 'catalog-import-robot-file', onClick: () => importRobotFileRef.current?.click() },
+                { label: t(M.importRobot), title: t(M.importRobotTitle), testid: 'catalog-import-robot', onClick: () => importRobotRef.current?.click() },
               ],
             })
           }}
@@ -394,8 +535,12 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
         >
           {t(M.getParts)}
         </button>
-        <input ref={importRef} type="file" accept={`.oippart,.json,application/json,${MODEL_ACCEPT}`} multiple hidden onChange={onImportFile} />
+        <input ref={importRef} type="file" accept={`.oippart,.json,application/json,${MODEL_ACCEPT},.urdf,.xacro,.zip`} multiple hidden onChange={onImportFile} />
         <input ref={importModelRef} type="file" accept={MODEL_ACCEPT} hidden onChange={onImportFile} data-testid="catalog-import-model-input" />
+        <input ref={importProductRef} type="file" accept=".glb,model/gltf-binary" hidden onChange={onPickProduct} data-testid="catalog-import-product-input" />
+        <input ref={importRobotFileRef} type="file" accept=".zip,.urdf,.xacro" multiple hidden onChange={onImportFile} data-testid="catalog-import-robot-file-input" />
+        {/* webkitdirectory is not in React's input attributes; every browser and Electron read it */}
+        <input ref={importRobotRef} type="file" hidden onChange={(e) => void onPickRobotFolder(e)} data-testid="catalog-import-robot-input" {...{ webkitdirectory: '' }} />
         {/* the row scrolls sideways when the categories outgrow it; the wheel scrolls it, since its scrollbar is hidden */}
         <div
           className="catalog-tabs segmented"
@@ -448,6 +593,16 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
       </div>
       {/* the app has newer versions of parts this project holds copies of: Update all / Review (docs/part-sources.md) */}
       <PartUpdatesNotice state={state} controller={controller} />
+      {robotRun && (
+        <div className="catalog-import-running">
+          <ImportRunning
+            testid="robot-import-running"
+            startedAt={robotRun.startedAt}
+            onCancel={() => robotRun.abort.abort()}
+            message={(time) => t(M.importingRobot, { file: robotRun.file, time })}
+          />
+        </div>
+      )}
       <div className="catalog-strip">
         {/* a shelf part that could not be read is missing from its tab; say so where it would be */}
         {shelfApi && shelf && (shelf.error !== null || (shelf.listing?.problems.length ?? 0) > 0) && (
@@ -746,6 +901,36 @@ export function Catalog({ state, controller, thumbnails, packageThumbnails, pend
         )}
       </div>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
+      {productModel && store && (
+        <ProductImportDialog
+          file={productModel.file}
+          pieces={productModel.pieces}
+          order={productModel.order}
+          initialName={partNameFromFile(productModel.file)}
+          onClose={() => setProductModel(null)}
+          onImport={(plan) => {
+            const model = productModel
+            setProductModel(null)
+            try {
+              addProduct(store, model, plan, plan.finished)
+            } catch (err) {
+              alert(t(M.importProductFailed, { error: err instanceof Error ? err.message : String(err) }))
+            }
+          }}
+        />
+      )}
+      {robotOptions && (
+        <RobotOptionsDialog
+          file={robotOptions.root.split('/').pop() ?? robotOptions.root}
+          switches={robotOptions.switches}
+          onClose={() => setRobotOptions(null)}
+          onImport={(changed) => {
+            const { files, root, args } = robotOptions
+            setRobotOptions(null)
+            void importRobot(files, root, { ...args, ...changed }, true)
+          }}
+        />
+      )}
     </div>
   )
 }

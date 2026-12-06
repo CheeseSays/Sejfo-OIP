@@ -7,14 +7,16 @@ import { parseCalendar } from './runtime'
 import { CALENDAR_TYPE_NAMES, SCALAR_TYPES, StError } from './types'
 
 /** Types that can prefix a typed literal (`INT#5`). BOOL is excluded - write TRUE/FALSE -
- *  and so is STRING, whose literal form is the quoted one (`'abc'`). */
-const TYPED_LITERAL_TYPES = new Set<string>(SCALAR_TYPES.filter((t) => t !== 'BOOL' && t !== 'STRING' && !(t in CALENDAR_TYPE_NAMES)))
+ *  and so are STRING and WSTRING, whose literal forms are the quoted ones (`'abc'`, `"abc"`). */
+const TYPED_LITERAL_TYPES = new Set<string>(SCALAR_TYPES.filter((t) => t !== 'BOOL' && t !== 'STRING' && t !== 'WSTRING' && !(t in CALENDAR_TYPE_NAMES)))
 
 /** The calendar literal prefixes, long and short (`D#2024-02-28`, `TIME_OF_DAY#12:00:00`), and the type each makes. */
 const CALENDAR_PREFIX: Readonly<Record<string, ScalarType>> = { ...CALENDAR_TYPE_NAMES, D: 'DATE' }
 
-/** IEC's `$` escapes inside a single-quoted STRING literal. `$XX` (two hex digits) is
- *  handled separately. `$N` is "newline" and `$L` "line feed"; both are LF on every target. */
+/** IEC's `$` escapes inside a quoted literal, STRING or WSTRING. A character code is handled separately: `$XX`
+ *  (two hex digits) in a STRING literal and `$XXXX` (four, one UTF-16 code unit) in a WSTRING literal. Either quote
+ *  may be escaped in either literal; the one that does not close the literal may also stand as it is.
+ *  `$N` is "newline" and `$L` "line feed"; both are LF on every target. */
 const STRING_ESCAPES: Record<string, string> = {
   $: '$', "'": "'", '"': '"',
   L: '\n', N: '\n', P: '\f', R: '\r', T: '\t',
@@ -56,11 +58,26 @@ const ONE_CHAR = new Set(['+', '-', '*', '/', '(', ')', '[', ']', '<', '>', '=',
  *  copies its operands into the ST it lowers to, so a diagnostic can point back at them). */
 export const lexedSource = new WeakMap<readonly Token[], string>()
 
+// Characters are classed by code, not by a regular expression: these run once per character of the program, and
+// under the page's lockdown a regular expression's test costs several times what it does outside it (the lexer was
+// 0.9 s of a 25,000-line program's 2 s read). An empty string (past the end) is no class at all.
+const isLetterCode = (k: number): boolean => (k >= 65 && k <= 90) || (k >= 97 && k <= 122)
+const isDigitCode = (k: number): boolean => k >= 48 && k <= 57
+function isDigit(c: string): boolean {
+  return isDigitCode(c.charCodeAt(0))
+}
+/** a digit, or the underscore that may stand between digits */
+function isDigitPart(c: string): boolean {
+  const k = c.charCodeAt(0)
+  return isDigitCode(k) || k === 95
+}
 function isIdentStart(c: string): boolean {
-  return /[A-Za-z_]/.test(c)
+  const k = c.charCodeAt(0)
+  return isLetterCode(k) || k === 95
 }
 function isIdentPart(c: string): boolean {
-  return /[A-Za-z0-9_]/.test(c)
+  const k = c.charCodeAt(0)
+  return isLetterCode(k) || isDigitCode(k) || k === 95
 }
 
 /** Milliseconds per duration unit: IEC 2nd edition's, the ones MATIEC (and so OpenPLC) reads. */
@@ -184,7 +201,7 @@ function lexText(src: string): Token[] {
   const digitsFor = (base: number): string => {
     const ok = base === 16 ? /[0-9a-fA-F_]/ : base === 8 ? /[0-7_]/ : /[01_]/
     let out = ''
-    while (i < src.length && /[0-9a-zA-Z_]/.test(src[i]!)) {
+    while (i < src.length && isIdentPart(src[i]!)) {
       if (!ok.test(src[i]!)) throw new StError(`'${src[i]}' is not a base-${base} digit`, here())
       out += src[i]
       advance()
@@ -197,9 +214,10 @@ function lexText(src: string): Token[] {
    * with an optional fraction and exponent (`42`, `1.5`, `1.0E-3`). `_` is a separator
    * everywhere, per IEC. Returns the raw text (for diagnostics) alongside the value.
    */
-  const readNumber = (): { raw: string; num: number; real: boolean } => {
+  // `big`: a whole number's exact value, when a number does not hold it (past 2^53, which only a 64-bit integer needs)
+  const readNumber = (): { raw: string; num: number; real: boolean; big?: string } => {
     let raw = ''
-    while (i < src.length && /[0-9_]/.test(src[i]!)) {
+    while (i < src.length && isDigitPart(src[i]!)) {
       raw += src[i]
       advance()
     }
@@ -211,14 +229,17 @@ function lexText(src: string): Token[] {
       advance()
       const body = digitsFor(base)
       if (!body) throw new StError(`empty base-${base} literal`, here())
-      return { raw: `${base}#${body}`, num: parseInt(body.replace(/_/g, ''), base), real: false }
+      const digits = body.replace(/_/g, '')
+      const num = parseInt(digits, base)
+      if (Number.isSafeInteger(num)) return { raw: `${base}#${body}`, num, real: false }
+      return { raw: `${base}#${body}`, num, real: false, big: BigInt(`${base === 2 ? '0b' : base === 8 ? '0o' : '0x'}${digits}`).toString() }
     }
     let real = false
-    if (src[i] === '.' && /[0-9]/.test(src[i + 1] ?? '')) {
+    if (src[i] === '.' && isDigit(src[i + 1] ?? '')) {
       real = true
       raw += src[i]
       advance()
-      while (i < src.length && /[0-9_]/.test(src[i]!)) {
+      while (i < src.length && isDigitPart(src[i]!)) {
         raw += src[i]
         advance()
       }
@@ -231,12 +252,14 @@ function lexText(src: string): Token[] {
         raw += src[i]
         advance()
       }
-      while (i < src.length && /[0-9_]/.test(src[i]!)) {
+      while (i < src.length && isDigitPart(src[i]!)) {
         raw += src[i]
         advance()
       }
     }
-    return { raw, num: Number(raw.replace(/_/g, '')), real }
+    const text = raw.replace(/_/g, '')
+    const num = Number(text)
+    return real || Number.isSafeInteger(num) ? { raw, num, real } : { raw, num, real, big: BigInt(text).toString() }
   }
 
   while (i < src.length) {
@@ -271,17 +294,19 @@ function lexText(src: string): Token[] {
       advance()
       continue
     }
-    // STRING literal: single-quoted, with IEC's `$` escapes. A literal never spans a line
-    // (no target allows it), so an unterminated one is reported at its opening quote
+    // A quoted literal, with IEC's `$` escapes: single-quoted is a STRING, double-quoted a WSTRING. A literal never
+    // spans a line (no target allows it), so an unterminated one is reported at its opening quote
     // instead of swallowing the rest of the program.
-    if (c === "'") {
+    if (c === "'" || c === '"') {
       const pos = here()
+      const wide = c === '"'
+      const digits = wide ? 4 : 2
       advance()
       let out = ''
       for (;;) {
         if (i >= src.length || src[i] === '\n') throw new StError('unterminated string literal', pos)
         const ch = src[i]!
-        if (ch === "'") {
+        if (ch === c) {
           advance()
           break
         }
@@ -289,12 +314,13 @@ function lexText(src: string): Token[] {
           advance()
           const esc = src[i]
           if (esc === undefined) throw new StError('unterminated string literal', pos)
-          const hex = src.substr(i, 2)
-          if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          const hex = src.substr(i, digits)
+          if (hex.length === digits && /^[0-9a-fA-F]+$/.test(hex)) {
             out += String.fromCharCode(parseInt(hex, 16))
-            advance(2)
+            advance(digits)
             continue
           }
+          if (wide && /[0-9a-fA-F]/.test(esc)) throw new StError("a character code in a WSTRING literal is four hex digits: \"$0041\"", here())
           const mapped = STRING_ESCAPES[esc.toUpperCase()] ?? STRING_ESCAPES[esc]
           if (mapped === undefined) throw new StError(`unknown string escape '$${esc}'`, here())
           out += mapped
@@ -304,20 +330,15 @@ function lexText(src: string): Token[] {
         out += ch
         advance()
       }
-      toks.push({ kind: 'str', value: out, raw: src.slice(pos.offset, i), num: 0, real: false, pos })
+      toks.push({ kind: 'str', value: out, raw: src.slice(pos.offset, i), num: 0, real: false, pos, ...(wide ? { wide: true } : {}) })
       continue
-    }
-    // A double-quoted literal is IEC's WSTRING form. It lexes far enough to say so by
-    // name, because "unexpected character" would send an author hunting the wrong bug.
-    if (c === '"') {
-      throw new StError('double-quoted literals are WSTRING, which is not implemented; use a single-quoted STRING', here())
     }
     // number. A '.' is only part of the literal when a digit follows it, so a
     // range dot (`1..5`) and member access stay separate tokens.
-    if (/[0-9]/.test(c)) {
+    if (isDigit(c)) {
       const pos = here()
       const lit = readNumber()
-      toks.push({ kind: 'num', value: lit.raw, num: lit.num, real: lit.real, pos })
+      toks.push({ kind: 'num', value: lit.raw, num: lit.num, real: lit.real, pos, ...(lit.big !== undefined ? { big: lit.big } : {}) })
       continue
     }
     // identifier / keyword / literal prefix
@@ -333,6 +354,8 @@ function lexText(src: string): Token[] {
       // or a typed literal (INT#5, REAL#1.5, WORD#16#FF)
       if (src[i] === '#') {
         advance()
+        // the 64-bit duration, said by name where "LT is not an enumeration" would send an author the wrong way
+        if (up === 'LT' || up === 'LTIME') throw new StError(`${id}# is an LTIME literal, and LTIME (the 64-bit duration) is IEC 3rd edition and not implemented; write a TIME: T#...`, pos, id.length + 1)
         if (up === 'T' || up === 'TIME') {
           let body = ''
           // IEC allows a sign straight after the '#' (T#-5s)
@@ -368,7 +391,7 @@ function lexText(src: string): Token[] {
             advance()
           }
           const lit = readNumber()
-          toks.push({ kind: 'num', value: `${up}#${lit.raw}`, num: sign * lit.num, real: lit.real, type: up as ScalarType, pos })
+          toks.push({ kind: 'num', value: `${up}#${lit.raw}`, num: sign * lit.num, real: lit.real, type: up as ScalarType, pos, ...(lit.big !== undefined ? { big: sign < 0 ? `-${lit.big}` : lit.big } : {}) })
           continue
         }
         // `Mode#Idle`: an enumeration value spelled with its type, IEC's way of saying which

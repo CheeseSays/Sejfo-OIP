@@ -1,7 +1,7 @@
 // Render-pipeline pre-warm for the view: the first-load staged compile, the
 // per-add (pumpWarm) and scene-load (compileSwap) warms, the bulk-reveal budget, the interaction extras.
 
-import { Vector3, WebGLRenderer } from 'three'
+import { Group, Vector3, WebGLRenderer } from 'three'
 import type { Object3D } from 'three'
 import type { WebGPURenderer } from 'three/webgpu'
 import type { PartInstance } from '../../core/types'
@@ -548,6 +548,7 @@ export async function compileStaged(view: WarmHost, gpu: WebGPURenderer): Promis
   // conveyors it rests on arrive in phase 2. (Its per-part visuals are already hidden; this is the
   // batch - hide its stable group, since a capacity grow can re-mint the meshes under it.)
   if (view.boxes.group.visible) { view.boxes.group.visible = false; deferred.push(view.boxes.group) }
+  if (view.boxes.glass.visible) { view.boxes.glass.visible = false; deferred.push(view.boxes.glass) }
   if (view.boxes.dressing.group.visible) { view.boxes.dressing.group.visible = false; deferred.push(view.boxes.dressing.group) } // dressings ride the cargo
   // the instance pool's merged static hardware (legs/frames/structural boxes) draws from its output group,
   // which lives directly in the scene at visible=true and is NOT a part entry - so without this it paints
@@ -614,6 +615,15 @@ export async function compileStaged(view: WarmHost, gpu: WebGPURenderer): Promis
     return // nothing new to warm
   }
   for (const o of deferred) o.visible = true
+  // Merge before compiling. Every deferred part was root-invisible when the load-time rebuild ran, so the pool
+  // has merged none of their hardware yet (see the `finally` below). Compiled as they stand, each bank is an item
+  // of its own: 4,400 of the 4,843 on an 800-part line, 2 s of per-item work for meshes the merge hides a moment
+  // later, while the 11 pooled copies that draw in their place are new meshes this compile never sees and so
+  // compile on the first frame. Merged first, the compile walks what the scene draws. The hidden originals a
+  // drag brings back are warmed after the cover, with the rest of what only an interaction needs
+  // (warmInteractionExtras).
+  view.poolRebuild()
+  notifyBundleStructureChanged()
   view.warm.stagedReveal = true // hold the building frame until every part pipeline is warm
   const tPhase2 = performance.now()
   try {
@@ -699,6 +709,37 @@ export async function warmInteractionExtrasWebGL(view: WarmHost): Promise<void> 
  * re-hide in one synchronous burst. Compiled scoped (`compileAsync(root, camera, scene)`), since the
  * whole-scene form cost ~330 ms of main-thread codegen, a visible stutter on a live scene.
  */
+/** how many pooled sources one compile takes: few enough that the page answers between batches */
+const POOL_WARM_BATCH = 256
+
+/**
+ * A root that stands for `objects` in one `compileAsync`, wherever each of them is in the scene. The objects are
+ * borrowed, not moved: they keep their parents, so nothing about the scene changes. Hidden itself, and revealing it
+ * reveals them for the length of the projection (`burst` reveals a root and hides it again in one synchronous step).
+ *
+ * Relies on three's projection reading only `visible`, `children` and each object's own world matrix
+ * (docs/three-coupling.md, "A compile scoped to a root still walks the whole target scene"): the holder must not
+ * update its children's matrices, which are their real parents' to set.
+ */
+function borrowed(objects: readonly Object3D[]): Object3D {
+  const holder = new Group()
+  holder.matrixWorldAutoUpdate = false
+  holder.matrixAutoUpdate = false
+  holder.children = [...objects]
+  let shown = false
+  const was = objects.map((o) => o.visible)
+  Object.defineProperty(holder, 'visible', {
+    get: () => shown,
+    set: (on: boolean) => {
+      shown = on
+      objects.forEach((o, i) => {
+        o.visible = on ? true : was[i]!
+      })
+    },
+  })
+  return holder
+}
+
 export async function warmInteractionExtras(view: WarmHost, gpu: WebGPURenderer): Promise<void> {
   if (view.disposed || view.warm.extrasWarmed) return
   view.warm.extrasWarmed = true
@@ -748,10 +789,14 @@ export async function warmInteractionExtras(view: WarmHost, gpu: WebGPURenderer)
     const markerWarmPos = new Vector3()
     view.showVertexMarkers(markerWarmPos, markerWarmPos)
     view.showVertexMarkers(null, null)
-    const tier2: Object3D[] = [view.handles.root, view.overlays.rulerGroup, view.overlays.rulerBracket, ...poolSources]
+    const tier2: Object3D[] = [view.handles.root, view.overlays.rulerGroup, view.overlays.rulerBracket]
     tier2.push(metalProbeIn(view)) // the first metal's environment (metalWarmProbe)
     if (view.vsnap.sourceMarker) tier2.push(view.vsnap.sourceMarker)
     if (view.vsnap.targetMarker) tier2.push(view.vsnap.targetMarker)
+    // The pooled sources go in batches, not one compile each. A compile scoped to a root still walks the whole
+    // live scene for its lights, so one call per source costs sources x scene: on a 420-part line that is 6,297
+    // calls over 7,196 visible objects, an 11 s freeze on the first seconds after the cover lifts.
+    for (let i = 0; i < poolSources.length; i += POOL_WARM_BATCH) tier2.push(borrowed(poolSources.slice(i, i + POOL_WARM_BATCH)))
     try {
       await burst(tier2, 'extras2')
     } finally {

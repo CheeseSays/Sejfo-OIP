@@ -159,6 +159,26 @@
       ],
       "metalness": 0.2,
       "roughness": 0.55
+    },
+    {
+      "id": "markIn",
+      "color": [
+        0.0137,
+        0.4508,
+        0.0423
+      ],
+      "metalness": 0,
+      "roughness": 0.6
+    },
+    {
+      "id": "markOut",
+      "color": [
+        0.8879,
+        0.3613,
+        0.0048
+      ],
+      "metalness": 0,
+      "roughness": 0.6
     }
   ]
 }

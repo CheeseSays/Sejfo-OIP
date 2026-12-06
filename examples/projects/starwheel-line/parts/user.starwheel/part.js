@@ -29,6 +29,50 @@ let target = 0 // indexed mode: where the wheel is going
 let idxPrev = false
 let wait = 0
 
+// the same carry arc step() uses, so the release marker stands where the pockets let go
+function carryArc(p, pitch) {
+  return p.mode === 'indexed' ? Math.max(1, Math.round((p.releaseArc * D2R) / pitch)) * pitch : p.releaseArc * D2R
+}
+
+// A flat ring on the circle where a product stands, with an arrow beside it along the flow. `into` puts the arrow
+// upstream of the ring (the way products arrive), otherwise downstream (the way they leave).
+function flowMarker(g, p, phi, flowSign, into, material) {
+  const px = p.radius * Math.cos(phi)
+  const pz = p.radius * Math.sin(phi)
+  // the direction the pockets travel here, and across it
+  const tx = -flowSign * Math.sin(phi)
+  const tz = flowSign * Math.cos(phi)
+  const nx = -tz
+  const nz = tx
+  const w = p.pocketWidth
+  const ro = w / 2 + 0.012
+  const ri = w / 2 + 0.002
+  const parts = []
+  parts.push({ desc: g.subtract(g.cylinder(ro, 0.004, [r8(px), 0.002, r8(pz)]), g.cylinder(ri, 0.02, [r8(px), 0.002, r8(pz)])), material })
+  // arrow: tip first, in (along, across) coordinates, then mapped onto the floor plane
+  const len = w * 1.1
+  const head = len * 0.45
+  const hw = w * 0.5
+  const sw = w * 0.18
+  const local = [[len / 2, 0], [len / 2 - head, hw / 2], [len / 2 - head, sw / 2], [-len / 2, sw / 2], [-len / 2, -sw / 2], [len / 2 - head, -sw / 2], [len / 2 - head, -hw / 2]]
+  const centre = ro + 0.02 + len / 2
+  const at = (into ? -1 : 1) * centre
+  let pts = local.map(([a, b]) => [r8(px + (at + a) * tx + b * nx), r8(pz + (at + a) * tz + b * nz)])
+  let area = 0
+  for (let i = 0; i < pts.length; i++) { const j = (i + 1) % pts.length; area += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1] }
+  if (area < 0) pts = pts.reverse()
+  parts.push({ desc: g.extrude(pts, 0.0005, 0.0035, { axis: 'y' }), material })
+  return parts
+}
+
+function flowMarkers(g, p, N, R, phi0, pitch) {
+  const dir = p.reverse ? 1 : -1
+  return [
+    ...flowMarker(g, p, phi0, dir, true, 'markIn'),
+    ...flowMarker(g, p, phi0 + dir * carryArc(p, pitch), dir, false, 'markOut'),
+  ]
+}
+
 definePart({
   manifest: {
     id: 'user.starwheel',
@@ -38,6 +82,8 @@ definePart({
       { id: 'wheel', color: srgb('#b8bec6'), metalness: 0.55, roughness: 0.35 },
       { id: 'hub', color: srgb('#5d646c'), metalness: 0.4, roughness: 0.45 },
       { id: 'post', color: srgb('#24507a'), metalness: 0.2, roughness: 0.55 },
+      { id: 'markIn', color: srgb('#1fb33a'), metalness: 0, roughness: 0.6 },
+      { id: 'markOut', color: srgb('#f2a20f'), metalness: 0, roughness: 0.6 },
     ],
   },
   joints: ['spin'],
@@ -50,6 +96,7 @@ definePart({
     intakeAngle: { type: 'number', default: 90, min: -180, max: 180, step: 1, label: 'Intake angle (deg)', group: 'Layout', desc: 'Where on the circle products are taken, in degrees from +X toward +Z. 90 is the +Z side.' },
     releaseArc: { type: 'number', default: 180, min: 20, max: 340, step: 1, label: 'Carry arc (deg)', group: 'Layout', desc: 'How far a pocket carries a product from the intake before it lets go. In indexed mode it is rounded to a whole number of pockets.' },
     grabWindow: { type: 'number', default: 12, min: 1, max: 40, step: 1, label: 'Grab window (deg)', group: 'Layout', desc: 'How far either side of the intake a pocket tries to take a product. An empty pocket past it stops trying.' },
+    showMarkers: { type: 'boolean', default: true, label: 'Show flow markers', group: 'Layout', desc: 'Draw a green ring and arrow where products are taken in and an orange ring and arrow where they are released. They are flat marks over the deck and never touch a product.' },
     reverse: { type: 'boolean', default: false, label: 'Reverse the turn', group: 'Layout', desc: 'Off, the wheel turns so its pockets move toward +X at an intake on the +Z side. On, the other way.' },
     mode: {
       type: 'enum', default: 'continuous', label: 'Mode', group: 'Drive',
@@ -114,6 +161,7 @@ definePart({
     // the post and foot, standing still
     out.push({ desc: g.cylinder(0.035, Math.max(p.standHeight - DISC_T, 0.05), [0, -DISC_T - (p.standHeight - DISC_T) / 2, 0]), material: 'post' })
     out.push({ desc: g.cylinder(Math.max(0.12, R * 0.6), 0.02, [0, -p.standHeight + 0.01, 0]), material: 'post' })
+    if (p.showMarkers) out.push(...flowMarkers(g, p, N, R, phi0, pitch))
     return out
   },
   step(ctx) {

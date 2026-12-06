@@ -1,0 +1,16 @@
+{
+  "version": 7,
+  "name": "starwheel-line",
+  "scene": "scene.json",
+  "packages": [
+    "parts/user.starwheel",
+    "parts/oip.belt-conveyor",
+    "parts/oip.blade-stop",
+    "parts/oip.box-spawner",
+    "parts/oip.box",
+    "parts/oip.despawner"
+  ],
+  "tests": [
+    "tests/separate.test.json"
+  ]
+}

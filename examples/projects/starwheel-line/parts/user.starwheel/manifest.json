@@ -1,0 +1,164 @@
+{
+  "id": "user.starwheel",
+  "name": "Indexing Starwheel",
+  "category": "Equipment",
+  "geometry": {
+    "kind": "rig",
+    "links": [
+      {
+        "name": "wheel",
+        "shape": {
+          "kind": "frame"
+        },
+        "offset": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "pocket",
+        "shape": {
+          "kind": "frame"
+        },
+        "offset": [
+          0,
+          0.04,
+          0
+        ],
+        "offsetParams": [
+          {
+            "axis": 1,
+            "param": "cargoHeight",
+            "scale": 0.5
+          }
+        ],
+        "grip": {
+          "zone": {
+            "size": [
+              0.05,
+              0.08,
+              0.05
+            ],
+            "sizeParams": [
+              {
+                "axis": 0,
+                "param": "pocketWidth",
+                "scale": 1
+              },
+              {
+                "axis": 1,
+                "param": "cargoHeight",
+                "scale": 1
+              },
+              {
+                "axis": 2,
+                "param": "pocketWidth",
+                "scale": 1
+              }
+            ]
+          }
+        },
+        "array": {
+          "count": "pockets",
+          "step": [
+            0,
+            0,
+            0
+          ],
+          "posable": true
+        }
+      }
+    ],
+    "joints": [
+      {
+        "name": "spin",
+        "link": "wheel",
+        "type": "revolute",
+        "axis": [
+          0,
+          1,
+          0
+        ],
+        "min": -3.141592653589793,
+        "max": 3.141592653589793
+      }
+    ],
+    "bounds": {
+      "length": 0.5,
+      "width": 0.5,
+      "top": 0.1,
+      "bottom": -0.8,
+      "params": [
+        {
+          "field": "length",
+          "param": "radius",
+          "scale": 2,
+          "add": 0.1
+        },
+        {
+          "field": "length",
+          "param": "pocketWidth",
+          "scale": 2,
+          "add": -0.1,
+          "plus": true
+        },
+        {
+          "field": "width",
+          "param": "radius",
+          "scale": 2,
+          "add": 0.1
+        },
+        {
+          "field": "width",
+          "param": "pocketWidth",
+          "scale": 2,
+          "add": -0.1,
+          "plus": true
+        },
+        {
+          "field": "top",
+          "param": "cargoHeight",
+          "add": 0.02
+        },
+        {
+          "field": "bottom",
+          "param": "standHeight",
+          "scale": -1
+        }
+      ]
+    }
+  },
+  "materials": [
+    {
+      "id": "wheel",
+      "color": [
+        0.4793,
+        0.5149,
+        0.5647
+      ],
+      "metalness": 0.55,
+      "roughness": 0.35
+    },
+    {
+      "id": "hub",
+      "color": [
+        0.1095,
+        0.1274,
+        0.15
+      ],
+      "metalness": 0.4,
+      "roughness": 0.45
+    },
+    {
+      "id": "post",
+      "color": [
+        0.0176,
+        0.0802,
+        0.1946
+      ],
+      "metalness": 0.2,
+      "roughness": 0.55
+    }
+  ]
+}

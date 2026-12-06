@@ -1,0 +1,113 @@
+{
+  "version": 4,
+  "parts": [
+    {
+      "id": "wheel",
+      "type": "part",
+      "packageId": "user.starwheel",
+      "position": [
+        0,
+        0.8,
+        0
+      ],
+      "rotationY": 0,
+      "params": {
+        "pockets": 10,
+        "radius": 0.35,
+        "pocketWidth": 0.12,
+        "cargoHeight": 0.1
+      }
+    },
+    {
+      "id": "infeed",
+      "type": "part",
+      "packageId": "oip.belt-conveyor",
+      "position": [
+        -1.9,
+        0.8,
+        0.35
+      ],
+      "rotationY": 0,
+      "params": {
+        "fpmUnits": false,
+        "segments": [
+          [
+            2,
+            0
+          ]
+        ],
+        "width": 0.3,
+        "standHeight": 0.8,
+        "speed": 0.3
+      }
+    },
+    {
+      "id": "outfeed",
+      "type": "part",
+      "packageId": "oip.belt-conveyor",
+      "position": [
+        0.1,
+        0.8,
+        -0.35
+      ],
+      "rotationY": 3.141593,
+      "params": {
+        "fpmUnits": false,
+        "segments": [
+          [
+            2,
+            0
+          ]
+        ],
+        "width": 0.3,
+        "standHeight": 0.8,
+        "speed": 0.5
+      }
+    },
+    {
+      "id": "stop",
+      "type": "part",
+      "packageId": "oip.blade-stop",
+      "position": [
+        0.12,
+        0.8,
+        0.35
+      ],
+      "rotationY": 0,
+      "params": {
+        "width": 0.3,
+        "active": true
+      }
+    },
+    {
+      "id": "feed",
+      "type": "part",
+      "packageId": "oip.box-spawner",
+      "position": [
+        -1.75,
+        1.15,
+        0.35
+      ],
+      "rotationY": 0,
+      "params": {
+        "boxesPerMinute": 90,
+        "length": 0.1,
+        "width": 0.1,
+        "height": 0.1,
+        "mass": 0.5
+      }
+    },
+    {
+      "id": "sink",
+      "type": "part",
+      "packageId": "oip.despawner",
+      "position": [
+        -3.05,
+        0,
+        -0.35
+      ],
+      "rotationY": 0,
+      "params": {}
+    }
+  ]
+}

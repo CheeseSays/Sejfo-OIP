@@ -1,0 +1,8 @@
+{
+  "name": "The starwheel separates a queue of touching products into single, spaced ones",
+  "duration": 40,
+  "checks": [
+    { "eventually": true, "probe": { "count": { "zone": { "min": [-1.9, 0.8, -0.5], "max": [-1.5, 1.0, -0.2] } } }, "min": 1 },
+    { "always": true, "max": 1, "probe": { "count": { "zone": { "min": [-1.2, 0.8, -0.5], "max": [-0.9, 1.0, -0.2] } } } }
+  ]
+}
